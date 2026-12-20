@@ -45,6 +45,11 @@ pub fn nfc(s: &str) -> String {
     s.nfc().collect()
 }
 
+/// NFD, for fixtures that must contain decomposed text.
+pub fn nfd(s: &str) -> String {
+    s.nfd().collect()
+}
+
 /// FNV-1a 64: a stable checksum for revisions and manifests (not security).
 pub fn fnv64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
