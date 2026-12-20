@@ -7,5 +7,8 @@
   "rust": ".",
   "root": "App",
   "theme": "theme.json",
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "schemes": [
+    "corvi"
+  ]
 }

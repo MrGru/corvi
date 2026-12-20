@@ -1,5 +1,6 @@
 //! Corvi's core: everything that is not UI. Plain Rust, tested without an engine.
 
+pub mod convert;
 pub mod index;
 pub mod md;
 pub mod text;

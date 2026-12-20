@@ -11,7 +11,7 @@ use crate::{
     vault::Vault,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -53,6 +53,8 @@ pub struct TaskRow {
     pub done: bool,
     pub text: String,
     pub due: Option<String>,
+    pub priority: Option<u8>,
+    pub remind: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -68,6 +70,10 @@ pub struct SyncStats {
 pub struct Index {
     db: Connection,
 }
+
+/// Notes with their distance from the first, and edges between them as
+/// indexes into that list ([`Index::local_graph`]).
+pub type Graph = (Vec<(String, usize)>, Vec<(usize, usize)>);
 
 fn stem(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -137,7 +143,7 @@ impl Index {
              CREATE INDEX IF NOT EXISTS tags_note ON tags(note);
              CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag);
              CREATE TABLE IF NOT EXISTS tasks(note INTEGER NOT NULL, line INTEGER NOT NULL, done INTEGER NOT NULL,
-                text TEXT NOT NULL, due TEXT);
+                text TEXT NOT NULL, due TEXT, priority INTEGER, remind TEXT);
              CREATE INDEX IF NOT EXISTS tasks_note ON tasks(note);
              CREATE TABLE IF NOT EXISTS properties(note INTEGER NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL,
                 value TEXT NOT NULL);
@@ -425,8 +431,8 @@ impl Index {
     /// Checkboxes across the vault: open ones only unless `all`.
     pub fn tasks(&self, all: bool) -> Result<Vec<TaskRow>> {
         let mut st = self.db.prepare_cached(
-            "SELECT n.path, n.title, t.line, t.done, t.text, t.due FROM tasks t JOIN notes n ON n.id = t.note
-             WHERE ?1 OR t.done = 0 ORDER BY t.due IS NULL, t.due, n.path, t.line",
+            "SELECT n.path, n.title, t.line, t.done, t.text, t.due, t.priority, t.remind FROM tasks t JOIN notes n ON n.id = t.note
+             WHERE ?1 OR t.done = 0 ORDER BY t.due IS NULL, t.due, coalesce(t.priority, 3), n.path, t.line",
         )?;
         st.query_map([all], |r| {
             Ok(TaskRow {
@@ -436,6 +442,8 @@ impl Index {
                 done: r.get(3)?,
                 text: r.get(4)?,
                 due: r.get(5)?,
+                priority: r.get(6)?,
+                remind: r.get(7)?,
             })
         })?
         .collect()
@@ -479,6 +487,73 @@ impl Index {
             }
         }
         Ok(out)
+    }
+
+    /// The values `key` holds across the vault, most used first, list items
+    /// one by one: the choices of a select.
+    pub fn property_values(&self, key: &str) -> Result<Vec<(String, usize)>> {
+        let mut st = self.db.prepare_cached("SELECT kind, value FROM properties WHERE key = ? AND value <> ''")?;
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for row in st.query_map([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (kind, value) = row?;
+            if kind == "list" {
+                for v in value.split(", ") {
+                    *counts.entry(v.to_owned()).or_default() += 1;
+                }
+            } else if kind != "raw" {
+                *counts.entry(value).or_default() += 1;
+            }
+        }
+        let mut out: Vec<_> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| fold(&a.0).cmp(&fold(&b.0))));
+        Ok(out)
+    }
+
+    /// Notes that set `key`, by path.
+    pub fn notes_with_property(&self, key: &str) -> Result<Vec<String>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT DISTINCT n.path FROM properties p JOIN notes n ON n.id = p.note WHERE p.key = ? ORDER BY n.path",
+        )?;
+        st.query_map([key], |r| r.get(0))?.collect()
+    }
+
+    /// The notes within `depth` links of `rel`, either way, at most `limit`:
+    /// (nodes with their distance, edges as indexes into nodes).
+    pub fn local_graph(&self, rel: &str, depth: usize, limit: usize) -> Result<Graph> {
+        let mut nodes: Vec<(String, usize)> = vec![(rel.to_owned(), 0)];
+        let mut edges = Vec::new();
+        let mut at = 0;
+        while at < nodes.len() {
+            let (path, d) = nodes[at].clone();
+            let mut near: Vec<String> = self
+                .outgoing(&path)?
+                .into_iter()
+                .filter_map(|(_, _, r)| match r {
+                    Resolved::One(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            near.extend(self.backlinks(&path)?.into_iter().map(|l| l.src));
+            for p in near {
+                if p == path {
+                    continue;
+                }
+                let j = match nodes.iter().position(|(n, _)| *n == p) {
+                    Some(j) => j,
+                    None if d < depth && nodes.len() < limit => {
+                        nodes.push((p, d + 1));
+                        nodes.len() - 1
+                    }
+                    None => continue,
+                };
+                let e = (at.min(j), at.max(j));
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+            at += 1;
+        }
+        Ok((nodes, edges))
     }
 
     /// The edits a rename needs in other notes: (path, new text). Links by
@@ -606,9 +681,9 @@ fn put(tx: &rusqlite::Transaction, rel: &str, text: &str, mtime_ns: i64, len: i6
     for t in &note.tags {
         ins.execute(params![id, t])?;
     }
-    let mut ins = tx.prepare_cached("INSERT INTO tasks(note, line, done, text, due) VALUES (?, ?, ?, ?, ?)")?;
+    let mut ins = tx.prepare_cached("INSERT INTO tasks(note, line, done, text, due, priority, remind) VALUES (?, ?, ?, ?, ?, ?, ?)")?;
     for t in &note.tasks {
-        ins.execute(params![id, t.line as i64, t.done, t.text, t.due])?;
+        ins.execute(params![id, t.line as i64, t.done, t.text, t.due, t.priority, t.remind])?;
     }
     let mut ins = tx.prepare_cached("INSERT INTO properties(note, key, kind, value) VALUES (?, ?, ?, ?)")?;
     for (k, v) in &note.frontmatter.fields {
@@ -887,5 +962,24 @@ mod tests {
         assert_eq!(remaining, [3, 1, 0]);
         assert_eq!(idx.count().unwrap(), 5);
         assert_eq!(idx.sync_some(&v, 2, |_, _| {}).unwrap().updated, 0);
+    }
+
+    #[test]
+    fn property_values_and_a_local_graph() {
+        let (v, mut idx) = seeded("graph");
+        v.save("Projects/x.md", "---\nstatus: doing\ntags: [a, b]\n---\n", None).unwrap();
+        v.save("Projects/y.md", "---\nstatus: todo\ntags: [a]\n---\n", None).unwrap();
+        idx.sync(&v, |_, _| {}).unwrap();
+        assert_eq!(idx.property_values("status").unwrap(), [("doing".into(), 2), ("todo".into(), 1)]);
+        assert_eq!(idx.property_values("tags").unwrap(), [("a".into(), 2), ("b".into(), 1)]);
+        assert_eq!(idx.notes_with_property("status").unwrap(), ["Dự án.md", "Projects/x.md", "Projects/y.md"]);
+
+        let (nodes, edges) = idx.local_graph("Dự án.md", 1, 50).unwrap();
+        let names: Vec<_> = nodes.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        assert_eq!(names, [("Dự án.md", 0), ("Ideas/Ý tưởng.md", 1)]);
+        assert_eq!(edges, [(0, 1)]);
+        let (nodes, _) = idx.local_graph("Dự án.md", 2, 50).unwrap();
+        assert!(nodes.iter().any(|(p, d)| p == "Other/Trùng.md" && *d == 2));
+        assert_eq!(idx.local_graph("Dự án.md", 2, 2).unwrap().0.len(), 2);
     }
 }

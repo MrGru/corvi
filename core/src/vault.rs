@@ -58,6 +58,8 @@ impl std::fmt::Display for SaveError {
     }
 }
 
+impl std::error::Error for SaveError {}
+
 impl From<io::Error> for SaveError {
     fn from(e: io::Error) -> Self {
         SaveError::Io(e)
@@ -502,24 +504,36 @@ impl Vault {
 
     // -- properties and tasks ---------------------------------------------
 
-    /// Sets one frontmatter key of a note that is still at `expected`.
-    pub fn set_property(&self, rel: &str, key: &str, value: &md::Value, expected: Rev) -> Result<Rev, SaveError> {
+    /// Rewrites a note that is still at `expected` with `f`, which refuses
+    /// with a reason. Every property and task edit goes through here.
+    pub fn edit(&self, rel: &str, expected: Rev, f: impl FnOnce(&str) -> Result<String, String>) -> Result<Rev, SaveError> {
         let doc = self.read(rel)?;
         if doc.rev != expected {
             return Err(SaveError::Conflict { disk: Some(doc) });
         }
-        let text = md::set_field(&doc.text, key, value).map_err(|e| SaveError::Io(io::Error::other(e)))?;
+        let text = f(&doc.text).map_err(|e| SaveError::Io(io::Error::other(e)))?;
         self.save(rel, &text, Some(expected))
     }
 
+    /// Sets one frontmatter key of a note that is still at `expected`.
+    pub fn set_property(&self, rel: &str, key: &str, value: &md::Value, expected: Rev) -> Result<Rev, SaveError> {
+        self.edit(rel, expected, |t| md::set_field(t, key, value))
+    }
+
+    pub fn remove_property(&self, rel: &str, key: &str, expected: Rev) -> Result<Rev, SaveError> {
+        self.edit(rel, expected, |t| md::remove_field(t, key))
+    }
+
+    pub fn rename_property(&self, rel: &str, from: &str, to: &str, expected: Rev) -> Result<Rev, SaveError> {
+        self.edit(rel, expected, |t| md::rename_field(t, from, to))
+    }
+
     pub fn toggle_task(&self, rel: &str, line: usize, expected: Rev) -> Result<Rev, SaveError> {
-        let doc = self.read(rel)?;
-        if doc.rev != expected {
-            return Err(SaveError::Conflict { disk: Some(doc) });
-        }
-        let text = md::toggle_task(&doc.text, line)
-            .ok_or_else(|| SaveError::Io(io::Error::other("no checkbox on that line")))?;
-        self.save(rel, &text, Some(expected))
+        self.edit(rel, expected, |t| md::toggle_task(t, line).ok_or_else(|| "no checkbox on that line".into()))
+    }
+
+    pub fn set_task_remind(&self, rel: &str, line: usize, at: Option<&str>, expected: Rev) -> Result<Rev, SaveError> {
+        self.edit(rel, expected, |t| md::set_task_remind(t, line, at).ok_or_else(|| "no checkbox on that line".into()))
     }
 
     // -- backup -----------------------------------------------------------

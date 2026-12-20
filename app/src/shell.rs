@@ -115,6 +115,7 @@ fn main_area() -> impl IntoElement {
             Main::Search => pages::search().into_element(),
             Main::Tasks => pages::tasks().into_element(),
             Main::Unresolved => pages::unresolved().into_element(),
+            Main::Properties => pages::properties().into_element(),
             Main::View(file) => crate::views_ui::view_page(file).into_element(),
         }))
 }
@@ -241,6 +242,7 @@ pub fn sidebar() -> View {
         .child(nav("⌕", "Tìm kiếm", Main::Search))
         .child(nav("☐", "Việc cần làm", Main::Tasks))
         .child(nav("⚠", "Liên kết hỏng", Main::Unresolved))
+        .child(nav("≡", "Thuộc tính", Main::Properties))
         .child(when(
             move || store.favorites.with(|f| !f.is_empty()),
             move || {

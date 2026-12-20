@@ -1,8 +1,8 @@
-//! Full pages: the welcome screen, search, tasks and broken links.
+//! Full pages: the welcome screen, search, tasks, broken links and properties.
 
 use std::{path::PathBuf, time::Duration};
 
-use nsh_base::theme;
+use nsh_base::{menu, menu_item, theme};
 use nsh_core::prelude::*;
 
 use corvi_core::index::{Hit, Resolved, TaskRow};
@@ -151,41 +151,59 @@ pub fn search() -> impl IntoElement {
         )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TaskFilter {
+    Open,
+    Today,
+    All,
+}
+
 pub fn tasks() -> impl IntoElement {
     let store = store();
-    let all = signal(false);
+    let filter = signal(TaskFilter::Open);
     let rows = signal(Vec::<TaskRow>::new());
+    let today = move || chrono::Local::now().format("%Y-%m-%d").to_string();
     let reload = move || {
         spawn(async move {
-            let found = store.tasks(all.get_untracked()).await;
+            let f = filter.get_untracked();
+            let mut found = store.tasks(f == TaskFilter::All).await;
+            if f == TaskFilter::Today {
+                let t = today();
+                found.retain(|r| {
+                    r.due.as_deref().is_some_and(|d| d <= t.as_str())
+                        || r.remind.as_deref().is_some_and(|d| &d[..10] <= t.as_str())
+                });
+            }
             rows.set(found);
         });
     };
     effect(move || {
-        let _ = all.get();
-        // Also after any edit to the open note.
+        let _ = filter.get();
+        // Also once indexing lists the notes, and after any edit.
+        store.notes.with(|_| ());
         store.save_state.with(|_| ());
         reload();
     });
+    let choice = move |label: &'static str, f: TaskFilter| {
+        ui::btn(label, Variant::Ghost, Size::Sm, move || filter.set(f))
+            .test_id(&format!("tasks-{label}"))
+            .selected(move || filter.get() == f)
+            .style_with(move |s| if filter.get() == f { s.bg(theme().secondary) } else { s })
+    };
     page("Việc cần làm")
         .child(
             view()
                 .flex_row()
-                .gap_2()
+                .items_center()
+                .gap_1()
                 .px_6()
                 .pb_2()
-                .child(
-                    ui::btn("Chưa xong", Variant::Secondary, Size::Sm, move || {
-                        all.set(false)
-                    })
-                    .selected(move || !all.get()),
-                )
-                .child(
-                    ui::btn("Tất cả", Variant::Ghost, Size::Sm, move || {
-                        all.set(true)
-                    })
-                    .selected(move || all.get()),
-                ),
+                .role(AccessibilityRole::Radiogroup)
+                .child(choice("Chưa xong", TaskFilter::Open))
+                .child(choice("Hôm nay", TaskFilter::Today))
+                .child(choice("Tất cả", TaskFilter::All))
+                .child(view().flex_1())
+                .child(ui::muted("Ưu tiên 🔺⏫🔼🔽⏬ · hạn 📅 2027-01-31 · nhắc ⏰ 2027-01-31 09:00")),
         )
         .child(
             list(
@@ -195,6 +213,20 @@ pub fn tasks() -> impl IntoElement {
                     let done = move || task.with(|t| t.as_ref().is_some_and(|t| t.done));
                     let get = move |f: fn(&TaskRow) -> String| {
                         task.with(|t| t.as_ref().map(f).unwrap_or_default())
+                    };
+                    let snooze = move |at: Option<String>| {
+                        let Some(t) = task.get_untracked() else { return };
+                        store.spawn(async move {
+                            if store.snooze(t, at).await {
+                                reload();
+                            }
+                        });
+                    };
+                    let in_minutes = move |m: i64| {
+                        (chrono::Local::now() + chrono::Duration::minutes(m)).format("%Y-%m-%d %H:%M").to_string()
+                    };
+                    let tomorrow = move || {
+                        (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d 09:00").to_string()
                     };
                     view()
                         .flex_row()
@@ -221,11 +253,22 @@ pub fn tasks() -> impl IntoElement {
                             });
                         }))
                         .child(
+                            ui::muted(move || {
+                                SharedString::from(task.with(|t| {
+                                    t.as_ref()
+                                        .and_then(|t| t.priority)
+                                        .and_then(|p| corvi_core::md::PRIORITIES.iter().find(|(_, l)| *l == p))
+                                        .map_or("", |(m, _)| m)
+                                }))
+                            })
+                            .w(px(18.0)),
+                        )
+                        .child(
                             ui::row(|| false, move || store.open(get(|t| t.path.clone())))
                                 .flex_1()
                                 .child(
                                     ui::row_label(move || {
-                                        SharedString::from(get(|t| t.text.clone()))
+                                        SharedString::from(crate::actions::clean_task_text(&get(|t| t.text.clone())))
                                     })
                                     .style_with(move |s| {
                                         if done() {
@@ -236,19 +279,21 @@ pub fn tasks() -> impl IntoElement {
                                     }),
                                 )
                                 .child(when(
+                                    move || task.with(|t| t.as_ref().is_some_and(|t| t.due.is_some())),
                                     move || {
-                                        task.with(|t| t.as_ref().is_some_and(|t| t.due.is_some()))
-                                    },
-                                    move || {
+                                        let late = move || {
+                                            task.with(|t| {
+                                                t.as_ref().is_some_and(|t| !t.done && t.due.as_deref().is_some_and(|d| d < today().as_str()))
+                                            })
+                                        };
                                         ui::badge(move || {
                                             SharedString::from(format!(
-                                                "📅 {}",
-                                                task.with(|t| t
-                                                    .as_ref()
-                                                    .and_then(|t| t.due.clone())
-                                                    .unwrap_or_default())
+                                                "📅 {}{}",
+                                                task.with(|t| t.as_ref().and_then(|t| t.due.clone()).unwrap_or_default()),
+                                                if late() { " · quá hạn" } else { "" }
                                             ))
                                         })
+                                        .style_with(move |s| if late() { s.bg(theme().destructive.opacity(0.14)) } else { s })
                                     },
                                 ))
                                 .child(
@@ -256,6 +301,32 @@ pub fn tasks() -> impl IntoElement {
                                         .max_w(px(200.0))
                                         .number_of_lines(1),
                                 ),
+                        )
+                        .child(
+                            menu()
+                                .offset(px(4.0))
+                                .popup_style(|s| {
+                                    s.p_1()
+                                        .rounded_lg()
+                                        .bg(move || theme().popover)
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .shadow_md()
+                                })
+                                .trigger(
+                                    ui::muted(move || {
+                                        SharedString::from(match get(|t| t.remind.clone().unwrap_or_default()) {
+                                            r if r.is_empty() => "⏰ Nhắc…".to_owned(),
+                                            r => format!("⏰ {r}"),
+                                        })
+                                    })
+                                    .px_2()
+                                    .py_1(),
+                                )
+                                .child(menu_row("Sau 10 phút", move || snooze(Some(in_minutes(10)))))
+                                .child(menu_row("Sau 1 giờ", move || snooze(Some(in_minutes(60)))))
+                                .child(menu_row("Sáng mai 09:00", move || snooze(Some(tomorrow()))))
+                                .child(menu_row("Bỏ nhắc", move || snooze(None))),
                         )
                 },
             )
@@ -272,6 +343,191 @@ pub fn tasks() -> impl IntoElement {
             ))
             .flex_1(),
         )
+}
+
+pub fn menu_row(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
+    menu_item()
+        .on_select(on_select)
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.bg(move || theme().accent))
+        .child(text(label).text_sm())
+}
+
+/// Every property name in the vault: its kind, how many notes use it, and a
+/// rename across all of them with a preview, a confirmation and an undo.
+pub fn properties() -> impl IntoElement {
+    let store = store();
+    let keys = signal(Vec::<(String, String, usize)>::new());
+    let reload = move || {
+        spawn(async move {
+            let k = store.property_keys().await;
+            keys.set(k);
+        });
+    };
+    // Again once indexing lists the notes, and after every save.
+    effect(move || {
+        store.notes.with(|_| ());
+        store.save_state.with(|_| ());
+        reload();
+    });
+    let editing = signal(None::<String>);
+    let new_name = signal(String::new());
+    let plan = signal(None::<(Vec<String>, Vec<String>)>);
+    let last = signal(None::<crate::actions::KeyRename>);
+    let busy = signal(false);
+    let preview = move || {
+        let (Some(from), to) = (editing.get_untracked(), new_name.get_untracked().trim().to_owned()) else { return };
+        if !corvi_core::md::is_key(&to) || to == from {
+            store.say(format!("“{to}” không dùng được làm tên thuộc tính."), true);
+            return;
+        }
+        spawn(async move {
+            let p = store.rename_key_plan(from, to).await;
+            plan.set(Some(p));
+        });
+    };
+    let apply = move || {
+        let (Some(from), to) = (editing.get_untracked(), new_name.get_untracked().trim().to_owned()) else { return };
+        busy.set(true);
+        store.spawn(async move {
+            let r = store.rename_key(from, to).await;
+            busy.set(false);
+            editing.set(None);
+            plan.set(None);
+            last.set(Some(r));
+            reload();
+        });
+    };
+    page("Thuộc tính")
+        .child(ui::muted("Mọi tên thuộc tính trong frontmatter của kho. Đổi tên một thuộc tính sửa đúng khóa đó trong từng note, giữ nguyên giá trị.").px_6().pb_2())
+        .child(when(
+            move || last.with(Option::is_some),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .mx_6()
+                    .mb_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(move || theme().radius)
+                    .bg(move || theme().muted)
+                    .role(AccessibilityRole::Alert)
+                    .child(
+                        text(move || {
+                            SharedString::from(last.with(|l| {
+                                l.as_ref()
+                                    .map(|l| format!("Đã đổi “{}” thành “{}” trong {} note.", l.from, l.to, l.changed.len()))
+                                    .unwrap_or_default()
+                            }))
+                        })
+                        .text_sm()
+                        .flex_1(),
+                    )
+                    .child(ui::btn("Hoàn tác", Variant::Outline, Size::Sm, move || {
+                        let Some(r) = last.get_untracked() else { return };
+                        last.set(None);
+                        store.spawn(async move {
+                            let (from, to) = (r.from.clone(), r.to.clone());
+                            let n = store.undo_rename_key(r).await;
+                            store.say(format!("Đã trả “{to}” về “{from}” trong {n} note."), false);
+                            reload();
+                        });
+                    }))
+                    .child(ui::icon_btn("×", "Đóng thông báo", move || last.set(None)))
+            },
+        ))
+        .child(
+            scroll().flex_1().child(
+                view().px_6().pb_6().child(each(
+                    move || keys.get(),
+                    |k| k.0.clone(),
+                    move |k, _| {
+                        let key = move || k.with(|k| k.0.clone());
+                        let open = move || editing.with(|e| e.as_deref() == Some(k.with(|k| k.0.clone()).as_str()));
+                        view()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(move || theme().border)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .min_h(px(36.0))
+                                    .child(text(move || SharedString::from(key())).text_sm().font_weight(FontWeight::MEDIUM).flex_1())
+                                    .child(ui::badge(move || SharedString::from(crate::editor_pane::kind_name(&k.with(|k| k.1.clone())))))
+                                    .child(ui::muted(move || SharedString::from(format!("{} note", k.with(|k| k.2)))).w(px(72.0)).text_right())
+                                    .child(
+                                        ui::btn("Đổi tên…", Variant::Ghost, Size::Sm, move || {
+                                            new_name.set(key());
+                                            plan.set(None);
+                                            editing.set(Some(key()));
+                                        })
+                                        .disabled(move || store.read_only.get()),
+                                    ),
+                            )
+                            .child(when(open, move || {
+                                view()
+                                    .gap_2()
+                                    .pb_3()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                ui::field("Tên mới", new_name)
+                                                    .test_id("prop-rename")
+                                                    .auto_focus(true)
+                                                    .flex_1()
+                                                    .on_change(move |_: &str| plan.set(None))
+                                                    .on_submit(move |_: &str| preview()),
+                                            )
+                                            .child(ui::btn("Xem trước", Variant::Secondary, Size::Sm, preview))
+                                            .child(ui::btn("Hủy", Variant::Ghost, Size::Sm, move || {
+                                                editing.set(None);
+                                                plan.set(None);
+                                            })),
+                                    )
+                                    .child(when(
+                                        move || plan.with(Option::is_some),
+                                        move || {
+                                            let summary = move || {
+                                                plan.with(|p| {
+                                                    let Some((change, skip)) = p else { return String::new() };
+                                                    let mut names: Vec<&str> = change.iter().take(5).map(|p| p.trim_end_matches(".md")).collect();
+                                                    if change.len() > 5 {
+                                                        names.push("…");
+                                                    }
+                                                    let mut s = format!("Sẽ đổi trong {} note: {}.", change.len(), names.join(", "));
+                                                    if !skip.is_empty() {
+                                                        s.push_str(&format!(" Bỏ qua {} note đã có “{}”.", skip.len(), new_name.get_untracked().trim()));
+                                                    }
+                                                    s
+                                                })
+                                            };
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(ui::muted(move || SharedString::from(summary())).flex_1())
+                                                .child(
+                                                    ui::btn("Xác nhận đổi tên", Variant::Primary, Size::Sm, apply)
+                                                        .disabled(move || busy.get() || plan.with(|p| p.as_ref().is_none_or(|p| p.0.is_empty()))),
+                                                )
+                                        },
+                                    ))
+                            }))
+                    },
+                )),
+            ),
+        )
+        .child(when(move || keys.with(Vec::is_empty), || ui::empty("Chưa note nào có frontmatter.")))
 }
 
 pub fn unresolved() -> impl IntoElement {

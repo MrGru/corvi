@@ -21,6 +21,16 @@ pub enum Layout {
     Gallery,
 }
 
+/// How much a calendar shows at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Span {
+    #[default]
+    Month,
+    Week,
+    Day,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
@@ -74,6 +84,62 @@ pub struct ViewDef {
     /// Calendar: the date property.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_field: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub span: Span,
+    /// Table column widths in points, by key (`title` included).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub widths: BTreeMap<String, f32>,
+    /// Kanban: the most cards a column should hold, by group.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, usize>,
+    /// Gallery: the property holding a card's cover image (a vault path or URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// A note in `.notes/templates` that new records of this view start from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+pub const DEFAULT_WIDTH: f32 = 140.0;
+
+impl ViewDef {
+    pub fn width(&self, key: &str) -> f32 {
+        self.widths.get(key).copied().unwrap_or(if key == "title" { 260.0 } else { DEFAULT_WIDTH })
+    }
+
+    /// The properties a new record gets so it shows in this view: the
+    /// values its `is` filters ask for.
+    pub fn new_record_props(&self) -> Vec<(String, String)> {
+        self.filters
+            .iter()
+            .filter(|f| f.op == Op::Is && !f.value.is_empty() && f.key != "title" && f.key != "path")
+            .map(|f| (f.key.clone(), f.value.clone()))
+            .collect()
+    }
+}
+
+/// How a filter reads in the UI.
+pub fn op_label(op: Op) -> &'static str {
+    match op {
+        Op::Is => "là",
+        Op::IsNot => "không là",
+        Op::Contains => "chứa",
+        Op::Empty => "trống",
+        Op::NotEmpty => "có giá trị",
+        Op::Before => "trước",
+        Op::After => "sau",
+    }
+}
+
+pub const OPS: [Op; 7] = [Op::Is, Op::IsNot, Op::Contains, Op::Empty, Op::NotEmpty, Op::Before, Op::After];
+
+/// Whether a filter with `op` needs a value.
+pub fn needs_value(op: Op) -> bool {
+    !matches!(op, Op::Empty | Op::NotEmpty)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +235,28 @@ pub fn group<'a>(def: &ViewDef, records: &'a [Record]) -> Vec<(String, Vec<&'a R
         groups.push(empty);
     }
     groups
+}
+
+/// One summary per column: the sum when every filled cell is a number,
+/// otherwise how many cells are filled.
+pub fn totals(columns: &[String], records: &[Record]) -> Vec<Total> {
+    columns
+        .iter()
+        .map(|c| {
+            let filled: Vec<&str> = records.iter().map(|r| r.get(c)).filter(|v| !v.is_empty()).collect();
+            let nums: Option<Vec<f64>> = filled.iter().map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite())).collect();
+            match nums {
+                Some(n) if !n.is_empty() => Total::Sum(n.iter().sum()),
+                _ => Total::Filled(filled.len()),
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Total {
+    Sum(f64),
+    Filled(usize),
 }
 
 fn matches(r: &Record, f: &Filter) -> bool {
@@ -274,5 +362,38 @@ mod tests {
             ..table
         };
         assert_eq!(records(&idx, &filtered).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn totals_sum_numbers_and_count_the_rest() {
+        let rec = |p: &[(&str, &str)]| Record {
+            path: String::new(),
+            title: String::new(),
+            props: p.iter().map(|(k, v)| (k.to_string(), ("text".into(), v.to_string()))).collect(),
+        };
+        let rows = [rec(&[("h", "2"), ("s", "todo")]), rec(&[("h", "1.5")]), rec(&[("s", "x"), ("h", "")])];
+        let cols = ["h".to_string(), "s".into(), "none".into()];
+        assert_eq!(totals(&cols, &rows), [Total::Sum(3.5), Total::Filled(2), Total::Filled(0)]);
+    }
+
+    #[test]
+    fn a_view_keeps_its_own_config() {
+        let dir = std::env::temp_dir().join(format!("corvi-views-cfg-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let v = Vault::open(&dir).unwrap();
+        let mut def = starter_views().remove(0).1;
+        def.filters.push(Filter { key: "status".into(), op: Op::Is, value: "doing".into() });
+        def.sort = vec![Sort { key: "due".into(), desc: true }, Sort { key: "title".into(), desc: false }];
+        def.widths.insert("due".into(), 180.0);
+        def.limits.insert("doing".into(), 3);
+        def.span = Span::Week;
+        def.cover = Some("cover".into());
+        save(&v, "x", &def).unwrap();
+        let back = load(&v).remove(0).1.unwrap();
+        assert_eq!(back, def);
+        assert_eq!((back.width("due"), back.width("status"), back.width("title")), (180.0, DEFAULT_WIDTH, 260.0));
+        assert_eq!(back.new_record_props(), [("status".to_string(), "doing".to_string())]);
+        // An old file without the new keys still reads.
+        let old: ViewDef = serde_json::from_str(r#"{"version":1,"name":"a"}"#).unwrap();
+        assert_eq!(old.span, Span::Month);
     }
 }

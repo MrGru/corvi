@@ -399,6 +399,79 @@ fn trash() -> impl IntoElement {
         .child(ui::muted("Các tệp nằm trong .notes/trash của kho; xóa hẳn bằng trình quản lý tệp khi bạn chắc chắn.").p_4())
 }
 
+/// A `corvi://` link from outside that would write: says what it would do
+/// and waits for a yes. Anyone can make such a link, so nothing is written
+/// before the person agrees.
+pub fn link_confirm() -> impl IntoElement {
+    use corvi_core::convert::DeepLink;
+    let store = store();
+    when(
+        move || store.pending_link.with(Option::is_some),
+        move || {
+            let what = move || {
+                store.pending_link.with(|l| match l {
+                    Some(DeepLink::New { folder, title, text }) => format!(
+                        "Một liên kết bên ngoài muốn tạo note “{title}”{} với {} ký tự nội dung.",
+                        if folder.is_empty() { String::new() } else { format!(" trong {folder}") },
+                        text.chars().count()
+                    ),
+                    Some(DeepLink::Append { path, text }) => {
+                        format!("Một liên kết bên ngoài muốn nối {} ký tự vào cuối “{path}”.", text.chars().count())
+                    }
+                    _ => String::new(),
+                })
+            };
+            let body = move || {
+                store.pending_link.with(|l| match l {
+                    Some(DeepLink::New { text, .. } | DeepLink::Append { text, .. }) => {
+                        text.chars().take(400).collect::<String>()
+                    }
+                    _ => String::new(),
+                })
+            };
+            let deny = move || store.pending_link.set(None);
+            dialog()
+                .on_cancel(deny)
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .bg(move || theme().foreground.opacity(0.18))
+                .child(
+                    ui::popup_surface()
+                        .w_full()
+                        .max_w(px(480.0))
+                        .p_4()
+                        .gap_3()
+                        .role(AccessibilityRole::Alert)
+                        .child(ui::title("Cho phép liên kết corvi://?"))
+                        .child(text(move || SharedString::from(what())).text_sm())
+                        .child(
+                            text(move || SharedString::from(body()))
+                                .text_xs()
+                                .font_family("monospace")
+                                .p_2()
+                                .rounded(move || theme().radius)
+                                .bg(move || theme().muted)
+                                .number_of_lines(8),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .justify_end()
+                                .gap_2()
+                                .child(ui::btn("Từ chối", Variant::Ghost, Size::Md, deny))
+                                .child(ui::btn("Cho phép", Variant::Primary, Size::Md, move || {
+                                    if let Some(l) = store.pending_link.get_untracked() {
+                                        store.pending_link.set(None);
+                                        store.follow_link(l);
+                                    }
+                                })),
+                        ),
+                )
+        },
+    )
+}
+
 fn rename() -> impl IntoElement {
     let store = store();
     let current = store

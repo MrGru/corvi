@@ -142,12 +142,12 @@ pub fn icon_btn(
 /// A checkbox: a glyph that follows `checked`, with its name for screen readers.
 pub fn check(
     checked: impl Fn() -> bool + Copy + 'static,
-    label: &'static str,
+    label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     button()
         .on_press(on_press)
-        .accessibility_label(label)
+        .accessibility_label(label.into())
         .selected(checked)
         .size(px(28.0))
         .items_center()
@@ -189,6 +189,25 @@ pub fn field(placeholder: &'static str, value: Signal<String>) -> Input {
         .border_1()
         .border_color(move || theme().input)
         .focus(|s| s.border_color(move || theme().ring))
+}
+
+/// An inline field in a table cell: no frame until hovered or focused.
+pub fn cell_field(value: impl IntoReactive<String>) -> Input {
+    input()
+        .value(value)
+        .caret_color(|| color(theme().primary))
+        .selection_color(|| color(theme().primary.opacity(0.25)))
+        .h_7()
+        .px_2()
+        .text_sm()
+        .text_color(move || theme().foreground)
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().background.opacity(0.0))
+        .transition_colors()
+        .duration(motion::INSTANT)
+        .hover(|s| s.border_color(move || theme().input))
+        .focus(|s| s.border_color(move || theme().ring).bg(move || theme().background))
 }
 
 /// A multi-line field.

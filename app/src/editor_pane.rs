@@ -19,7 +19,7 @@ use corvi_core::{index::Resolved, md};
 
 use crate::{
     commands, rich,
-    store::{Overlay, SaveState, Store, store},
+    store::{FileEdit, Overlay, SaveState, Store, store},
     ui::{self, Size, Variant},
 };
 
@@ -677,7 +677,13 @@ fn status_line() -> impl IntoElement {
                         .duration(ui::motion::FAST),
                 )
                 .child(ui::muted(move || {
-                    SharedString::from(format!("{} từ", store.words.get()))
+                    let c = store.words.get();
+                    SharedString::from(format!(
+                        "{} từ · {} ký tự · {} phút đọc",
+                        c.words,
+                        c.chars,
+                        c.minutes()
+                    ))
                 }))
                 .child(ui::muted(state).accessibility_live_region(|| nsh_core::LiveRegion::Polite))
                 .child(when(
@@ -707,6 +713,332 @@ fn status_line() -> impl IntoElement {
                 ))
         },
     )
+}
+
+/// Vietnamese name of a property kind, for hints and errors.
+pub(crate) fn kind_name(kind: &str) -> &'static str {
+    match kind {
+        "number" => "số",
+        "date" => "ngày (YYYY-MM-DD)",
+        "checkbox" => "true hoặc false",
+        "list" => "danh sách, cách nhau bằng dấu phẩy",
+        _ => "chữ",
+    }
+}
+
+/// Sets or removes one property of the open note, through the editor.
+fn edit_prop(store: Store, edit: FileEdit) {
+    let Some(path) = store.open_path() else { return };
+    store.spawn(async move {
+        store.edit_file(path, edit).await;
+    });
+}
+
+/// The open note's frontmatter, editable by kind. Every edit changes one key
+/// and keeps the other bytes (`md::set_field` / `md::remove_field`).
+fn properties() -> impl IntoElement {
+    let store = store();
+    let i = store.inspector;
+    let locked = move || store.read_only.get() || i.with(|i| i.yaml_error.is_some());
+    let new_key = signal(String::new());
+    let new_value = signal(String::new());
+    let add = move || {
+        let key = new_key.get_untracked().trim().to_owned();
+        if key.is_empty() {
+            return;
+        }
+        if !md::is_key(&key) {
+            store.say(format!("“{key}” không dùng được làm tên thuộc tính (không chứa “:”, không bắt đầu bằng ký hiệu)."), true);
+            return;
+        }
+        if i.with_untracked(|i| i.props.iter().any(|(k, _)| *k == key)) {
+            store.say(format!("Note đã có thuộc tính “{key}”."), true);
+            return;
+        }
+        let value = md::parse_input("null", &new_value.get_untracked()).unwrap_or(md::Value::Null);
+        edit_prop(store, FileEdit::Set(key, value));
+        new_key.set(String::new());
+        new_value.set(String::new());
+    };
+    view()
+        .child(when(
+            move || i.with(|i| i.yaml_error.is_some()),
+            move || {
+                text(move || {
+                    SharedString::from(format!(
+                        "YAML lỗi, giữ nguyên tệp: {}",
+                        i.with(|i| i.yaml_error.clone().unwrap_or_default())
+                    ))
+                })
+                .text_xs()
+                .px_2()
+                .text_color(move || theme().destructive)
+            },
+        ))
+        .child(when(
+            move || i.with(|i| i.props.is_empty() && i.yaml_error.is_none()),
+            || ui::muted("Không có.").px_2(),
+        ))
+        .child(each(
+            move || i.with(|i| i.props.clone()),
+            // The value is part of the key: a row is made again when its value
+            // changes, so its draft never outlives what it was a draft of.
+            |(k, v)| (k.clone(), v.kind(), v.display()),
+            move |p, _| prop_row(store, p.get_untracked(), locked),
+        ))
+        .child(when(
+            move || i.with(|i| i.times.is_some()),
+            move || {
+                let t = move |f: fn(&(String, String)) -> String| {
+                    i.with(|i| i.times.as_ref().map(f).unwrap_or_default())
+                };
+                view()
+                    .px_2()
+                    .py_0p5()
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .child(ui::muted("tạo lúc").w(px(84.0)))
+                            .child(ui::muted(move || SharedString::from(t(|t| t.0.clone())))),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .child(ui::muted("sửa lúc").w(px(84.0)))
+                            .child(ui::muted(move || SharedString::from(t(|t| t.1.clone())))),
+                    )
+            },
+        ))
+        .child(when(
+            move || !locked(),
+            move || {
+                view()
+                    .flex_row()
+                    .gap_1()
+                    .px_2()
+                    .pt_1()
+                    .child(
+                        ui::field("Tên mới", new_key)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_7()
+                            .px_2()
+                            .text_xs()
+                            .test_id("prop-new-key")
+                            .on_submit(move |_: &str| add()),
+                    )
+                    .child(
+                        ui::field("Giá trị", new_value)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_7()
+                            .px_2()
+                            .text_xs()
+                            .test_id("prop-new-value")
+                            .on_submit(move |_: &str| add()),
+                    )
+                    .child(ui::icon_btn("+", "Thêm thuộc tính", add))
+            },
+        ))
+}
+
+fn prop_row(
+    store: Store,
+    (key, value): (String, md::Value),
+    locked: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let kind = value.kind();
+    let editor = match &value {
+        md::Value::Bool(on) => {
+            let (on, k) = (*on, key.clone());
+            ui::check(
+                move || on,
+                "Bật/tắt",
+                move || edit_prop(store, FileEdit::Set(k.clone(), md::Value::Bool(!on))),
+            )
+            .accessibility_label(key.clone())
+            .disabled(locked)
+            .into_element()
+        }
+        md::Value::Raw(_) => ui::muted("Cấu trúc YAML lồng, sửa trong nguồn (⌘⇧M).")
+            .flex_1()
+            .into_element(),
+        v => {
+            let shown = v.display();
+            let draft = signal(shown.clone());
+            let committed = signal(shown.clone());
+            let key2 = key.clone();
+            let commit = move || {
+                let text = draft.get_untracked();
+                if text == committed.get_untracked() {
+                    return;
+                }
+                committed.set(text.clone());
+                match md::parse_input(kind, &text) {
+                    Some(v) => edit_prop(store, FileEdit::Set(key2.clone(), v)),
+                    None => {
+                        // Back to what the file holds, so the field never shows an unsaved value.
+                        draft.set(shown.clone());
+                        committed.set(shown.clone());
+                        store.say(
+                            format!("“{key2}” cần {}: “{text}” không hợp lệ.", kind_name(kind)),
+                            true,
+                        );
+                    }
+                }
+            };
+            let commit2 = commit.clone();
+            ui::field(
+                match kind {
+                    "date" => "YYYY-MM-DD",
+                    "list" => "a, b, c",
+                    _ => "Trống",
+                },
+                draft,
+            )
+            .flex_1()
+            .min_w(px(0.0))
+            .h_7()
+            .px_2()
+            .text_xs()
+            .test_id(&format!("prop-{key}"))
+            .disabled(locked)
+            .on_submit(move |_: &str| commit())
+            .on_blur(commit2)
+            .into_element()
+        }
+    };
+    let k = key.clone();
+    let link = match &value {
+        md::Value::Text(t) => md::link_of(t),
+        _ => None,
+    };
+    let list = match &value {
+        md::Value::List(l) => Some(l.clone()),
+        _ => None,
+    };
+    let current = value.display();
+    let choices = {
+        let key = key.clone();
+        move || {
+            store.inspector.with(|i| {
+                i.choices
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_default()
+            })
+        }
+    };
+    let selectable = matches!(kind, "text" | "list" | "null");
+    let pick = stored((key.clone(), list.clone(), current.clone()));
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_0p5()
+        .child(ui::muted(SharedString::from(key.clone())).w(px(84.0)).number_of_lines(1))
+        .child(editor)
+        .child(when({
+            let has = link.is_some();
+            move || has
+        }, {
+            let link = link.clone();
+            move || {
+                let url = link.clone().unwrap_or_default();
+                let what = if url.starts_with("mailto:") {
+                    "Gửi email"
+                } else if url.starts_with("tel:") {
+                    "Gọi số này"
+                } else {
+                    "Mở trang web"
+                };
+                ui::icon_btn("↗", what, move || {
+                    let url = url.clone();
+                    store.spawn(async move {
+                        if !open_url(url.clone()).await {
+                            store.say(format!("Không mở được {url}"), true);
+                        }
+                    });
+                })
+            }
+        }))
+        .child(when(
+            {
+                let choices = choices.clone();
+                move || selectable && !locked() && !choices().is_empty()
+            },
+            move || {
+                let choices = choices.clone();
+                nsh_base::menu()
+                    .offset(px(4.0))
+                    .popup_style(|s| {
+                        s.p_1()
+                            .rounded_lg()
+                            .bg(move || theme().popover)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .shadow_md()
+                    })
+                    .trigger(
+                        ui::muted("▾")
+                            .w(px(20.0))
+                            .text_center()
+                            .label(format!("Chọn giá trị đã dùng cho {}", pick.with(|p| p.0.clone()))),
+                    )
+                    .child(each(
+                        choices,
+                        |c| c.clone(),
+                        move |c, _| {
+                            let on = move || {
+                                pick.with(|(_, list, cur)| match list {
+                                    Some(l) => l.contains(&c.get()),
+                                    None => *cur == c.get(),
+                                })
+                            };
+                            nsh_base::menu_item()
+                                .on_select(move || {
+                                    let (key, list, _) = pick.get();
+                                    let v = c.get();
+                                    let value = match list {
+                                        // A list is a multi-select: a choice goes in or out.
+                                        Some(mut l) => {
+                                            if let Some(i) = l.iter().position(|x| *x == v) {
+                                                l.remove(i);
+                                            } else {
+                                                l.push(v);
+                                            }
+                                            md::Value::List(l)
+                                        }
+                                        None => md::parse_input("null", &v).unwrap_or(md::Value::Text(v)),
+                                    };
+                                    edit_prop(store, FileEdit::Set(key, value));
+                                })
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .hover(|s| s.bg(move || theme().accent))
+                                .focus(|s| s.bg(move || theme().accent))
+                                .child(
+                                    text(move || SharedString::from(format!("{} {}", if on() { "✓" } else { "  " }, c.get())))
+                                        .text_sm(),
+                                )
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || !locked(),
+            move || {
+                let k = k.clone();
+                ui::icon_btn("×", format!("Xóa thuộc tính {k}"), move || {
+                    edit_prop(store, FileEdit::Remove(k.clone()))
+                })
+            },
+        ))
 }
 
 /// Outline, properties, backlinks and the links out of the open note.
@@ -755,46 +1087,7 @@ pub fn inspector() -> View {
                     },
                 ))
                 .child(ui::section("THUỘC TÍNH"))
-                .child(when(
-                    move || i.with(|i| i.yaml_error.is_some()),
-                    move || {
-                        text(move || {
-                            SharedString::from(format!(
-                                "YAML lỗi, giữ nguyên tệp: {}",
-                                i.with(|i| i.yaml_error.clone().unwrap_or_default())
-                            ))
-                        })
-                        .text_xs()
-                        .px_2()
-                        .text_color(move || theme().destructive)
-                    },
-                ))
-                .child(when(
-                    move || i.with(|i| i.props.is_empty() && i.yaml_error.is_none()),
-                    || ui::muted("Không có.").px_2(),
-                ))
-                .child(each(
-                    move || i.with(|i| i.props.clone()),
-                    |(k, _)| k.clone(),
-                    move |p, _| {
-                        view()
-                            .flex_row()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .child(
-                                ui::muted(move || SharedString::from(p.with(|(k, _)| k.clone())))
-                                    .w(px(84.0))
-                                    .number_of_lines(1),
-                            )
-                            .child(
-                                text(move || SharedString::from(p.with(|(_, v)| v.clone())))
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(move || theme().foreground),
-                            )
-                    },
-                ))
+                .child(properties())
                 .child(ui::section(move || {
                     SharedString::from(format!(
                         "LIÊN KẾT NGƯỢC ({})",
@@ -842,7 +1135,128 @@ pub fn inspector() -> View {
                         )
                         .child(ui::row_label(label))
                     },
-                )),
+                ))
+                .child(local_graph()),
         ),
     )
+}
+
+/// The notes near the open one, drawn as a small graph: the note in the
+/// middle, its links around it, theirs further out. A press on a name opens it.
+fn local_graph() -> impl IntoElement {
+    let store = store();
+    let depth = signal(1_usize);
+    let data = signal((Vec::<(String, String, usize)>::new(), Vec::<(usize, usize)>::new()));
+    let width = signal(220.0_f32);
+    const H: f32 = 220.0;
+    effect(move || {
+        let d = depth.get();
+        store.save_state.with(|_| ());
+        let Some(path) = store.loaded.with(|l| l.as_ref().map(|l| l.path.clone())) else { return };
+        spawn(async move {
+            let g = store.local_graph(path, d).await;
+            data.set(g);
+        });
+    });
+    // Where each node sits: rings by distance, spread evenly.
+    let spots = move || {
+        let w = width.get();
+        data.with(|(nodes, _)| {
+            let (cx, cy) = (w / 2.0, H / 2.0);
+            let r = w.min(H) / 2.0 - 18.0;
+            let ring = |d: usize| nodes.iter().filter(|n| n.2 == d).count().max(1) as f32;
+            let mut seen = [0usize; 3];
+            nodes
+                .iter()
+                .map(|n| {
+                    if n.2 == 0 {
+                        return (cx, cy);
+                    }
+                    let d = n.2.min(2);
+                    let i = seen[d] as f32;
+                    seen[d] += 1;
+                    let a = std::f32::consts::TAU * i / ring(n.2) - std::f32::consts::FRAC_PI_2 + if d == 2 { 0.4 } else { 0.0 };
+                    let rr = if d == 1 && depth.get() > 1 { r * 0.5 } else { r };
+                    (cx + rr * a.cos(), cy + rr * a.sin())
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let pick = |c: AdaptiveColor| if dark() { c.dark } else { c.light };
+    view()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .child(ui::section("ĐỒ THỊ CỤC BỘ").flex_1())
+                .child(
+                    ui::btn(move || SharedString::from(format!("Độ sâu {}", depth.get())), Variant::Ghost, Size::Sm, move || {
+                        depth.update(|d| *d = if *d == 1 { 2 } else { 1 })
+                    })
+                    .accessibility_label("Đổi độ sâu đồ thị"),
+                ),
+        )
+        .child(when(
+            move || data.with(|(n, _)| n.len() <= 1),
+            || ui::muted("Note này chưa liên kết với note nào.").px_2(),
+        ))
+        .child(when(
+            move || data.with(|(n, _)| n.len() > 1),
+            move || {
+                view()
+                    .h(px(H))
+                    .mx_2()
+                    .rounded(move || theme().radius)
+                    .bg(move || theme().background)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+                    .child(
+                        canvas(move || {
+                            let at = spots();
+                            let (edge, dot, center) = (pick(theme().border), pick(theme().muted_foreground), pick(theme().primary));
+                            let mut p = Painter::new().stroke_color(edge).line_width(1.0);
+                            data.with(|(_, edges)| {
+                                for (a, b) in edges {
+                                    if let (Some(a), Some(b)) = (at.get(*a), at.get(*b)) {
+                                        p = std::mem::take(&mut p).begin_path().move_to(a.0, a.1).line_to(b.0, b.1).stroke();
+                                    }
+                                }
+                            });
+                            for (i, (x, y)) in at.iter().enumerate() {
+                                let c = if i == 0 { center } else { dot };
+                                p = p.fill_color(c).begin_path().arc(*x, *y, if i == 0 { 5.0 } else { 3.5 }, 0.0, std::f32::consts::TAU).fill();
+                            }
+                            p
+                        })
+                        .absolute()
+                        .inset(px(0.0))
+                        .accessible(false),
+                    )
+                    .child(each(
+                        move || data.with(|(n, _)| n.iter().cloned().enumerate().skip(1).collect::<Vec<_>>()),
+                        |(_, n)| n.0.clone(),
+                        move |n, _| {
+                            let spot = move || {
+                                let i = n.with(|(i, _)| *i);
+                                spots().get(i).copied().unwrap_or_default()
+                            };
+                            ui::row(|| false, move || store.open(n.with(|(_, n)| n.0.clone())))
+                                .absolute()
+                                .left(move || px((spot().0 - 45.0).max(0.0)))
+                                .top(move || px(spot().1 + 4.0))
+                                .w(px(90.0))
+                                .h(px(20.0))
+                                .px_1()
+                                .justify_center()
+                                .child(
+                                    text(move || SharedString::from(n.with(|(_, n)| n.1.clone())))
+                                        .text_xs()
+                                        .number_of_lines(1)
+                                        .text_color(move || theme().foreground),
+                                )
+                        },
+                    ))
+            },
+        ))
 }

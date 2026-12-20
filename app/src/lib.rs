@@ -1,6 +1,7 @@
 //! Corvi: local-first Markdown notes on Native Shell. `nsh.json` `"root"`
 //! names [`App`].
 
+mod actions;
 mod commands;
 mod editor_pane;
 mod overlays;
@@ -47,6 +48,8 @@ pub fn App() -> impl IntoElement {
     if let Some(root) = Store::last_vault() {
         store.open_vault(root);
     }
+    store.watch_reminders();
+    store.watch_links();
     let content = move || {
         view()
             .flex_1()
@@ -57,6 +60,7 @@ pub fn App() -> impl IntoElement {
                     .otherwise(pages::welcome),
             )
             .child(shell::notice_bar())
+            .child(overlays::link_confirm())
     };
     app_window().id("main").title("Corvi").content(content)
 }

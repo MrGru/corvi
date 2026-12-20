@@ -74,7 +74,14 @@ pub struct Task {
     pub text: String,
     /// A `📅 YYYY-MM-DD` or `due:YYYY-MM-DD` in the task's text.
     pub due: Option<String>,
+    /// 1 (🔺 highest) to 5 (⏬ lowest); `None` is normal (3).
+    pub priority: Option<u8>,
+    /// A `⏰ YYYY-MM-DD HH:MM` (local wall-clock time; 09:00 when no time).
+    pub remind: Option<String>,
 }
+
+/// The task priority markers, highest first, and their level.
+pub const PRIORITIES: [(&str, u8); 5] = [("🔺", 1), ("⏫", 2), ("🔼", 3), ("🔽", 4), ("⏬", 5)];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Heading {
@@ -136,7 +143,9 @@ pub fn parse(src: &str, fallback: &str) -> Note {
         }
         if let Some((done, text)) = task(&line) {
             let due = find_due(&text);
-            note.tasks.push(Task { line: line_no, done, text, due });
+            let priority = PRIORITIES.iter().find(|(m, _)| text.contains(m)).map(|(_, p)| *p);
+            let remind = find_remind(&text);
+            note.tasks.push(Task { line: line_no, done, text, due, priority, remind });
         }
         scan_links(&line, line_no, raw.trim(), &mut note.links);
         scan_tags(&line, &mut note.tags);
@@ -192,6 +201,58 @@ fn find_due(text: &str) -> Option<String> {
                 return Some(d[..10].to_owned());
             }
         }
+    }
+    None
+}
+
+/// `⏰ YYYY-MM-DD[ HH:MM]` as `YYYY-MM-DD HH:MM`.
+fn find_remind(text: &str) -> Option<String> {
+    let at = text.find('⏰')?;
+    let d = text[at + '⏰'.len_utf8()..].trim_start();
+    let date = d.get(..10).filter(|d| is_date(d))?;
+    let time = d[10..].trim_start().get(..5).filter(|t| is_time(t)).unwrap_or("09:00");
+    Some(format!("{date} {time}"))
+}
+
+/// `HH:MM`, 24-hour.
+fn is_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5 && b[2] == b':' && s[..2].parse::<u8>().is_ok_and(|h| h < 24) && s[3..].parse::<u8>().is_ok_and(|m| m < 60)
+}
+
+/// Sets (or with `None` removes) the `⏰` reminder of the task on `line`,
+/// keeping the rest of the line. `None` when that line is not a task.
+pub fn set_task_remind(src: &str, line: usize, at: Option<&str>) -> Option<String> {
+    let mut start = 0;
+    for (i, l) in src.split_inclusive('\n').enumerate() {
+        if i == line {
+            let body = l.trim_end_matches(['\n', '\r']);
+            task(body)?;
+            let mut new = body.to_owned();
+            if let Some(p) = new.find('⏰') {
+                // The marker, its date and its time if any.
+                let rest = &new[p + '⏰'.len_utf8()..];
+                let lead = rest.len() - rest.trim_start().len();
+                let mut end = p + '⏰'.len_utf8() + lead;
+                if new.get(end..end + 10).is_some_and(is_date) {
+                    end += 10;
+                    let r = &new[end..];
+                    let sp = r.len() - r.trim_start().len();
+                    if r.trim_start().get(..5).is_some_and(is_time) {
+                        end += sp + 5;
+                    }
+                }
+                let cut_start = if new[..p].ends_with(' ') { p - 1 } else { p };
+                new.replace_range(cut_start..end, "");
+            }
+            if let Some(at) = at {
+                new = format!("{} ⏰ {at}", new.trim_end());
+            }
+            let mut out = src.to_owned();
+            out.replace_range(start..start + body.len(), &new);
+            return Some(out);
+        }
+        start += l.len();
     }
     None
 }
@@ -266,7 +327,7 @@ fn scan_links(line: &str, line_no: usize, context: &str, out: &mut Vec<Link>) {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -435,15 +496,115 @@ pub fn render(value: &Value) -> String {
 /// when there is none. Refuses when the block cannot be read or the key holds
 /// a shape this reader does not understand.
 pub fn set_field(src: &str, key: &str, value: &Value) -> Result<String, String> {
+    edit_field(src, key, Some(value))
+}
+
+/// Removes one top-level key (and its indented lines), keeping every other
+/// byte. A missing key or a note without frontmatter is left as it is.
+pub fn remove_field(src: &str, key: &str) -> Result<String, String> {
+    edit_field(src, key, None)
+}
+
+/// Renames one top-level key, keeping its value's bytes. Refuses when the
+/// block cannot be read, `from` is missing or `to` is already there.
+pub fn rename_field(src: &str, from: &str, to: &str) -> Result<String, String> {
     let fm = frontmatter(src);
     if let Some(e) = fm.error {
         return Err(e);
     }
-    if matches!(fm.get(key), Some(Value::Raw(_))) {
+    if !is_key(to) {
+        return Err(format!("“{to}” is not a valid key"));
+    }
+    if fm.get(to).is_some() {
+        return Err(format!("“{to}” is already set"));
+    }
+    let range = fm.range.clone().filter(|_| fm.get(from).is_some()).ok_or_else(|| format!("“{from}” is not set"))?;
+    let mut at = range.start;
+    for l in src[range.clone()].split_inclusive('\n') {
+        if !l.starts_with([' ', '\t', '-']) && l.split_once(':').is_some_and(|(k, _)| k.trim().trim_matches('"') == from) {
+            let colon = l.find(':').unwrap_or(0);
+            let mut out = src.to_owned();
+            out.replace_range(at..at + colon, to);
+            return Ok(out);
+        }
+        at += l.len();
+    }
+    Err(format!("“{from}” is not set"))
+}
+
+/// Where a text property points when it is a web address, an email
+/// address or a phone number: the URL to open it with.
+pub fn link_of(value: &str) -> Option<String> {
+    let v = value.trim();
+    if v.starts_with("http://") || v.starts_with("https://") {
+        return (!v.contains(char::is_whitespace)).then(|| v.to_owned());
+    }
+    if let Some((user, host)) = v.split_once('@') {
+        let plain = !user.is_empty()
+            && !host.is_empty()
+            && host.contains('.')
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.contains('@')
+            && !v.contains(char::is_whitespace);
+        return plain.then(|| format!("mailto:{v}"));
+    }
+    let digits = v.chars().filter(char::is_ascii_digit).count();
+    let phone = digits >= 7 && v.chars().all(|c| c.is_ascii_digit() || " +-.()".contains(c)) && !v[1..].contains('+');
+    phone.then(|| format!("tel:{}", v.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect::<String>()))
+}
+
+/// Whether `key` can be written as a plain top-level YAML key.
+pub fn is_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.trim() == key
+        && !key.starts_with(['-', '#', '[', '{', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '?'])
+        && !key.contains([':', '\n', '\r', '\t'])
+}
+
+/// Reads what a person typed for a property shown as `kind` (see
+/// [`Value::kind`]). Blank is `Null`, which is not 0 or false. `None` when the
+/// text does not fit the kind; a new or empty property (`"null"`) is inferred.
+pub fn parse_input(kind: &str, input: &str) -> Option<Value> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Some(Value::Null);
+    }
+    Some(match kind {
+        "number" => match s.replace(',', ".").parse::<f64>() {
+            Ok(n) if n.is_finite() => Value::Number(n),
+            _ => return None,
+        },
+        "date" => Value::Date(is_date(s).then(|| s.to_owned())?),
+        "checkbox" => match s {
+            "true" | "True" => Value::Bool(true),
+            "false" | "False" => Value::Bool(false),
+            _ => return None,
+        },
+        "list" => Value::List(s.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect()),
+        "text" => Value::Text(s.to_owned()),
+        "raw" => return None,
+        _ => match scalar(s) {
+            Value::Raw(_) => Value::Text(s.to_owned()),
+            v => v,
+        },
+    })
+}
+
+fn edit_field(src: &str, key: &str, value: Option<&Value>) -> Result<String, String> {
+    let fm = frontmatter(src);
+    if let Some(e) = fm.error {
+        return Err(e);
+    }
+    // Removing a shape this reader does not understand is safe: its indented lines go with it.
+    if value.is_some() && matches!(fm.get(key), Some(Value::Raw(_))) {
         return Err(format!("“{key}” has a YAML shape Corvi does not edit; change it in the source"));
     }
+    if value.is_none() && fm.get(key).is_none() {
+        return Ok(src.to_owned());
+    }
     let nl = if src.contains("\r\n") { "\r\n" } else { "\n" };
-    let line = format!("{key}: {}", render(value)).trim_end().to_owned();
+    let line = value.map(|v| format!("{key}: {}", render(v)).trim_end().to_owned()).unwrap_or_default();
     let Some(range) = fm.range else {
         let (bom, rest) = src.strip_prefix('\u{feff}').map_or(("", src), |r| ("\u{feff}", r));
         return Ok(format!("{bom}---{nl}{line}{nl}---{nl}{rest}"));
@@ -462,8 +623,10 @@ pub fn set_field(src: &str, key: &str, value: &Value) -> Result<String, String> 
         let l = body[i];
         let is_key = !l.starts_with([' ', '\t', '-']) && l.split_once(':').is_some_and(|(k, _)| k.trim().trim_matches('"') == key);
         if is_key && !done {
-            out.push_str(&line);
-            out.push_str(nl);
+            if value.is_some() {
+                out.push_str(&line);
+                out.push_str(nl);
+            }
             done = true;
             i += 1;
             while i < body.len() && (body[i].starts_with([' ', '\t', '-'])) {
@@ -807,6 +970,33 @@ mod tests {
     }
 
     #[test]
+    fn removes_a_field_and_its_lines() {
+        assert_eq!(remove_field(NOTE, "status").unwrap(), NOTE.replace("status: doing\n", ""));
+        assert_eq!(remove_field(NOTE, "weird").unwrap(), NOTE.replace("weird:\n  nested: 1\n", ""));
+        assert_eq!(remove_field(NOTE, "nope").unwrap(), NOTE);
+        assert_eq!(remove_field("# Hi\n", "a").unwrap(), "# Hi\n");
+        assert_eq!(remove_field("---\r\na: 1\r\nb: 2\r\n---\r\n", "a").unwrap(), "---\r\nb: 2\r\n---\r\n");
+    }
+
+    #[test]
+    fn reads_typed_property_values() {
+        assert_eq!(parse_input("number", " 3,5 "), Some(Value::Number(3.5)));
+        assert_eq!(parse_input("number", "ba"), None);
+        assert_eq!(parse_input("number", ""), Some(Value::Null));
+        assert_eq!(parse_input("date", "2027-02-30x"), None);
+        assert_eq!(parse_input("date", "2027-02-03"), Some(Value::Date("2027-02-03".into())));
+        assert_eq!(parse_input("text", "42"), Some(Value::Text("42".into())));
+        assert_eq!(parse_input("list", "a, b,,c"), Some(Value::List(vec!["a".into(), "b".into(), "c".into()])));
+        assert_eq!(parse_input("null", "false"), Some(Value::Bool(false)));
+        assert_eq!(parse_input("null", "{x"), Some(Value::Text("{x".into())));
+        assert_eq!(parse_input("raw", "x"), None);
+        // A text that looks like a number is written quoted, and reads back as text.
+        let out = set_field("# T\n", "code", &Value::Text("007".into())).unwrap();
+        assert_eq!(parse(&out, "f").frontmatter.get("code"), Some(&Value::Text("007".into())));
+        assert!(is_key("trạng thái") && !is_key("a: b") && !is_key("") && !is_key("-x") && !is_key(" a"));
+    }
+
+    #[test]
     fn broken_yaml_is_reported_not_fatal() {
         let n = parse("---\nfoo bar\n---\n# T\n", "f");
         assert!(n.frontmatter.error.is_some());
@@ -820,5 +1010,40 @@ mod tests {
         assert_eq!(toggle_task(src, 1).unwrap(), "a\n- [x] one\n- [x] two\n");
         assert_eq!(toggle_task(src, 2).unwrap(), "a\n- [ ] one\n- [ ] two\n");
         assert!(toggle_task(src, 0).is_none());
+    }
+
+    #[test]
+    fn renames_a_key_and_keeps_its_value() {
+        let src = "---\nstatus: doing # now\ntags:\n  - a\n---\nbody status: x\n";
+        assert_eq!(rename_field(src, "status", "state").unwrap(), src.replacen("status:", "state:", 1));
+        assert_eq!(rename_field(src, "tags", "labels").unwrap(), src.replace("tags:", "labels:"));
+        assert!(rename_field(src, "status", "tags").is_err());
+        assert!(rename_field(src, "missing", "x").is_err());
+        assert!(rename_field("# no fm\n", "a", "b").is_err());
+    }
+
+    #[test]
+    fn reads_priority_and_reminders_and_moves_a_reminder() {
+        let n = parse("- [ ] call ⏫ ⏰ 2027-01-02 14:30\n- [ ] pay 🔽 ⏰ 2027-01-03\n- [ ] plain\n", "x");
+        let got: Vec<_> = n.tasks.iter().map(|t| (t.priority, t.remind.clone())).collect();
+        assert_eq!(
+            got,
+            [(Some(2), Some("2027-01-02 14:30".into())), (Some(4), Some("2027-01-03 09:00".into())), (None, None)]
+        );
+        let src = "a\n- [ ] call ⏰ 2027-01-02 14:30 #work\n";
+        assert_eq!(set_task_remind(src, 1, Some("2027-01-05 08:00")).unwrap(), "a\n- [ ] call #work ⏰ 2027-01-05 08:00\n");
+        assert_eq!(set_task_remind(src, 1, None).unwrap(), "a\n- [ ] call #work\n");
+        assert_eq!(set_task_remind("- [ ] x\r\n", 0, Some("2027-01-01 09:00")).unwrap(), "- [ ] x ⏰ 2027-01-01 09:00\r\n");
+        assert!(set_task_remind(src, 0, None).is_none());
+    }
+
+    #[test]
+    fn text_properties_that_are_links() {
+        assert_eq!(link_of("https://corvi.dev/a?b=1").as_deref(), Some("https://corvi.dev/a?b=1"));
+        assert_eq!(link_of("an@corvi.dev").as_deref(), Some("mailto:an@corvi.dev"));
+        assert_eq!(link_of("+84 (28) 3822-1234").as_deref(), Some("tel:+842838221234"));
+        for no in ["doing", "a@b", "@x.y", "an @x.y", "123", "12-2027", "https://a b", "1+2345678"] {
+            assert_eq!(link_of(no), None, "{no}");
+        }
     }
 }

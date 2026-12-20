@@ -118,6 +118,7 @@ pub const ALL: &[Cmd] = &[
         None,
         false,
     ),
+    cmd("properties", "Thuộc tính trong kho", "Điều hướng", None, false),
     cmd("back", "Lùi", "Điều hướng", Some("mod+["), false),
     cmd("forward", "Tới", "Điều hướng", Some("mod+]"), false),
     cmd("random", "Mở note ngẫu nhiên", "Điều hướng", None, false),
@@ -142,6 +143,9 @@ pub const ALL: &[Cmd] = &[
         Some("mod+,"),
         false,
     ),
+    cmd("export-html", "Xuất note ra HTML (để in)…", "Ghi chú", None, true),
+    cmd("import", "Nhập tệp (CSV, HTML, Markdown, PDF)…", "Kho", None, false),
+    cmd("import-notion", "Nhập bản xuất Notion…", "Kho", None, false),
     cmd("trash", "Thùng rác…", "Kho", None, false),
     cmd("backup", "Sao lưu kho…", "Kho", None, false),
     cmd(
@@ -240,6 +244,25 @@ pub fn run(store: Store, id: &str) {
         "search" => store.main.set(Main::Search),
         "tasks" => store.main.set(Main::Tasks),
         "unresolved" => store.main.set(Main::Unresolved),
+        "properties" => store.main.set(Main::Properties),
+        "export-html" => store.export_html(),
+        "import" => {
+            store.spawn(async move {
+                let dialog = OpenDialog::files()
+                    .multiple(true)
+                    .title("Chọn tệp để nhập vào kho");
+                match pick_paths(dialog).await {
+                    Ok(Some(paths)) => store.import_files(paths),
+                    Ok(None) => {}
+                    Err(e) => store.say(format!("Không mở được hộp chọn tệp: {e}"), true),
+                }
+            });
+        }
+        "import-notion" => spawn_pick(
+            store,
+            "Chọn thư mục bản xuất Notion (đã giải nén)",
+            |store, dir| store.import_notion(dir),
+        ),
         "toggle-sidebar" => store.sidebar_open.update(|o| *o = !*o),
         "toggle-inspector" => store.inspector_open.update(|o| *o = !*o),
         "trash" => store.overlay.set(Overlay::Trash),

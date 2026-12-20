@@ -89,6 +89,7 @@ pub enum Main {
     Tasks,
     View(String),
     Unresolved,
+    Properties,
 }
 
 /// The note in the editor: its text when loaded and the revision on disk.
@@ -103,10 +104,15 @@ pub struct Loaded {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Inspector {
     pub outline: Vec<Heading>,
-    pub props: Vec<(String, String)>,
+    pub props: Vec<(String, md::Value)>,
     pub yaml_error: Option<String>,
     pub backlinks: Vec<LinkRow>,
     pub outgoing: Vec<(String, usize, Resolved)>,
+    /// When the file was created and last changed, local time.
+    pub times: Option<(String, String)>,
+    /// The values each of the note's properties holds across the vault,
+    /// most used first: a select's choices.
+    pub choices: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,11 +161,13 @@ pub struct Store {
     pub found: Signal<Option<(u32, Option<u32>)>>,
     pub favorites: Signal<Vec<String>>,
     pub settings: Signal<Settings>,
-    pub words: Signal<usize>,
+    pub words: Signal<Counts>,
     pub can_back: Signal<bool>,
     /// Notes opened lately, newest first (kept per vault).
     pub recent: Signal<Vec<String>>,
     pub can_forward: Signal<bool>,
+    /// A `corvi://` link that writes, waiting for the person's yes.
+    pub pending_link: Signal<Option<corvi_core::convert::DeepLink>>,
     back: Stored<Vec<String>>,
     forward: Stored<Vec<String>>,
     closed: Stored<Vec<String>>,
@@ -191,10 +199,31 @@ const LAST_VAULT: &str = "corvi.last-vault";
 const SETTINGS: &str = "corvi.settings";
 const FAVORITES: &str = "favorites.json";
 
-fn word_count(text: &str) -> usize {
-    text.split_whitespace()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .count()
+/// Words and characters of the body (frontmatter left out); a character is
+/// what a person sees, so line breaks and tabs do not count.
+pub fn counts(text: &str) -> Counts {
+    let body = md::split_frontmatter(text).1;
+    Counts {
+        words: body
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .count(),
+        chars: body.chars().filter(|c| !c.is_control()).count(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Counts {
+    pub words: usize,
+    pub chars: usize,
+}
+
+impl Counts {
+    /// Minutes to read at 230 words a minute (a Vietnamese word here is a
+    /// syllable), at least 1 when there is anything to read.
+    pub fn minutes(&self) -> usize {
+        self.words.div_ceil(230)
+    }
 }
 
 fn now_ms() -> f64 {
@@ -238,10 +267,11 @@ impl Store {
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default(),
             ),
-            words: signal(0),
+            words: signal(Counts::default()),
             can_back: signal(false),
             recent: signal(Vec::new()),
             can_forward: signal(false),
+            pending_link: signal(None),
             back: stored(Vec::new()),
             forward: stored(Vec::new()),
             closed: stored(Vec::new()),
@@ -633,7 +663,7 @@ impl Store {
                 });
                 self.text.replace(doc.text.clone());
                 self.rev.replace(Some(doc.rev));
-                self.words.set(word_count(&doc.text));
+                self.words.set(counts(&doc.text));
                 batch(|| {
                     self.loaded.set(Some(Loaded {
                         path: path.clone(),
@@ -668,15 +698,27 @@ impl Store {
             let note = md::parse(&text, &p);
             Inspector {
                 outline: note.headings,
-                props: note
-                    .frontmatter
-                    .fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.display()))
-                    .collect(),
+                props: note.frontmatter.fields.clone(),
                 yaml_error: note.frontmatter.error,
                 backlinks: e.index.backlinks(&p).unwrap_or_default(),
                 outgoing: e.index.outgoing(&p).unwrap_or_default(),
+                times: e.vault.abs(&p).ok().and_then(|a| std::fs::metadata(a).ok()).map(|m| {
+                    let fmt = |t: std::io::Result<std::time::SystemTime>| {
+                        t.ok()
+                            .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| "—".into())
+                    };
+                    (fmt(m.created()), fmt(m.modified()))
+                }),
+                choices: note
+                    .frontmatter
+                    .fields
+                    .iter()
+                    .map(|(k, _)| {
+                        let vals = e.index.property_values(k).unwrap_or_default();
+                        (k.clone(), vals.into_iter().take(20).map(|(v, _)| v).collect())
+                    })
+                    .collect(),
             }
         })
         .await;
@@ -799,7 +841,7 @@ impl Store {
         match result {
             Ok(rev) => {
                 self.rev.replace(Some(rev));
-                self.words.set(word_count(&text));
+                self.words.set(counts(&text));
                 // More was typed while saving: go again.
                 if self.text.with(|now| *now != text) {
                     self.save_state.set(SaveState::Dirty);
@@ -1617,19 +1659,11 @@ impl Store {
                 FileEdit::Toggle(line) => md::toggle_task(&current, *line)
                     .ok_or_else(|| "không có checkbox ở dòng đó".to_owned()),
                 FileEdit::Set(k, v) => md::set_field(&current, k, v),
+                FileEdit::Remove(k) => md::remove_field(&current, k),
             };
             return match new {
                 Ok(new) => {
-                    // Through the editor: it reports the change, which saves.
-                    if let Some(s) = self.rich.get() {
-                        self.edited(&new);
-                        crate::rich::set_body(&s, md::split_frontmatter(&new).1);
-                    } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>() {
-                        api.set_value(new);
-                    } else {
-                        self.edited(&new);
-                        self.flush().await;
-                    }
+                    self.replace_open_text(new).await;
                     true
                 }
                 Err(e) => {
@@ -1644,6 +1678,7 @@ impl Store {
             let r = match &edit {
                 FileEdit::Toggle(line) => e.vault.toggle_task(&p, *line, rev),
                 FileEdit::Set(k, v) => e.vault.set_property(&p, k, v, rev),
+                FileEdit::Remove(k) => e.vault.remove_property(&p, k, rev),
             };
             let _ = e.index.update(&e.vault, &p);
             r.map_err(|e| e.to_string())
@@ -1655,6 +1690,20 @@ impl Store {
                 self.say(format!("Không sửa được “{path}”: {e}"), true);
                 false
             }
+        }
+    }
+
+    /// Replaces the open note's text through the editor: it reports the
+    /// change, which saves, and undo stays intact.
+    pub async fn replace_open_text(&self, new: String) {
+        if let Some(s) = self.rich.get() {
+            self.edited(&new);
+            crate::rich::set_body(&s, md::split_frontmatter(&new).1);
+        } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>() {
+            api.set_value(new);
+        } else {
+            self.edited(&new);
+            self.flush().await;
         }
     }
 
@@ -1784,9 +1833,24 @@ pub enum Incoming {
 pub enum FileEdit {
     Toggle(usize),
     Set(String, md::Value),
+    Remove(String),
 }
 
 fn cache_dir_for_index() -> Option<PathBuf> {
     // Never inside the vault: sync tools would copy a cache around.
     Some(nsh_core::cache_dir().unwrap_or_else(|| std::env::temp_dir().join("corvi")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_the_body_only() {
+        let c = counts("---\nstatus: todo\n---\n# Tôi đang ghi chú\n\n- [ ] việc 😀\n");
+        assert_eq!((c.words, c.chars), (5, 30));
+        assert_eq!(c.minutes(), 1);
+        assert_eq!(counts("").minutes(), 0);
+        assert_eq!(Counts { words: 231, chars: 0 }.minutes(), 2);
+    }
 }
