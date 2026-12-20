@@ -504,9 +504,276 @@ pub fn toggle_task(src: &str, line: usize) -> Option<String> {
     None
 }
 
+
+/// The byte offset of UTF-16 column `col` in `line` (clamped to its end).
+pub fn utf16_to_byte(line: &str, col: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in line.char_indices() {
+        if units >= col {
+            return i;
+        }
+        units += c.len_utf16();
+    }
+    line.len()
+}
+
+/// The `[[target]]` under byte offset `at` of `line`, without anchor or alias.
+pub fn link_at(line: &str, at: usize) -> Option<String> {
+    let start = line[..at.min(line.len())].rfind("[[")?;
+    let end = start + 2 + line[start + 2..].find("]]")?;
+    if at > end + 2 {
+        return None;
+    }
+    let inner = &line[start + 2..end];
+    let target = inner.split(['|', '#']).next().unwrap_or("").trim();
+    (!target.is_empty()).then(|| target.to_owned())
+}
+
+/// What is typed after an unclosed `[[` before the caret: the completion query.
+pub fn open_wikilink(before_caret: &str) -> Option<&str> {
+    let start = before_caret.rfind("[[")?;
+    let q = &before_caret[start + 2..];
+    (!q.contains("]]") && !q.contains('[')).then_some(q)
+}
+
+/// The note as plain Markdown for a reader: `[[t|a]]` becomes a link to
+/// `wiki:t` (and `![[x]]` one to `x`); code blocks stay as they are.
+pub fn for_reading(src: &str) -> String {
+    wiki_to_links(src, false)
+}
+
+/// The frontmatter block (with its closing `---` line) and the body after it.
+pub fn split_frontmatter(src: &str) -> (&str, &str) {
+    src.split_at(frontmatter(src).range.map_or(0, |r| r.end))
+}
+
+/// A note body as the WYSIWYG editor reads it: wikilinks become links to
+/// `wiki:target` (`wiki:!target` for embeds), so they show as links and
+/// [`from_rich`] can write them back.
+pub fn to_rich(body: &str) -> String {
+    wiki_to_links(body, true)
+}
+
+/// What the WYSIWYG editor wrote, back in the note's own syntax: `wiki:`
+/// links become `[[target|alias]]` again, a `[[...]]` typed by hand and a
+/// `#tag` at a line's start lose the escapes the writer gave them, and so
+/// does `_` inside a word. Code blocks stay as they are.
+// ponytail: line-based, ignores inline code spans; a `](<wiki:` typed inside
+// backticks would be rewritten.
+pub fn from_rich(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut fence: Option<&str> = None;
+    for line in md.split_inclusive('\n') {
+        let t = line.trim_start();
+        if let Some(f) = fence {
+            if t.starts_with(f) {
+                fence = None;
+            }
+            out.push_str(line);
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = Some(&t[..3]);
+            out.push_str(line);
+            continue;
+        }
+        let line = links_to_wiki(line);
+        let line = typed_wikilinks(&line);
+        let line = match line.strip_prefix("\\#") {
+            Some(rest) if rest.starts_with(|c: char| !c.is_whitespace() && c != '#') => format!("#{rest}"),
+            _ => line,
+        };
+        out.push_str(&intraword_underscores(&empty_task(&line)));
+    }
+    out
+}
+
+/// `- \[ \]` (an empty task, which Markdown reads as a list item of text
+/// `[ ]`) → `- [ ]` again.
+fn empty_task(line: &str) -> String {
+    let body = line.trim_start();
+    let marker = body.find(' ').filter(|&i| matches!(&body[..i], "-" | "*" | "+") || (body[..i].ends_with('.') && body[..i - 1].chars().all(|c| c.is_ascii_digit())));
+    let Some(i) = marker else { return line.to_owned() };
+    let after = &body[i + 1..];
+    for b in ["\\[ \\]", "\\[x\\]", "\\[X\\]"] {
+        if let Some(rest) = after.strip_prefix(b).filter(|r| r.trim().is_empty()) {
+            let indent = &line[..line.len() - body.len()];
+            return format!("{indent}{} [{}]{rest}", &body[..i], &b[2..3]);
+        }
+    }
+    line.to_owned()
+}
+
+/// Removes Markdown backslash escapes (`\[` → `[`).
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `[alias](<wiki:target>)` → `[[target]]` or `[[target|alias]]`.
+fn links_to_wiki(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let found = ["](<wiki:", "](wiki:"].iter().filter_map(|p| rest.find(p).map(|i| (i, *p))).min();
+        let Some((k, pat)) = found else { break };
+        let close = if pat.contains('<') { ">)" } else { ")" };
+        let open = rest[..k].char_indices().rev().find(|&(i, c)| c == '[' && !rest[..i].ends_with('\\')).map(|(i, _)| i);
+        let (Some(open), Some(end)) = (open, rest[k + pat.len()..].find(close)) else {
+            out.push_str(&rest[..k + pat.len()]);
+            rest = &rest[k + pat.len()..];
+            continue;
+        };
+        let alias = unescape(&rest[open + 1..k]);
+        let target = &rest[k + pat.len()..k + pat.len() + end];
+        let (embed, target) = match target.strip_prefix('!') {
+            Some(t) => ("!", t),
+            None => ("", target),
+        };
+        let default = if embed.is_empty() { target.split('#').next().unwrap_or(target).trim() } else { target };
+        out.push_str(&rest[..open]);
+        if alias == default {
+            out.push_str(&format!("{embed}[[{target}]]"));
+        } else {
+            out.push_str(&format!("{embed}[[{target}|{alias}]]"));
+        }
+        rest = &rest[k + pat.len() + end + close.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `\[\[x\]\]` (a wikilink typed by hand, escaped by the writer) → `[[x]]`.
+fn typed_wikilinks(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find("\\[\\[") {
+        let Some(j) = rest[i + 4..].find("\\]\\]") else { break };
+        out.push_str(&rest[..i]);
+        out.push_str(&format!("[[{}]]", unescape(&rest[i + 4..i + 4 + j])));
+        rest = &rest[i + 4 + j + 4..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `snake\_case` → `snake_case`: `_` inside a word never makes emphasis.
+fn intraword_underscores(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let drop = c == '\\'
+            && chars.get(i + 1) == Some(&'_')
+            && i > 0
+            && chars[i - 1].is_alphanumeric()
+            && chars.get(i + 2).is_some_and(|c| c.is_alphanumeric());
+        if !drop {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn wiki_to_links(src: &str, keep_embeds: bool) -> String {
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut fence: Option<&str> = None;
+    for line in src.split_inclusive('\n') {
+        let t = line.trim_start();
+        if let Some(f) = fence {
+            if t.starts_with(f) {
+                fence = None;
+            }
+            out.push_str(line);
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = Some(&t[..3]);
+            out.push_str(line);
+            continue;
+        }
+        // Inline code (between backticks) stays as it is.
+        // ponytail: counts single backticks; a ``double`` span with one ` inside is misread.
+        for (k, seg) in line.split('`').enumerate() {
+            if k > 0 {
+                out.push('`');
+            }
+            if k % 2 == 1 {
+                out.push_str(seg);
+            } else {
+                wiki_segment(&mut out, seg, keep_embeds);
+            }
+        }
+    }
+    out
+}
+
+fn wiki_segment(out: &mut String, mut rest: &str, keep_embeds: bool) {
+    while let Some(i) = rest.find("[[") {
+        let Some(j) = rest[i + 2..].find("]]") else { break };
+        let inner = &rest[i + 2..i + 2 + j];
+        let embed = rest[..i].ends_with('!');
+        let before = if embed { &rest[..i - 1] } else { &rest[..i] };
+        out.push_str(before);
+        let (target, alias) = match inner.split_once('|') {
+            Some((t, a)) => (t.trim(), a.trim()),
+            None => (inner.trim(), inner.split('#').next().unwrap_or(inner).trim()),
+        };
+        if embed && keep_embeds {
+            out.push_str(&format!("[{target}](<wiki:!{target}>)"));
+        } else {
+            out.push_str(&format!("[{alias}](<wiki:{target}>)"));
+        }
+        rest = &rest[i + 2 + j + 2..];
+    }
+    out.push_str(rest);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_turns_wikilinks_into_links() {
+        let src = "Xem [[Kế hoạch|đây]] và ![[ảnh.png]]\n```\n[[giữ]]\n```\n[[A#B]]\n";
+        assert_eq!(
+            for_reading(src),
+            "Xem [đây](<wiki:Kế hoạch>) và [ảnh.png](<wiki:ảnh.png>)\n```\n[[giữ]]\n```\n[A](<wiki:A#B>)\n"
+        );
+    }
+
+    #[test]
+    fn rich_round_trip_keeps_note_syntax() {
+        let body = "Xem [[Kế hoạch|đây]], [[A#B]], [[X]] và ![[ảnh.png]]\n```\n[[giữ]]\n```\nviết `[[Tên]]` nhé\n";
+        let rich = to_rich(body);
+        assert_eq!(rich, "Xem [đây](<wiki:Kế hoạch>), [A](<wiki:A#B>), [X](<wiki:X>) và [ảnh.png](<wiki:!ảnh.png>)\n```\n[[giữ]]\n```\nviết `[[Tên]]` nhé\n");
+        assert_eq!(from_rich(&rich), body);
+        // What the Markdown writer escapes.
+        assert_eq!(from_rich("\\#tag và snake\\_case, \\_nghiêng\\_\n"), "#tag và snake_case, \\_nghiêng\\_\n");
+        assert_eq!(from_rich("\\# không phải tag\n"), "\\# không phải tag\n");
+        assert_eq!(from_rich("- \\[ \\]\n  1. \\[x\\]\n- \\[ \\] chữ\n"), "- [ ]\n  1. [x]\n- \\[ \\] chữ\n");
+        assert_eq!(from_rich("Gõ \\[\\[Dự án\\]\\] nhé, [a\\_b](wiki:a_b)\n"), "Gõ [[Dự án]] nhé, [[a_b]]\n");
+        let (fm, rest) = split_frontmatter(NOTE);
+        assert!(fm.starts_with("---\n") && fm.ends_with("---\n"));
+        assert!(rest.starts_with("# Đo bộ nhập liệu"));
+        assert_eq!(split_frontmatter("# x\n"), ("", "# x\n"));
+    }
+
+    #[test]
+    fn finds_links_under_the_caret() {
+        let line = "Xem [[Dự án#Mục|đây]] nhé";
+        let col = "Xem [[Dự".encode_utf16().count();
+        assert_eq!(link_at(line, utf16_to_byte(line, col)).as_deref(), Some("Dự án"));
+        assert_eq!(link_at(line, 1), None);
+        assert_eq!(open_wikilink("abc [[Kế ho"), Some("Kế ho"));
+        assert_eq!(open_wikilink("abc [[x]] y"), None);
+    }
 
     const NOTE: &str = "---\nnote_id: \"5b23\"\nstatus: doing\ndue: 2027-01-12\ntags: [rust, nsh]\nweird:\n  nested: 1\n---\n# Đo bộ nhập liệu\n- [ ] Thử gõ Telex 📅 2027-01-10\n- [x] Xong #done\nXem thêm [[Kịch bản benchmark]] và [[Dự án#Mục tiêu|đây]]\n```\n[[not a link]] #notatag\n```\n`[[also not]]` #real/tag và #123\n[rel](Projects/Plan.md) [web](https://x.y)\n";
 

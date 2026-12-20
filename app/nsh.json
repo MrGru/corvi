@@ -1,8 +1,11 @@
 {
-  "name": "app",
-  "id": "com.example.app",
-  "version": "1.0.0",
+  "name": "Corvi",
+  "id": "dev.corvi.notes",
+  "version": "0.1.0",
   "build": 1,
+  "appearance": "system",
   "rust": ".",
-  "root": "App"
+  "root": "App",
+  "theme": "theme.json",
+  "icon": "icon.png"
 }

@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 corvi-core.workspace = true
 chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 nsh-core = "0.9.0"
 nsh-base = "0.9.0"
 env_logger = "0.11"

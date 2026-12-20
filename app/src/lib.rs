@@ -1,58 +1,62 @@
-//! The app's Rust UI: its root component, which `nsh run`, `nsh package`
-//! and `cargo run` mount.
+//! Corvi: local-first Markdown notes on Native Shell. `nsh.json` `"root"`
+//! names [`App`].
 
+mod commands;
+mod editor_pane;
+mod overlays;
+mod pages;
+mod rich;
+#[doc(hidden)]
+pub mod sample;
+mod shell;
+mod store;
+mod ui;
+mod views_ui;
+
+use nsh_base::{Theme, theme};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
-use nsh_base::theme;
 
-/// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
-/// `app/native` (`README.md`, "Adding a TSX entry").
-#[native_module("app/native")]
+use crate::store::Store;
+
+#[native_module("corvi/native")]
 fn native(registry: &mut Registry) {
+    registry.assets(assets!());
     registry.register::<App>();
 }
 
-/// The application's root component: the first window's content on the
-/// desktops, the app's screen off them.
+/// The root: one window on the desktops, the app's screen elsewhere.
 #[component]
 pub fn App() -> impl IntoElement {
-    let count = signal(0_u32);
+    // The theme ships in the binary, so `cargo run` and tests draw the same.
+    if let Ok(t) = Theme::from_json(include_str!("../theme.json")) {
+        set_tokens(t.into_tokens());
+    }
+    let store = Store::new();
+    provide_context(store);
+    // The chosen appearance, on every screen.
+    effect(move || {
+        set_color_scheme(
+            match store.settings.with(|s| s.appearance.clone()).as_str() {
+                "light" => nsh_core::platform::Appearance::Light,
+                "dark" => nsh_core::platform::Appearance::Dark,
+                _ => nsh_core::platform::Appearance::System,
+            },
+        )
+    });
+    if let Some(root) = Store::last_vault() {
+        store.open_vault(root);
+    }
     let content = move || {
         view()
             .flex_1()
             .bg(move || theme().background)
             .text_color(move || theme().foreground)
             .child(
-                view()
-                    .flex_1()
-                    .p_safe_area()
-                    .child(
-                        view()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .gap_4()
-                            .child(
-                                text(move || format!("Count: {}", count.get())).text_size(px(28.0)),
-                            )
-                            .child(
-                                view()
-                                    .px_5()
-                                    .py_3()
-                                    .rounded(px(10.0))
-                                    .bg(move || theme().primary)
-                                    .active(|s| s.opacity(0.6))
-                                    .on_press(move || count.update(|value| *value += 1))
-                                    .child(
-                                        text("Tap").text_size(px(17.0)).text_color(move || {
-                                            theme().primary_foreground
-                                        }),
-                                    ),
-                            ),
-                    ),
+                when(move || store.vault_name.with(Option::is_some), shell::shell)
+                    .otherwise(pages::welcome),
             )
+            .child(shell::notice_bar())
     };
-    // One declaration everywhere: off the desktops `window()` shows its
-    // content in the app's one surface.
-    app_window().id("main").content(content)
+    app_window().id("main").title("Corvi").content(content)
 }

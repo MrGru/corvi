@@ -1,0 +1,80 @@
+{
+  "keystroke_ms": {
+    "1000KB": {
+      "max": 111.789833,
+      "n": 200,
+      "p50": 1.900708,
+      "p95": 2.7617499999999997,
+      "p99": 4.242666
+    },
+    "100KB": {
+      "max": 106.793667,
+      "n": 200,
+      "p50": 1.182792,
+      "p95": 2.0932500000000003,
+      "p99": 2.856
+    },
+    "10KB": {
+      "max": 101.90733300000001,
+      "n": 200,
+      "p50": 1.218167,
+      "p95": 2.235958,
+      "p99": 6.912666
+    }
+  },
+  "machine": {
+    "build": "release",
+    "corvi": "0.1.0",
+    "cpu": "Apple M1",
+    "model": "MacBookPro17,1",
+    "nsh": "0.9.0",
+    "os": "macOS 27.2.1",
+    "ram_gib": 16.0,
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "measurement": "B (NSH, input + virtual list, data in RAM; no parser, index or disk)",
+  "open_ms": {
+    "1000KB": 31.240333,
+    "100KB": 8.623166,
+    "10KB": 70.670333
+  },
+  "rss_mib_end": 118.859375,
+  "schema": 1,
+  "scroll": {
+    "1000": {
+      "frame_ms": {
+        "max": 22.778865266666667,
+        "n": 20,
+        "p50": 10.166383333333334,
+        "p95": 21.706020833333334
+      },
+      "frames": 600,
+      "frames_over_16_7ms": 3,
+      "views_created_while_scrolling": 0
+    },
+    "10000": {
+      "frame_ms": {
+        "max": 21.936494433333333,
+        "n": 20,
+        "p50": 10.2545486,
+        "p95": 21.813002766666667
+      },
+      "frames": 600,
+      "frames_over_16_7ms": 3,
+      "views_created_while_scrolling": 0
+    },
+    "100000": {
+      "frame_ms": {
+        "max": 21.920380533333333,
+        "n": 20,
+        "p50": 10.073279166666667,
+        "p95": 21.05661943333333
+      },
+      "frames": 600,
+      "frames_over_16_7ms": 3,
+      "views_created_while_scrolling": 0
+    }
+  },
+  "seed": 42,
+  "what": "engine step to applied batch, headless (proxy: no native layout, drawing or presentation)"
+}

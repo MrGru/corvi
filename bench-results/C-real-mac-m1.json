@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "seed": 42,
+  "measurement": "C on the real app (AppKit), measured from outside the process",
+  "what": "start: spawn to first note loaded in the editor (log line), not to the first frame presented; CPU: ps %cpu of one core, sampled each second; RSS: ps rss",
+  "machine": {
+    "model": "MacBookPro17,1",
+    "cpu": "Apple M1",
+    "ram_gib": 16.0,
+    "os": "macOS 27.2.1",
+    "display": "built-in, 60 Hz",
+    "power": "Now drawing from 'AC Power'",
+    "build": "release"
+  },
+  "S": {
+    "start_to_note_ms": {
+      "n": 10,
+      "p50": 271.12816701992415,
+      "p95": 289.1934160143137,
+      "max": 289.1934160143137
+    },
+    "idle_60s": {
+      "cpu_percent_mean": 0.15333333333333335,
+      "cpu_percent_max": 3.6,
+      "rss_mib_mean": 164.31458333333333,
+      "rss_mib_peak": 164.40625,
+      "rss_mib_growth": 0.078125
+    }
+  },
+  "M": {
+    "start_to_note_ms": {
+      "n": 10,
+      "p50": 425.07599998498335,
+      "p95": 478.5907920158934,
+      "max": 478.5907920158934
+    },
+    "idle_60s": {
+      "cpu_percent_mean": 0.36666666666666664,
+      "cpu_percent_max": 6.3,
+      "rss_mib_mean": 164.68567708333333,
+      "rss_mib_peak": 165.78125,
+      "rss_mib_growth": 1.46875
+    }
+  }
+}

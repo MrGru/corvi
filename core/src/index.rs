@@ -61,6 +61,8 @@ pub struct SyncStats {
     pub updated: usize,
     pub removed: usize,
     pub unreadable: Vec<String>,
+    /// Changed notes left for the next call ([`Index::sync_some`]).
+    pub remaining: usize,
 }
 
 pub struct Index {
@@ -147,7 +149,15 @@ impl Index {
 
     /// Brings the index in line with the files: new and changed notes are
     /// read (`progress(done, total)` between batches), removed ones dropped.
-    pub fn sync(&mut self, vault: &Vault, mut progress: impl FnMut(usize, usize)) -> Result<SyncStats> {
+    pub fn sync(&mut self, vault: &Vault, progress: impl FnMut(usize, usize)) -> Result<SyncStats> {
+        self.sync_some(vault, usize::MAX, progress)
+    }
+
+    /// [`Index::sync`] of at most `limit` changed notes (and every removal):
+    /// callers that share the index release it between calls, so a save
+    /// never waits for a whole vault to be indexed. Call again while
+    /// `remaining > 0`.
+    pub fn sync_some(&mut self, vault: &Vault, limit: usize, mut progress: impl FnMut(usize, usize)) -> Result<SyncStats> {
         let files = vault.list();
         let known: HashMap<String, (i64, i64)> = {
             let mut st = self.db.prepare("SELECT path, mtime_ns, len FROM notes")?;
@@ -158,6 +168,8 @@ impl Index {
             files.iter().filter(|f| known.get(&f.path) != Some(&(f.mtime_ns, f.len as i64))).collect();
         let present: std::collections::HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
         let gone: Vec<&String> = known.keys().filter(|p| !present.contains(p.as_str())).collect();
+        stats.remaining = changed.len().saturating_sub(limit);
+        let changed = &changed[..changed.len().min(limit)];
         let total = changed.len();
         for chunk in changed.chunks(500) {
             // Read and parse outside the transaction; write in one.
@@ -861,5 +873,19 @@ mod tests {
         assert_eq!(q.paths, ["a/b"]);
         assert_eq!(q.tags, ["t"]);
         assert!(q.fts.unwrap().contains("\"viet nam\""));
+    }
+
+    #[test]
+    fn sync_some_indexes_in_steps_and_finishes() {
+        let dir = std::env::temp_dir().join(format!("corvi-test-steps-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let v = Vault::open(&dir).unwrap();
+        for i in 0..5 {
+            v.save(&format!("n{i}.md"), &format!("# N{i}"), None).unwrap();
+        }
+        let mut idx = Index::open_in_memory().unwrap();
+        let remaining: Vec<usize> = (0..3).map(|_| idx.sync_some(&v, 2, |_, _| {}).unwrap().remaining).collect();
+        assert_eq!(remaining, [3, 1, 0]);
+        assert_eq!(idx.count().unwrap(), 5);
+        assert_eq!(idx.sync_some(&v, 2, |_, _| {}).unwrap().updated, 0);
     }
 }

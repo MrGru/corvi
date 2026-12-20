@@ -1,0 +1,547 @@
+//! Floating panels over the shell: quick switcher, command palette, quick
+//! capture, version history, trash and rename. One at a time
+//! (`Store::overlay`); Escape or a press outside closes it.
+
+use nsh_base::{CommandItem, DiffLayout, command, dialog, diff_view, theme};
+use nsh_core::prelude::*;
+
+use corvi_core::vault::{TrashEntry, Version};
+
+use crate::{
+    commands,
+    store::{Overlay, store},
+    ui::{self, Size, Variant},
+};
+
+pub fn overlays() -> impl IntoElement {
+    let store = store();
+    when(
+        move || store.overlay.get() != Overlay::None,
+        move || {
+            let close = move || store.overlay.set(Overlay::None);
+            let wide = move || is_desktop() && window().width.0 >= 640.0;
+            let enter = || {
+                if reduce_motion() {
+                    MotionSpec::from(MotionPreset::FadeIn)
+                } else {
+                    MotionSpec::new(KeyframeTiming::new(ui::motion::FAST).easing(Easing::EaseOut))
+                        .values(MotionChannel::Opacity, [0.0, 1.0])
+                        .values(MotionChannel::Scale, [0.97, 1.0])
+                }
+            };
+            dialog()
+                .on_cancel(close)
+                .flex_1()
+                .bg(move || theme().foreground.opacity(0.18))
+                .child(
+                    // A press on the scrim closes; one on the panel does not reach it.
+                    view()
+                        .absolute()
+                        .inset(px(0.0))
+                        .on_press(close)
+                        .accessible(false),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .items_center()
+                        .pt(move || {
+                            px(if wide() {
+                                window().height.0 * 0.12
+                            } else {
+                                0.0
+                            })
+                        })
+                        .p_safe_area()
+                        .child(
+                            ui::popup_surface()
+                                .w_full()
+                                .max_w(move || {
+                                    px(if store.overlay.get() == Overlay::History {
+                                        1000.0
+                                    } else {
+                                        600.0
+                                    })
+                                })
+                                .max_h(percentage(0.72))
+                                .style_with(move |s| {
+                                    if wide() {
+                                        s
+                                    } else {
+                                        s.flex_1().max_h(percentage(1.0)).rounded_none()
+                                    }
+                                })
+                                .bind_motion(&motion().entering(enter()))
+                                .child(dynamic(move || match store.overlay.get() {
+                                    Overlay::Switcher => switcher().into_element(),
+                                    Overlay::Palette => palette().into_element(),
+                                    Overlay::Capture => capture().into_element(),
+                                    Overlay::History => history().into_element(),
+                                    Overlay::Trash => trash().into_element(),
+                                    Overlay::Rename => rename().into_element(),
+                                    Overlay::Template => templates().into_element(),
+                                    Overlay::Settings => settings().into_element(),
+                                    Overlay::None => view().into_element(),
+                                })),
+                        ),
+                )
+        },
+    )
+}
+
+const ITEM_CLASS: &str = "flex-row items-center px-3 py-2 mx-1 rounded-md text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground hover:bg-accent/60";
+const GROUP_CLASS: &str = "px-3 pt-3 pb-1 text-xs font-semibold text-muted-foreground";
+const SEARCH_CLASS: &str = "h-11 px-4 text-base text-foreground";
+
+/// Notes by title, accents optional; Enter on no match creates the note.
+fn switcher() -> impl IntoElement {
+    let store = store();
+    let query = signal(String::new());
+    let items = signal(Vec::<CommandItem>::new());
+    effect(move || {
+        let q = query.get();
+        if q.trim().is_empty() {
+            let recent = store.recent.get_untracked();
+            let list = store.notes.with_untracked(|n| {
+                recent
+                    .iter()
+                    .filter_map(|p| n.iter().find(|r| r.path == *p))
+                    .map(|r| {
+                        CommandItem::new(format!("open:{}", r.path), r.title.clone())
+                            .keywords([r.path.clone()])
+                            .group("Gần đây")
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if !list.is_empty() {
+                items.set(list);
+                return;
+            }
+        }
+        spawn(async move {
+            let rows = store.switch(q.clone()).await;
+            if query.get_untracked() != q {
+                return;
+            }
+            let mut list: Vec<CommandItem> = rows
+                .into_iter()
+                .map(|r| CommandItem::new(format!("open:{}", r.path), r.title).keywords([r.path]))
+                .collect();
+            if !q.trim().is_empty() {
+                list.push(
+                    CommandItem::new(
+                        format!("new:{}", q.trim()),
+                        format!("Tạo note “{}”", q.trim()),
+                    )
+                    .group("Mới"),
+                );
+            }
+            items.set(list);
+        });
+    });
+    command()
+        .items(move || items.get())
+        .filterable(false)
+        .placeholder("Mở note… (gõ không dấu cũng được)")
+        .auto_focus(true)
+        .accessibility_label("Mở nhanh")
+        .search_class(SEARCH_CLASS)
+        .item_class(ITEM_CLASS)
+        .group_class(GROUP_CLASS)
+        .on_query_change(move |q: &SharedString| query.set(q.to_string()))
+        .on_select(move |id: &SharedString| {
+            store.overlay.set(Overlay::None);
+            if let Some(path) = id.strip_prefix("open:") {
+                store.open(path.to_owned());
+            } else if let Some(title) = id.strip_prefix("new:") {
+                store.create_note(String::new(), title.to_owned());
+            }
+        })
+        .on_cancel(move || store.overlay.set(Overlay::None))
+        .empty(ui::muted("Không có note nào khớp.").p_4())
+        .h(px(420.0))
+}
+
+/// Every command, with its shortcut.
+fn palette() -> impl IntoElement {
+    let store = store();
+    let has_note = store.loaded.with_untracked(Option::is_some);
+    let items: Vec<CommandItem> = commands::ALL
+        .iter()
+        .map(|c| {
+            let mut item = CommandItem::new(c.id, c.label)
+                .group(c.group)
+                .disabled(c.needs_note && !has_note);
+            if let Some(k) = c.shortcut {
+                item = item.shortcut(k);
+            }
+            item.keywords([corvi_core::text::fold(c.label)])
+        })
+        .collect();
+    command()
+        .items(items)
+        .placeholder("Gõ tên lệnh…")
+        .auto_focus(true)
+        .accessibility_label("Bảng lệnh")
+        .search_class(SEARCH_CLASS)
+        .item_class(ITEM_CLASS)
+        .group_class(GROUP_CLASS)
+        .on_select(move |id: &SharedString| commands::run(store, id))
+        .on_cancel(move || store.overlay.set(Overlay::None))
+        .empty(ui::muted("Không có lệnh nào khớp.").p_4())
+        .h(px(420.0))
+}
+
+fn header(title: &'static str) -> View {
+    let store = store();
+    view()
+        .flex_row()
+        .items_center()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            text(title)
+                .flex_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .role(AccessibilityRole::Header),
+        )
+        .child(ui::icon_btn("✕", "Đóng", move || {
+            store.overlay.set(Overlay::None)
+        }))
+}
+
+/// Quick capture: one box, saved to Inbox at once.
+fn capture() -> impl IntoElement {
+    let store = store();
+    let body = signal(String::new());
+    let save = move || {
+        let b = body.get_untracked();
+        if b.trim().is_empty() {
+            return;
+        }
+        store.overlay.set(Overlay::None);
+        store.capture(b);
+    };
+    on_key("mod+enter", move |_| save());
+    view().child(header("Ghi nhanh vào Inbox")).child(
+        view()
+            .p_4()
+            .gap_3()
+            .child(ui::text_area("Ý tưởng, việc cần làm, đường link…", body).auto_focus(true))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ui::muted(move || {
+                            SharedString::from(format!("{} để lưu", key_label("mod+enter")))
+                        })
+                        .flex_1(),
+                    )
+                    .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || {
+                        store.overlay.set(Overlay::None)
+                    }))
+                    .child(
+                        ui::btn("Lưu vào Inbox", Variant::Primary, Size::Md, save)
+                            .disabled(move || body.with(|b| b.trim().is_empty())),
+                    ),
+            ),
+    )
+}
+
+fn when_label(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%d/%m/%Y %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Earlier versions of the open note, newest first, with a preview.
+fn history() -> impl IntoElement {
+    let store = store();
+    let versions = signal(Vec::<(Version, String)>::new());
+    let chosen = signal(0usize);
+    let loaded = signal(false);
+    spawn(async move {
+        let v = store.history().await;
+        versions.set(v);
+        loaded.set(true);
+    });
+    let current = store.current_text();
+    let old = move || {
+        versions.with(|v| {
+            v.get(chosen.get())
+                .map(|(_, t)| SharedString::from(t.clone()))
+        })
+    };
+    view()
+        .flex_1()
+        .child(header("Lịch sử phiên bản"))
+        .child(when(
+            move || loaded.get() && versions.with(Vec::is_empty),
+            || ui::empty("Chưa có phiên bản cũ. Corvi giữ một bản sau mỗi 10 phút sửa."),
+        ))
+        .child(when(
+            move || versions.with(|v| !v.is_empty()),
+            move || {
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .min_h(px(320.0))
+                    .child(
+                        scroll()
+                            .w(px(200.0))
+                            .border_r_1()
+                            .border_color(move || theme().border)
+                            .child(view().p_1().child(each(
+                                move || {
+                                    versions.with(|v| {
+                                        v.iter()
+                                            .enumerate()
+                                            .map(|(i, (v, _))| (i, v.ms))
+                                            .collect::<Vec<_>>()
+                                    })
+                                },
+                                |(_, ms)| *ms,
+                                move |v, _| {
+                                    let i = move || v.with(|(i, _)| *i);
+                                    ui::row(move || chosen.get() == i(), move || chosen.set(i()))
+                                        .child(ui::row_label(move || {
+                                            SharedString::from(when_label(v.with(|(_, ms)| *ms)))
+                                        }))
+                                },
+                            ))),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .child(
+                                ui::muted("Bên trái: phiên bản đã chọn · bên phải: bản hiện tại")
+                                    .px_4()
+                                    .pt_2(),
+                            )
+                            .child(
+                                diff_view()
+                                    .old_value(old)
+                                    .new_value(Some(SharedString::from(current.clone())))
+                                    .language("md")
+                                    .layout(if window().width.0 >= 900.0 {
+                                        DiffLayout::Split
+                                    } else {
+                                        DiffLayout::Unified
+                                    })
+                                    .context_lines(3)
+                                    .flex_1()
+                                    .min_h(px(280.0)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .p_3()
+                                    .border_t_1()
+                                    .border_color(move || theme().border)
+                                    .child(ui::btn(
+                                        "Khôi phục bản này",
+                                        Variant::Primary,
+                                        Size::Md,
+                                        move || {
+                                            if let Some((v, _)) =
+                                                versions.with(|vs| vs.get(chosen.get()).cloned())
+                                            {
+                                                store.overlay.set(Overlay::None);
+                                                store.restore_version(v);
+                                            }
+                                        },
+                                    )),
+                            ),
+                    )
+            },
+        ))
+}
+
+/// Notes moved to the trash; restoring never overwrites.
+fn trash() -> impl IntoElement {
+    let store = store();
+    let entries = signal(Vec::<TrashEntry>::new());
+    spawn(async move {
+        let e = store.trash_list().await;
+        entries.set(e);
+    });
+    view()
+        .flex_1()
+        .child(header("Thùng rác"))
+        .child(when(move || entries.with(Vec::is_empty), || ui::empty("Thùng rác trống.")))
+        .child(scroll().flex_1().child(view().p_2().child(each(
+            move || entries.get(),
+            |e| e.id.clone(),
+            move |e, _| {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .child(ui::row_label(move || SharedString::from(e.with(|e| e.path.clone()))))
+                    .child(ui::muted(move || SharedString::from(when_label(e.with(|e| e.deleted_ms)))))
+                    .child(ui::btn("Khôi phục", Variant::Outline, Size::Sm, move || {
+                        store.overlay.set(Overlay::None);
+                        store.restore_trash(e.get());
+                    }))
+            },
+        ))))
+        .child(ui::muted("Các tệp nằm trong .notes/trash của kho; xóa hẳn bằng trình quản lý tệp khi bạn chắc chắn.").p_4())
+}
+
+fn rename() -> impl IntoElement {
+    let store = store();
+    let current = store
+        .open_path()
+        .map(|p| p.trim_end_matches(".md").to_owned())
+        .unwrap_or_default();
+    let name = signal(current.clone());
+    let apply = move || {
+        let n = name.get_untracked();
+        if n.trim().is_empty() {
+            return;
+        }
+        store.overlay.set(Overlay::None);
+        store.rename_open(n.trim().to_owned());
+    };
+    view().child(header("Đổi tên note")).child(
+        view()
+            .p_4()
+            .gap_3()
+            .child(ui::field("Tên mới", name).test_id("rename-field").auto_focus(true).on_submit(move |_: &str| apply()))
+            .child(ui::muted("Gõ “Thư mục/Tên” để chuyển note sang thư mục khác. Các liên kết [[…]] trỏ tới note này được sửa theo; liên kết có bí danh giữ nguyên chữ hiển thị."))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || store.overlay.set(Overlay::None)))
+                    .child(ui::btn("Đổi tên", Variant::Primary, Size::Md, apply).disabled(move || name.with(|n| n.trim().is_empty() || *n == current))),
+            ),
+    )
+}
+
+/// The vault's templates; the chosen one goes in at the caret.
+fn templates() -> impl IntoElement {
+    let store = store();
+    let items = signal(Vec::<CommandItem>::new());
+    store.spawn(async move {
+        let Some(engine) = store.engine() else { return };
+        let names = crate::store::with_engine(engine, |e| e.vault.templates()).await;
+        items.set(
+            names
+                .into_iter()
+                .map(|n| CommandItem::new(n.clone(), n))
+                .collect(),
+        );
+    });
+    command()
+        .items(move || items.get())
+        .placeholder("Chèn mẫu… (.notes/templates)")
+        .auto_focus(true)
+        .accessibility_label("Chèn mẫu")
+        .search_class(SEARCH_CLASS)
+        .item_class(ITEM_CLASS)
+        .on_select(move |id: &SharedString| {
+            store.overlay.set(Overlay::None);
+            store.insert_template(id.to_string());
+        })
+        .on_cancel(move || store.overlay.set(Overlay::None))
+        .empty(ui::muted("Chưa có mẫu. Thêm tệp .md vào .notes/templates của kho.").p_4())
+        .h(px(320.0))
+}
+
+/// Appearance, text size, column width and wrapping.
+fn settings() -> impl IntoElement {
+    let store = store();
+    let s = store.settings;
+    let choice = |label: &'static str, on: Box<dyn Fn() -> bool>, set: Box<dyn Fn()>| {
+        let on = std::rc::Rc::new(on);
+        let on2 = on.clone();
+        ui::btn(label, Variant::Ghost, Size::Sm, move || set())
+            .selected(move || on())
+            .style_with(move |st| if on2() { st.bg(theme().secondary) } else { st })
+    };
+    let row = |label: &'static str| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .child(text(label).w(px(140.0)).text_sm())
+    };
+    view().child(header("Hiển thị")).child(
+        view()
+            .p_4()
+            .child(
+                row("Giao diện")
+                    .child(choice(
+                        "Theo hệ thống",
+                        Box::new(move || s.with(|s| s.appearance == "system")),
+                        Box::new(move || store.set_settings(|s| s.appearance = "system".into())),
+                    ))
+                    .child(choice(
+                        "Sáng",
+                        Box::new(move || s.with(|s| s.appearance == "light")),
+                        Box::new(move || store.set_settings(|s| s.appearance = "light".into())),
+                    ))
+                    .child(choice(
+                        "Tối",
+                        Box::new(move || s.with(|s| s.appearance == "dark")),
+                        Box::new(move || store.set_settings(|s| s.appearance = "dark".into())),
+                    )),
+            )
+            .child(
+                row("Cỡ chữ")
+                    .child(ui::icon_btn("−", "Nhỏ hơn", move || {
+                        store.set_settings(|s| s.font_size = (s.font_size - 1.0).max(11.0))
+                    }))
+                    .child(
+                        text(move || SharedString::from(format!("{} pt", s.with(|s| s.font_size))))
+                            .w(px(48.0))
+                            .text_center()
+                            .text_sm()
+                            .tabular_nums(),
+                    )
+                    .child(ui::icon_btn("+", "Lớn hơn", move || {
+                        store.set_settings(|s| s.font_size = (s.font_size + 1.0).min(28.0))
+                    })),
+            )
+            .child(
+                row("Độ rộng dòng")
+                    .child(choice(
+                        "Vừa đọc",
+                        Box::new(move || s.with(|s| !s.wide)),
+                        Box::new(move || store.set_settings(|s| s.wide = false)),
+                    ))
+                    .child(choice(
+                        "Toàn khung",
+                        Box::new(move || s.with(|s| s.wide)),
+                        Box::new(move || store.set_settings(|s| s.wide = true)),
+                    )),
+            )
+            .child(
+                row("Xuống dòng")
+                    .child(choice(
+                        "Tự xuống dòng",
+                        Box::new(move || s.with(|s| s.wrap)),
+                        Box::new(move || store.set_settings(|s| s.wrap = true)),
+                    ))
+                    .child(choice(
+                        "Giữ dòng dài",
+                        Box::new(move || s.with(|s| !s.wrap)),
+                        Box::new(move || store.set_settings(|s| s.wrap = false)),
+                    )),
+            ),
+    )
+}

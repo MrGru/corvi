@@ -101,6 +101,11 @@ pub struct Vault {
     _lock: Option<File>,
 }
 
+/// A fresh `note_id`.
+pub fn new_note_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -537,7 +542,11 @@ impl Vault {
         }
         let mut files = Vec::new();
         self.walk(&self.root, "", &canon_root, &mut |rel, _| files.push(rel.to_owned()));
-        for sub in ["views", "templates", "history", "config.json"] {
+        // Other apps' settings travel with the notes (an Obsidian vault keeps its own).
+        for dir in [".obsidian"] {
+            collect_files(&self.root.join(dir), dir, &mut files);
+        }
+        for sub in ["views", "templates", "history", "config.json", "favorites.json"] {
             let p = self.meta(sub);
             if p.is_file() {
                 files.push(format!("{META}/{sub}"));
@@ -578,6 +587,57 @@ pub fn verify_backup(dir: &Path) -> io::Result<Vec<String>> {
         }
     }
     Ok(bad)
+}
+
+/// What differs between two folders, file by file (all files, hidden ones
+/// too; paths compared after Unicode NFC, so an NFD copy is not a change).
+#[derive(Debug, Default, PartialEq)]
+pub struct CompareReport {
+    pub same: usize,
+    pub notes: usize,
+    pub assets: usize,
+    pub only_in_source: Vec<String>,
+    pub only_in_copy: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl CompareReport {
+    pub fn matches(&self) -> bool {
+        self.only_in_source.is_empty() && self.only_in_copy.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Compares a vault with its copy or export. Corvi's own bookkeeping
+/// (`.notes/drafts`, `.notes/trash`, a backup manifest) and OS litter are left out.
+pub fn compare(source: &Path, copy: &Path) -> io::Result<CompareReport> {
+    let skip = |rel: &str| {
+        rel == "corvi-backup.json"
+            || rel == format!("{META}/lock")
+            || rel.rsplit('/').next() == Some(".DS_Store")
+            || [format!("{META}/drafts/"), format!("{META}/trash/"), format!("{META}/cache/")].iter().any(|p| rel.starts_with(p.as_str()))
+    };
+    let files = |root: &Path| -> io::Result<std::collections::BTreeMap<String, PathBuf>> {
+        if !root.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a folder", root.display())));
+        }
+        let mut rels = Vec::new();
+        collect_files(root, "", &mut rels);
+        Ok(rels.into_iter().filter(|r| !skip(r)).map(|r| (text::nfc(&r), root.join(&r))).collect())
+    };
+    let (a, b) = (files(source)?, files(copy)?);
+    let mut r = CompareReport::default();
+    for (rel, pa) in &a {
+        match b.get(rel) {
+            None => r.only_in_source.push(rel.clone()),
+            Some(pb) if fs::read(pa)? != fs::read(pb)? => r.changed.push(rel.clone()),
+            Some(_) => {
+                r.same += 1;
+                if rel.ends_with(".md") { r.notes += 1 } else { r.assets += 1 }
+            }
+        }
+    }
+    r.only_in_copy = b.keys().filter(|k| !a.contains_key(*k)).cloned().collect();
+    Ok(r)
 }
 
 pub fn fill_template(template: &str, date: &str, title: &str) -> String {
@@ -801,6 +861,29 @@ mod tests {
         fs::write(r.dir.join("Projects/p.md"), "tampered").unwrap();
         assert_eq!(verify_backup(&r.dir).unwrap(), ["Projects/p.md"]);
         assert!(v.backup(&d.join("inside")).is_err());
+    }
+
+    #[test]
+    fn an_obsidian_copy_exports_whole_and_compares_clean() {
+        let (d, v) = temp_vault("obsidian");
+        v.save("Notes/a.md", "# A [[b]]", None).unwrap();
+        fs::create_dir_all(d.join(".obsidian/plugins/x")).unwrap();
+        fs::write(d.join(".obsidian/app.json"), "{}").unwrap();
+        fs::write(d.join(".obsidian/plugins/x/data.json"), "{\"k\":1}").unwrap();
+        fs::create_dir_all(d.join("assets")).unwrap();
+        fs::write(d.join("assets/i.png"), [9u8, 8, 7]).unwrap();
+        let r = v.backup(&d.with_extension("exports")).unwrap();
+        let report = compare(&d, &r.dir).unwrap();
+        assert!(report.matches(), "{report:?}");
+        assert_eq!((report.notes, report.assets), (1, 3));
+        // A change on either side is named, not hidden.
+        fs::write(r.dir.join("Notes/a.md"), "# A edited").unwrap();
+        fs::remove_file(r.dir.join(".obsidian/app.json")).unwrap();
+        fs::write(r.dir.join("new.md"), "").unwrap();
+        let report = compare(&d, &r.dir).unwrap();
+        assert_eq!(report.changed, ["Notes/a.md"]);
+        assert_eq!(report.only_in_source, [".obsidian/app.json"]);
+        assert_eq!(report.only_in_copy, ["new.md"]);
     }
 
     #[test]
