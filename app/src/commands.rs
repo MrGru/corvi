@@ -9,6 +9,21 @@ use nsh_core::{
 
 use crate::store::{Main, Overlay, Store};
 
+thread_local! {
+    /// The store of the window last focused: the menu bar's commands and
+    /// shortcuts act on its vault, never on another window's.
+    static ACTIVE: std::cell::Cell<Option<Store>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes `store` the one the menu bar acts on.
+pub fn set_active(store: Store) {
+    ACTIVE.with(|a| a.set(Some(store)));
+}
+
+fn active_or(store: Store) -> Store {
+    ACTIVE.with(|a| a.get()).unwrap_or(store)
+}
+
 pub struct Cmd {
     pub id: &'static str,
     pub label: &'static str,
@@ -36,6 +51,11 @@ const fn cmd(
 
 pub const ALL: &[Cmd] = &[
     cmd("new-note", "Note mới", "Ghi chú", Some("mod+n"), false),
+    cmd("new-subpage", "Tạo trang con", "Ghi chú", None, true),
+    cmd("bookmark-block", "Đánh dấu khối ở con trỏ", "Điều hướng", None, true),
+    cmd("bookmark-folder", "Đánh dấu / bỏ thư mục của note này", "Điều hướng", None, true),
+    cmd("home", "Về trang chủ", "Điều hướng", Some("mod+shift+h"), false),
+    cmd("set-home", "Đặt note này làm trang chủ", "Điều hướng", None, true),
     cmd(
         "today",
         "Mở note hôm nay",
@@ -70,7 +90,25 @@ pub const ALL: &[Cmd] = &[
         false,
     ),
     cmd("favorite", "Thêm/bỏ yêu thích", "Ghi chú", None, true),
+    cmd("lock", "Khoá / mở khoá trang", "Ghi chú", None, true),
     cmd("duplicate", "Nhân bản note", "Ghi chú", None, true),
+    cmd("extract", "Tách mục thành note…", "Ghi chú", None, true),
+    cmd("fold", "Gập / mở mục ở con trỏ", "Ghi chú", None, true),
+    cmd(
+        "move-up",
+        "Chuyển khối lên",
+        "Ghi chú",
+        Some("alt+shift+up"),
+        true,
+    ),
+    cmd(
+        "move-down",
+        "Chuyển khối xuống",
+        "Ghi chú",
+        Some("alt+shift+down"),
+        true,
+    ),
+    cmd("merge", "Gộp note khác vào đây…", "Ghi chú", None, true),
     cmd("template", "Chèn mẫu…", "Ghi chú", None, true),
     cmd("attach", "Chèn tệp đính kèm…", "Ghi chú", None, true),
     cmd(
@@ -78,6 +116,13 @@ pub const ALL: &[Cmd] = &[
         "Dán ảnh / tệp từ clipboard",
         "Ghi chú",
         Some("mod+shift+v"),
+        true,
+    ),
+    cmd(
+        "paste-plain",
+        "Dán dạng văn bản thô",
+        "Ghi chú",
+        Some("mod+alt+shift+v"),
         true,
     ),
     cmd(
@@ -101,6 +146,24 @@ pub const ALL: &[Cmd] = &[
         Some("mod+shift+m"),
         true,
     ),
+    cmd(
+        "split",
+        "Chia đôi: giữ note này ở pane bên",
+        "Hiển thị",
+        Some("mod+\\"),
+        true,
+    ),
+    cmd("close-side", "Đóng pane bên", "Hiển thị", None, false),
+    cmd("save-workspace", "Lưu workspace…", "Hiển thị", None, false),
+    cmd("workspaces", "Chuyển workspace…", "Hiển thị", None, false),
+    cmd("keys", "Phím tắt…", "Hiển thị", None, false),
+    cmd(
+        "note-window",
+        "Mở note trong cửa sổ mới",
+        "Hiển thị",
+        None,
+        true,
+    ),
     cmd("switcher", "Mở nhanh…", "Điều hướng", Some("mod+o"), false),
     cmd("palette", "Bảng lệnh…", "Điều hướng", Some("mod+p"), false),
     cmd(
@@ -118,7 +181,13 @@ pub const ALL: &[Cmd] = &[
         None,
         false,
     ),
-    cmd("properties", "Thuộc tính trong kho", "Điều hướng", None, false),
+    cmd(
+        "properties",
+        "Thuộc tính trong kho",
+        "Điều hướng",
+        None,
+        false,
+    ),
     cmd("back", "Lùi", "Điều hướng", Some("mod+["), false),
     cmd("forward", "Tới", "Điều hướng", Some("mod+]"), false),
     cmd("random", "Mở note ngẫu nhiên", "Điều hướng", None, false),
@@ -143,8 +212,20 @@ pub const ALL: &[Cmd] = &[
         Some("mod+,"),
         false,
     ),
-    cmd("export-html", "Xuất note ra HTML (để in)…", "Ghi chú", None, true),
-    cmd("import", "Nhập tệp (CSV, HTML, Markdown, PDF)…", "Kho", None, false),
+    cmd(
+        "export-html",
+        "Xuất note ra HTML (để in)…",
+        "Ghi chú",
+        None,
+        true,
+    ),
+    cmd(
+        "import",
+        "Nhập tệp (CSV, HTML, Markdown, PDF)…",
+        "Kho",
+        None,
+        false,
+    ),
     cmd("import-notion", "Nhập bản xuất Notion…", "Kho", None, false),
     cmd("trash", "Thùng rác…", "Kho", None, false),
     cmd("backup", "Sao lưu kho…", "Kho", None, false),
@@ -164,6 +245,13 @@ pub const ALL: &[Cmd] = &[
         false,
     ),
     cmd("open-vault", "Mở kho khác…", "Kho", None, false),
+    cmd(
+        "open-vault-window",
+        "Mở kho trong cửa sổ mới…",
+        "Kho",
+        None,
+        false,
+    ),
     cmd("close-vault", "Đóng kho", "Kho", None, false),
     cmd("diagnostics", "Báo cáo chẩn đoán", "Kho", None, false),
 ];
@@ -180,6 +268,23 @@ pub fn run(store: Store, id: &str) {
                 .format("Note %Y-%m-%d %H%M%S")
                 .to_string();
             store.create_note(folder, n);
+        }
+        "new-subpage" => {
+            // Subpages of `X.md` live in the folder `X/` beside it.
+            if let Some(stem) = store.open_path().and_then(|p| p.strip_suffix(".md").map(str::to_owned)) {
+                let n = chrono::Local::now().format("Trang %Y-%m-%d %H%M%S").to_string();
+                store.create_note(stem, n);
+            }
+        }
+        "home" => match store.home() {
+            Some(p) => store.open(p),
+            None => store.say("Chưa đặt trang chủ. Mở một note rồi chọn “Đặt note này làm trang chủ”.", false),
+        },
+        "bookmark-block" => store.bookmark_block(),
+        "bookmark-folder" => store.bookmark_folder(),
+        "set-home" => {
+            store.set_home(store.open_path());
+            store.say("Đã đặt làm trang chủ của kho.", false);
         }
         "today" => store.open_today(),
         "capture" => store.overlay.set(Overlay::Capture),
@@ -201,7 +306,33 @@ pub fn run(store: Store, id: &str) {
             }
         }
         "favorite" => store.toggle_favorite(),
+        "lock" => store.toggle_lock(),
         "duplicate" => store.duplicate_open(),
+        "extract" => {
+            store.extract_line.set(None);
+            store.overlay.set(Overlay::Extract);
+        }
+        "merge" => store.overlay.set(Overlay::Merge),
+        "move-up" | "move-down" => {
+            let up = id == "move-up";
+            if let Some(s) = store.rich.get() {
+                crate::rich::move_blocks(&s, up);
+            } else if let Some(api) = store.editor.api::<nsh_base::EditorApi>() {
+                api.run(if up {
+                    nsh_base::EditorCommand::MoveLinesUp
+                } else {
+                    nsh_base::EditorCommand::MoveLinesDown
+                });
+            }
+        }
+        "fold" => {
+            if let Some(n) = store.rich.get().and_then(|s| crate::rich::heading_at_caret(&s)) {
+                store.toggle_fold(n);
+            } else if let Some(api) = store.editor.api::<nsh_base::EditorApi>() {
+                // The source editor folds at its caret itself.
+                api.run(nsh_base::EditorCommand::Fold);
+            }
+        }
         "template" => store.overlay.set(Overlay::Template),
         "attach" => {
             store.spawn(async move {
@@ -224,6 +355,7 @@ pub fn run(store: Store, id: &str) {
             });
         }
         "paste-attachment" => store.paste_attachment(),
+        "paste-plain" => store.paste_plain(),
         "find" => {
             store.reading.set(false);
             store.finding.set(true);
@@ -263,6 +395,16 @@ pub fn run(store: Store, id: &str) {
             "Chọn thư mục bản xuất Notion (đã giải nén)",
             |store, dir| store.import_notion(dir),
         ),
+        "split" => store.side.set(store.open_path()),
+        "close-side" => store.side.set(None),
+        "save-workspace" => store.overlay.set(Overlay::SaveWorkspace),
+        "workspaces" => store.overlay.set(Overlay::Workspaces),
+        "keys" => store.overlay.set(Overlay::Keys),
+        "note-window" => {
+            if let Some(p) = store.open_path() {
+                crate::open_note_window(store, p);
+            }
+        }
         "toggle-sidebar" => store.sidebar_open.update(|o| *o = !*o),
         "toggle-inspector" => store.inspector_open.update(|o| *o = !*o),
         "trash" => store.overlay.set(Overlay::Trash),
@@ -294,6 +436,15 @@ pub fn run(store: Store, id: &str) {
         "open-vault" => spawn_pick(store, "Chọn thư mục kho", |store, dir| {
             store.open_vault(dir)
         }),
+        "open-vault-window" => spawn_pick(store, "Chọn thư mục kho để mở cạnh kho này", |store, dir| {
+            if store.vault_root.get_untracked().as_deref() == Some(dir.as_path()) {
+                store.say("Kho này đang mở trong cửa sổ này.", false);
+            } else if is_desktop() {
+                crate::open_vault_window(dir);
+            } else {
+                store.open_vault(dir);
+            }
+        }),
         other => log::warn!("unknown command {other}"),
     }
 }
@@ -320,9 +471,9 @@ pub fn spawn_pick(
 /// The menu bar on the desktops: the same commands, with their shortcuts.
 pub fn install_menu(store: Store) {
     let item = move |c: &'static Cmd| {
-        let mut m = MenuItem::new(c.label).on_select(move || run(store, c.id));
-        if let Some(k) = c.shortcut {
-            m = m.shortcut(k);
+        let mut m = MenuItem::new(c.label).on_select(move || run(active_or(store), c.id));
+        if let Some(k) = shortcut_of(c) {
+            m = m.shortcut(&k);
         }
         m
     };
@@ -365,11 +516,79 @@ pub fn install_menu(store: Store) {
             ],
         ),
     ]);
-    // Linux shows no menu bar yet: bind the keys directly there.
-    if os() == nsh_core::platform::Os::Linux {
+    // Linux shows no menu bar yet: bind the keys directly there, once.
+    // ponytail: a key changed on Linux takes effect at the next start.
+    thread_local!(static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if os() == nsh_core::platform::Os::Linux && !BOUND.with(|b| b.replace(true)) {
+        for c in ALL {
+            if let Some(k) = shortcut_of(c) {
+                on_key(&k, move |_| run(active_or(store), c.id));
+            }
+        }
+    }
+}
+
+const KEYS: &str = "corvi.keys";
+
+/// The person's own shortcuts by command id ("" for none), over the defaults.
+pub fn custom_keys() -> std::collections::BTreeMap<String, String> {
+    nsh_core::storage::Storage::get_item(KEYS)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// A command's shortcut as the person set it, else its default.
+pub fn shortcut_of(c: &Cmd) -> Option<String> {
+    match custom_keys().get(c.id) {
+        Some(k) if k.is_empty() => None,
+        Some(k) => Some(k.clone()),
+        None => c.shortcut.map(str::to_owned),
+    }
+}
+
+/// Whether `key` can be `id`'s shortcut: not a keystroke (the reason), or
+/// the command that has it already.
+pub fn check_key(id: &str, key: &str) -> Result<Option<&'static Cmd>, String> {
+    use nsh_core::desktop::Shortcut;
+    let want = Shortcut::parse(key, false).map_err(|e| e.0)?;
+    Ok(ALL.iter().find(|c| {
+        c.id != id
+            && shortcut_of(c)
+                .and_then(|k| Shortcut::parse(&k, false).ok())
+                .is_some_and(|k| k == want)
+    }))
+}
+
+/// Sets `id`'s shortcut (`None`: its default; `Some("")`: none) and puts
+/// the menu bar right.
+pub fn set_key(store: Store, id: &str, key: Option<String>) {
+    let mut all = custom_keys();
+    match key {
+        Some(k) => all.insert(id.to_owned(), k),
+        None => all.remove(id),
+    };
+    let _ = nsh_core::storage::Storage::set_item(
+        KEYS,
+        serde_json::to_string(&all).unwrap_or_default(),
+    );
+    install_menu(store);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A menu with a bad keystroke panics, and two commands on one key
+    /// would leave one unreachable.
+    #[test]
+    fn default_shortcuts_parse_and_never_collide() {
+        use nsh_core::desktop::Shortcut;
+        let mut seen = Vec::new();
         for c in ALL {
             if let Some(k) = c.shortcut {
-                on_key(k, move |_| run(store, c.id));
+                let s = Shortcut::parse(k, false).unwrap_or_else(|e| panic!("{}: {k}: {}", c.id, e.0));
+                assert!(!seen.contains(&s), "{} reuses {k}", c.id);
+                seen.push(s);
             }
         }
     }

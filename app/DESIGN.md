@@ -11,15 +11,19 @@ soft lavender-on-night in dark mode.
 
 | Family | Layout | Input |
 |---|---|---|
-| Desktop (macOS reference, Windows, Linux) | Sidebar 264 pt · note · inspector 280 pt (≥ 980 pt wide) | Pointer, full keyboard, menu bar with the same commands |
+| Desktop (macOS reference, Windows, Linux) | Sidebar 238 pt · note · inspector 272 pt (≥ 980 pt wide) | Pointer, full keyboard, menu bar with the same commands |
 | Mobile (iOS, Android), compact width < 600 pt | One page at a time: list → note, “‹ Danh sách” back, palette button | Touch, 44 pt rows; double tap follows a `[[link]]` |
 
 ## Tokens
 
-- Colors: `theme.json` only (light/dark). App roles beyond the base set:
-  `success` (saved), `warning` (unsaved, favourite star), `mark` / `mark-foreground`
-  (search hits). No raw colors in feature code.
-- Radius `0.5rem`; popups `rounded_lg`; rows use the theme radius.
+- Colors: `theme.json` only (light/dark), the neutral + violet palette of
+  `Corvi-Redesign/tokens.json` (muted text darkened to `#6C6C77` for AA on the sidebar).
+  App roles beyond the base set: `success` (saved), `warning` (unsaved, favourite star),
+  `mark` / `mark-foreground` (search hits), `*-surface` / `*-foreground` pairs for status
+  pills (not used yet). Selected navigation uses `sidebar-accent`. No raw colors in feature code.
+- Radius `0.375rem` (6); popups `rounded_lg`; rows use the theme radius.
+- Icons: `ui::Icon` / `ui::icon` — 18 pt outline SVGs in `assets/icons/`, stroke 1.65,
+  `currentColor`, so they take the text color of their control. No emoji as control icons.
 - Type: 15 pt note text (user setting 11–28), line height 1.6×; UI text `text_sm`;
   section headers `text_xs` semibold, muted.
 - Reading width: 46 em of the note font unless “Toàn khung” is chosen.
@@ -29,7 +33,8 @@ soft lavender-on-night in dark mode.
 
 ## The `ui` layer (`src/ui/mod.rs`)
 
-`btn` (Primary, Secondary, Ghost, Outline × Sm, Md), `icon_btn`, `check`, `field`,
+`btn` / `btn_icon` (Primary, Secondary, Ghost, Outline × Sm, Md), `icon_btn` (icon or
+text glyph, with tooltip), `segmented` / `segment`, `tab`, `nav_row`, `inline_field`, `tip`, `check`, `field`,
 `text_area`, `cell_field`, `row`, `row_label`, `muted`, `section`, `title`, `badge`, `kbd`,
 `popup_surface`, `empty`, `banner`, `marked`. Features never style `nsh_base`
 controls directly; palettes and menus get their classes from one place
@@ -42,6 +47,11 @@ controls directly; palettes and menus get their classes from one place
 | All buttons | hover wash in / out | style transition (`transition_all`) | `INSTANT`, ease-out |
 | All buttons | press | `active` scale + opacity | `PRESS_SCALE` / `ICON_PRESS_SCALE`; opacity only with reduced motion |
 | Sidebar, lists | row hover / selected fill | `transition_colors` | `INSTANT` |
+| Sidebar | nav row selected (icon tints, label semibold); one active item at a time | `transition_colors` | `INSTANT` |
+| Sidebar | Thẻ expand / collapse (chevron ↔ down) | glyph swap, rows inserted; instant | — |
+| Note toolbar | Trực quan / Markdown / Đọc segment | selected fill + `shadow_sm` via `transition_colors` | `INSTANT` |
+| Collection | view tab selected | 2 pt primary underline, `transition_colors` | `INSTANT` |
+| All icon buttons | tooltip | native hover card delay | — |
 | Overlays (switcher, palette, capture, history, trash, rename, templates, settings) | open | `bind_motion` entering: opacity 0→1, scale 0.97→1 | `FAST`, ease-out; fade preset with reduced motion |
 | Overlays | close | removed with the dialog layer (native dismissal) | — |
 | Notice bar | appears | `bind_motion` entering: opacity, translate Y 12→0 | `BASE`; fade with reduced motion |
@@ -68,6 +78,31 @@ controls directly; palettes and menus get their classes from one place
 | Inspector | local graph depth 1 ↔ 2 | canvas redrawn, name buttons re-positioned | instant |
 | Properties page | rename preview → confirm → undo banner | inline field, preview text, banner inserted | instant; banner as notice |
 | `corvi://` link that writes | confirm dialog opens | as Overlays | `FAST` |
+| Note pane | `/` typed → block menu by the caret; ↑↓ move the choice | `bind_motion` entering (`ui::motion::popup_enter`), selected row `transition_colors` | `FAST` / `INSTANT`; fade with reduced motion |
+| Note pane | block chosen / Escape | menu removed; the block's new look is the feedback | instant |
+| Note pane | caret enters / leaves a table → table bar (+/− row, column, align) | bar enters with `popup_enter`, leaves instantly | `FAST` |
+| Note pane | callout `> [!kind]`, `==highlight==`, footnote `[^1]` | styled by node / mark classes as typed; footnote press scrolls to its note and back | instant (scroll is the feedback) |
+| Note pane | `[[note#heading]]`, `[[note#^id]]` followed; bookmark `note#heading` opened | note opens, then caret + scroll to the heading or block (120 ms after it shows) | the scroll is the feedback |
+| Reading mode | `![[note#section]]`, `![[view:Name]]`, `![[query:…]]` | quoted block filled in when read off the UI thread (text first, embeds a moment later) | instant swap |
+| Note toolbar | lock ↔ unlock (`locked: true`) | 🔒 Mở khoá replaces Đọc/Sửa; the reader replaces the editor | instant |
+| Note toolbar, outline | favorite / heading bookmark ☆ ↔ ★ | `ui::star` glyph swap, warning colour; press scale | `ICON_PRESS_SCALE` |
+| Sidebar | bookmark added / removed (★ note, § heading, ⌕ query) | keyed row inserted / removed | instant |
+| Search page | ☆ Lưu truy vấn ↔ ★ Đã lưu | label swap | instant |
+| Inspector | unlinked mention → Liên kết | row leaves when the line becomes a link; backlinks gain it | instant |
+| View toolbar | + Hoặc → filter in a new OR group | chip shows “hoặc ·”; keyed chips | instant |
+| Table | title column pinned (TÊN 📌) and scrolled sideways | pinned cells follow the scroll with `translate_x` = scroll offset, on a background fill over the rest | direct manipulation |
+| Overlays (split section, merge, save workspace, workspaces, shortcuts) | open / close | as Overlays | `FAST` |
+| Shortcuts dialog | key taken by another command | red banner under the field; nothing saved | instant |
+| Outline | section fold ▸ ↔ ▾ | `ui::fold` glyph swap; the folded heading gets a dashed underline and the blocks after it are hidden (decorations) | instant: the hidden text is the feedback |
+| Note pane | ⠿ block grip follows the caret's block; drag moves the block | grip repositioned per transaction; the editor's own drag preview follows the pointer | direct manipulation |
+| Note pane | block moved with ⌥⇧↑/↓ | blocks swap in one step (one undo) | instant |
+| Sidebar, backlinks | pointer rests on a note → preview card | `nsh_base::hover_card`: opens after 600 ms, closes 300 ms after leaving; popup grows from the trigger (platform) | platform; keyboard users get the same text by opening the note |
+| Main area | second pane opens / swaps / closes; side ↔ below | pane inserted beside or under; ⇄ swaps notes | instant |
+| Note pane | `cover:` band | `image` `fade_duration(150)` as the picture arrives | 150 ms fade |
+| Desktop | vault / note in a new window | native window open | platform |
+| Note pane | `[[` typed → note menu by the caret; ↑↓ move the choice; Enter/Tab links | as the `/` menu (`popup_enter`, row `transition_colors`) | `FAST` / `INSTANT` |
+| Note pane | `![[query:…]]` / `![[view:…]]` line → results box under it, refreshed when the index changes | box inserted; contents swap in place | instant |
+| Sidebar | block (¶) / folder (▤) bookmark added | keyed row inserted; a folder bookmark opens the tree to it | instant |
 
 Verified in the running app: the M5/M6 rows above were checked on macOS screenshots in
 light and dark (table filter form + bulk bar, Kanban at its limit, calendar week, tasks,

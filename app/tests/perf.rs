@@ -259,10 +259,8 @@ fn measure_b() -> Result<(), String> {
 /// C measures NSH's standard input (the plan's choice to test first): the
 /// Markdown source editor, not the WYSIWYG one the app opens by default.
 fn source_mode(app: &mut Headless) -> Result<(), String> {
-    if !app.shows("text:Trực quan") {
-        app.press("label:Chuyển giữa soạn trực quan và Markdown nguồn")?;
-        app.wait_for("text:Trực quan")?;
-    }
+    app.press("label:Markdown")?;
+    app.wait_for("id:note-editor")?;
     Ok(())
 }
 
@@ -484,8 +482,7 @@ fn measure_c_long(source: bool) -> Result<Value, String> {
 #[test]
 #[ignore = "measurement: run with --release --ignored"]
 fn measure_c() -> Result<(), String> {
-    let mut out =
-        json!({ "measurement": "C (the whole app: vault, index, parser, inspector, disk)", "editor": "Markdown source (NSH standard input); long_wysiwyg: the WYSIWYG editor" });
+    let mut out = json!({ "measurement": "C (the whole app: vault, index, parser, inspector, disk)", "editor": "Markdown source (NSH standard input); long_wysiwyg: the WYSIWYG editor" });
     out["long"] = measure_c_long(true)?;
     out["long_wysiwyg"] = measure_c_long(false)?;
     for size in ["S", "M"] {

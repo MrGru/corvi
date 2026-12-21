@@ -49,6 +49,10 @@ pub struct Filter {
     pub op: Op,
     #[serde(default)]
     pub value: String,
+    /// Filters in one group must all hold; a record shows when one group
+    /// holds (`(a AND b) OR c`). One group, `0`, is plain AND.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub group: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +99,10 @@ pub struct ViewDef {
     /// Gallery: the property holding a card's cover image (a vault path or URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// Table: how many leading columns stay put when it scrolls sideways
+    /// (1: the title; 2: the title and the first column; 0: none).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub pin: usize,
     /// A note in `.notes/templates` that new records of this view start from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -108,18 +116,68 @@ pub const DEFAULT_WIDTH: f32 = 140.0;
 
 impl ViewDef {
     pub fn width(&self, key: &str) -> f32 {
-        self.widths.get(key).copied().unwrap_or(if key == "title" { 260.0 } else { DEFAULT_WIDTH })
+        self.widths
+            .get(key)
+            .copied()
+            .unwrap_or(if key == "title" { 260.0 } else { DEFAULT_WIDTH })
     }
 
     /// The properties a new record gets so it shows in this view: the
     /// values its `is` filters ask for.
     pub fn new_record_props(&self) -> Vec<(String, String)> {
+        let first = self.filters.first().map_or(0, |f| f.group);
         self.filters
             .iter()
-            .filter(|f| f.op == Op::Is && !f.value.is_empty() && f.key != "title" && f.key != "path")
+            .filter(|f| {
+                f.group == first
+                    && f.op == Op::Is
+                    && !f.value.is_empty()
+                    && f.key != "title"
+                    && f.key != "path"
+            })
             .map(|f| (f.key.clone(), f.value.clone()))
             .collect()
     }
+}
+
+/// A view's records as a Markdown table (title as a link, then its
+/// columns), at most `limit` rows: what `![[view:Name]]` shows in a note.
+pub fn as_markdown(def: &ViewDef, records: &[Record], limit: usize) -> String {
+    let cols: Vec<&String> = def.columns.iter().filter(|c| *c != "title").collect();
+    let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
+    let mut out = format!(
+        "| Tên |{}\n|---|{}\n",
+        cols.iter()
+            .map(|c| format!(" {} |", cell(c)))
+            .collect::<String>(),
+        "---|".repeat(cols.len())
+    );
+    for r in records.iter().take(limit) {
+        let stem = r.path.strip_suffix(".md").unwrap_or(&r.path);
+        out.push_str(&format!("| [[{stem}|{}]] |", cell(&r.title)));
+        for c in &cols {
+            out.push_str(&format!(" {} |", cell(r.get(c))));
+        }
+        out.push('\n');
+    }
+    if records.len() > limit {
+        out.push_str(&format!("\n… và {} note nữa.\n", records.len() - limit));
+    }
+    out
+}
+
+/// Whether `r` passes the filters: every filter of some one group.
+pub fn passes(r: &Record, filters: &[Filter]) -> bool {
+    let mut groups: Vec<u32> = filters.iter().map(|f| f.group).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups.is_empty()
+        || groups.iter().any(|g| {
+            filters
+                .iter()
+                .filter(|f| f.group == *g)
+                .all(|f| matches(r, f))
+        })
 }
 
 /// How a filter reads in the UI.
@@ -135,7 +193,15 @@ pub fn op_label(op: Op) -> &'static str {
     }
 }
 
-pub const OPS: [Op; 7] = [Op::Is, Op::IsNot, Op::Contains, Op::Empty, Op::NotEmpty, Op::Before, Op::After];
+pub const OPS: [Op; 7] = [
+    Op::Is,
+    Op::IsNot,
+    Op::Contains,
+    Op::Empty,
+    Op::NotEmpty,
+    Op::Before,
+    Op::After,
+];
 
 /// Whether a filter with `op` needs a value.
 pub fn needs_value(op: Op) -> bool {
@@ -174,7 +240,13 @@ pub fn load(vault: &Vault) -> Vec<(String, Result<ViewDef, String>)> {
                 let def = std::fs::read_to_string(e.path())
                     .map_err(|e| e.to_string())
                     .and_then(|s| serde_json::from_str::<ViewDef>(&s).map_err(|e| e.to_string()))
-                    .and_then(|d| if d.version > VERSION { Err(format!("view version {} is newer than this app", d.version)) } else { Ok(d) });
+                    .and_then(|d| {
+                        if d.version > VERSION {
+                            Err(format!("view version {} is newer than this app", d.version))
+                        } else {
+                            Ok(d)
+                        }
+                    });
                 (name, def)
             })
         })
@@ -185,25 +257,37 @@ pub fn load(vault: &Vault) -> Vec<(String, Result<ViewDef, String>)> {
 
 pub fn save(vault: &Vault, file: &str, def: &ViewDef) -> std::io::Result<()> {
     if vault.read_only() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only vault"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "read-only vault",
+        ));
     }
     let dir = vault.root().join(crate::vault::META).join("views");
     std::fs::create_dir_all(&dir)?;
     let file = crate::vault::sanitize_name(file.trim_end_matches(".json"));
-    crate::vault::write_atomic(&dir.join(format!("{file}.json")), serde_json::to_string_pretty(def)?.as_bytes())
+    crate::vault::write_atomic(
+        &dir.join(format!("{file}.json")),
+        serde_json::to_string_pretty(def)?.as_bytes(),
+    )
 }
 
 /// The view's rows: filtered and sorted.
 pub fn records(index: &Index, def: &ViewDef) -> rusqlite::Result<Vec<Record>> {
-    let rows = index.records(def.folder.as_deref().map(|f| f.trim_matches('/')), def.tag.as_deref())?;
+    let rows = index.records(
+        def.folder.as_deref().map(|f| f.trim_matches('/')),
+        def.tag.as_deref(),
+    )?;
     let mut out: Vec<Record> = rows
         .into_iter()
         .map(|(path, title, props)| Record {
             path,
             title,
-            props: props.into_iter().map(|(k, kind, v)| (k, (kind, v))).collect(),
+            props: props
+                .into_iter()
+                .map(|(k, kind, v)| (k, (kind, v)))
+                .collect(),
         })
-        .filter(|r| def.filters.iter().all(|f| matches(r, f)))
+        .filter(|r| passes(r, &def.filters))
         .collect();
     out.sort_by(|a, b| {
         for s in &def.sort {
@@ -222,7 +306,8 @@ pub fn records(index: &Index, def: &ViewDef) -> rusqlite::Result<Vec<Record>> {
 /// the empty group (named "").
 pub fn group<'a>(def: &ViewDef, records: &'a [Record]) -> Vec<(String, Vec<&'a Record>)> {
     let key = def.group_by.as_deref().unwrap_or("status");
-    let mut groups: Vec<(String, Vec<&Record>)> = def.groups.iter().map(|g| (g.clone(), Vec::new())).collect();
+    let mut groups: Vec<(String, Vec<&Record>)> =
+        def.groups.iter().map(|g| (g.clone(), Vec::new())).collect();
     for r in records {
         let v = r.get(key).to_owned();
         match groups.iter_mut().find(|(g, _)| *g == v) {
@@ -243,8 +328,15 @@ pub fn totals(columns: &[String], records: &[Record]) -> Vec<Total> {
     columns
         .iter()
         .map(|c| {
-            let filled: Vec<&str> = records.iter().map(|r| r.get(c)).filter(|v| !v.is_empty()).collect();
-            let nums: Option<Vec<f64>> = filled.iter().map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite())).collect();
+            let filled: Vec<&str> = records
+                .iter()
+                .map(|r| r.get(c))
+                .filter(|v| !v.is_empty())
+                .collect();
+            let nums: Option<Vec<f64>> = filled
+                .iter()
+                .map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()))
+                .collect();
             match nums {
                 Some(n) if !n.is_empty() => Total::Sum(n.iter().sum()),
                 _ => Total::Filled(filled.len()),
@@ -264,7 +356,9 @@ fn matches(r: &Record, f: &Filter) -> bool {
     let lower = |s: &str| crate::text::fold(s);
     match f.op {
         Op::Is => lower(v) == lower(&f.value) || v.split(", ").any(|x| lower(x) == lower(&f.value)),
-        Op::IsNot => !(lower(v) == lower(&f.value) || v.split(", ").any(|x| lower(x) == lower(&f.value))),
+        Op::IsNot => {
+            !(lower(v) == lower(&f.value) || v.split(", ").any(|x| lower(x) == lower(&f.value)))
+        }
         Op::Contains => lower(v).contains(&lower(&f.value)),
         Op::Empty => v.is_empty(),
         Op::NotEmpty => !v.is_empty(),
@@ -282,13 +376,19 @@ fn compare(a: &str, b: &str) -> std::cmp::Ordering {
     }
     match (a.parse::<f64>(), b.parse::<f64>()) {
         (Ok(x), Ok(y)) => x.total_cmp(&y),
-        _ => crate::text::fold(a).cmp(&crate::text::fold(b)).then(a.cmp(b)),
+        _ => crate::text::fold(a)
+            .cmp(&crate::text::fold(b))
+            .then(a.cmp(b)),
     }
 }
 
 /// The views a new vault starts with.
 pub fn starter_views() -> Vec<(&'static str, ViewDef)> {
-    let base = ViewDef { version: VERSION, folder: Some("Projects".into()), ..ViewDef::default() };
+    let base = ViewDef {
+        version: VERSION,
+        folder: Some("Projects".into()),
+        ..ViewDef::default()
+    };
     vec![
         (
             "Projects - Bảng",
@@ -296,7 +396,10 @@ pub fn starter_views() -> Vec<(&'static str, ViewDef)> {
                 name: "Dự án · Bảng".into(),
                 layout: Layout::Table,
                 columns: vec!["status".into(), "due".into(), "tags".into()],
-                sort: vec![Sort { key: "due".into(), desc: false }],
+                sort: vec![Sort {
+                    key: "due".into(),
+                    desc: false,
+                }],
                 ..base.clone()
             },
         ),
@@ -312,7 +415,12 @@ pub fn starter_views() -> Vec<(&'static str, ViewDef)> {
         ),
         (
             "Projects - Lịch",
-            ViewDef { name: "Dự án · Lịch".into(), layout: Layout::Calendar, date_field: Some("due".into()), ..base },
+            ViewDef {
+                name: "Dự án · Lịch".into(),
+                layout: Layout::Calendar,
+                date_field: Some("due".into()),
+                ..base
+            },
         ),
     ]
 }
@@ -324,12 +432,27 @@ mod tests {
 
     #[test]
     fn one_file_three_views_and_a_drag_edits_one_field() {
-        let dir = std::env::temp_dir().join(format!("corvi-views-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "corvi-views-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        ));
         let v = Vault::open(&dir).unwrap();
-        v.save("Projects/a.md", "---\nstatus: doing\ndue: 2027-01-12\nowner: An\n---\n# A\n", None).unwrap();
-        v.save("Projects/b.md", "---\nstatus: todo\ndue: 2027-01-03\n---\n# B\n", None).unwrap();
+        v.save(
+            "Projects/a.md",
+            "---\nstatus: doing\ndue: 2027-01-12\nowner: An\n---\n# A\n",
+            None,
+        )
+        .unwrap();
+        v.save(
+            "Projects/b.md",
+            "---\nstatus: todo\ndue: 2027-01-03\n---\n# B\n",
+            None,
+        )
+        .unwrap();
         v.save("Projects/c.md", "# C no props\n", None).unwrap();
-        v.save("Other/d.md", "---\nstatus: doing\n---\n", None).unwrap();
+        v.save("Other/d.md", "---\nstatus: doing\n---\n", None)
+            .unwrap();
         for (file, def) in starter_views() {
             save(&v, file, &def).unwrap();
         }
@@ -338,12 +461,24 @@ mod tests {
         let mut idx = Index::open_in_memory().unwrap();
         idx.sync(&v, |_, _| {}).unwrap();
 
-        let table = views.iter().find(|(f, _)| f.contains("Bảng")).unwrap().1.clone().unwrap();
+        let table = views
+            .iter()
+            .find(|(f, _)| f.contains("Bảng"))
+            .unwrap()
+            .1
+            .clone()
+            .unwrap();
         let rows = records(&idx, &table).unwrap();
         let titles: Vec<_> = rows.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["B", "A", "C no props"]);
 
-        let kanban = views.iter().find(|(f, _)| f.contains("Kanban")).unwrap().1.clone().unwrap();
+        let kanban = views
+            .iter()
+            .find(|(f, _)| f.contains("Kanban"))
+            .unwrap()
+            .1
+            .clone()
+            .unwrap();
         let rows = records(&idx, &kanban).unwrap();
         let groups = group(&kanban, &rows);
         let shape: Vec<_> = groups.iter().map(|(g, l)| (g.as_str(), l.len())).collect();
@@ -351,17 +486,78 @@ mod tests {
 
         // Drag B to doing: only `status` changes.
         let before = v.read("Projects/b.md").unwrap();
-        v.set_property("Projects/b.md", "status", &Value::Text("doing".into()), before.rev).unwrap();
-        assert_eq!(v.read("Projects/b.md").unwrap().text, before.text.replace("todo", "doing"));
+        v.set_property(
+            "Projects/b.md",
+            "status",
+            &Value::Text("doing".into()),
+            before.rev,
+        )
+        .unwrap();
+        assert_eq!(
+            v.read("Projects/b.md").unwrap().text,
+            before.text.replace("todo", "doing")
+        );
         idx.update(&v, "Projects/b.md").unwrap();
         let rows = records(&idx, &kanban).unwrap();
         assert_eq!(group(&kanban, &rows)[1].1.len(), 2);
 
         let filtered = ViewDef {
-            filters: vec![Filter { key: "due".into(), op: Op::Before, value: "2027-01-10".into() }],
+            filters: vec![Filter {
+                key: "due".into(),
+                op: Op::Before,
+                value: "2027-01-10".into(),
+                group: 0,
+            }],
             ..table
         };
         assert_eq!(records(&idx, &filtered).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_view_reads_as_a_markdown_table() {
+        let def = ViewDef {
+            columns: vec!["title".into(), "s".into()],
+            ..Default::default()
+        };
+        let r = |p: &str, t: &str, s: &str| Record {
+            path: p.into(),
+            title: t.into(),
+            props: [("s".to_string(), ("text".to_string(), s.to_string()))].into(),
+        };
+        let md = as_markdown(&def, &[r("P/a.md", "A", "x|y"), r("b.md", "B", "")], 1);
+        assert_eq!(
+            md,
+            "| Tên | s |\n|---|---|\n| [[P/a|A]] | x\\|y |\n\n… và 1 note nữa.\n"
+        );
+    }
+
+    #[test]
+    fn filter_groups_or_together() {
+        let rec = |s: &str, p: &str| Record {
+            path: String::new(),
+            title: String::new(),
+            props: [("s", s), ("p", p)]
+                .iter()
+                .map(|(k, v)| (k.to_string(), ("text".into(), v.to_string())))
+                .collect(),
+        };
+        let f = |key: &str, value: &str, group| Filter {
+            key: key.into(),
+            op: Op::Is,
+            value: value.into(),
+            group,
+        };
+        // (s = todo AND p = high) OR s = doing
+        let fs = [f("s", "todo", 0), f("p", "high", 0), f("s", "doing", 1)];
+        assert!(passes(&rec("todo", "high"), &fs));
+        assert!(!passes(&rec("todo", "low"), &fs));
+        assert!(passes(&rec("doing", "low"), &fs));
+        assert!(passes(&rec("x", "y"), &[]));
+        let json = serde_json::to_string(&fs[0]).unwrap();
+        assert!(
+            !json.contains("group"),
+            "group 0 is left out of the file: {json}"
+        );
     }
 
     #[test]
@@ -369,20 +565,48 @@ mod tests {
         let rec = |p: &[(&str, &str)]| Record {
             path: String::new(),
             title: String::new(),
-            props: p.iter().map(|(k, v)| (k.to_string(), ("text".into(), v.to_string()))).collect(),
+            props: p
+                .iter()
+                .map(|(k, v)| (k.to_string(), ("text".into(), v.to_string())))
+                .collect(),
         };
-        let rows = [rec(&[("h", "2"), ("s", "todo")]), rec(&[("h", "1.5")]), rec(&[("s", "x"), ("h", "")])];
+        let rows = [
+            rec(&[("h", "2"), ("s", "todo")]),
+            rec(&[("h", "1.5")]),
+            rec(&[("s", "x"), ("h", "")]),
+        ];
         let cols = ["h".to_string(), "s".into(), "none".into()];
-        assert_eq!(totals(&cols, &rows), [Total::Sum(3.5), Total::Filled(2), Total::Filled(0)]);
+        assert_eq!(
+            totals(&cols, &rows),
+            [Total::Sum(3.5), Total::Filled(2), Total::Filled(0)]
+        );
     }
 
     #[test]
     fn a_view_keeps_its_own_config() {
-        let dir = std::env::temp_dir().join(format!("corvi-views-cfg-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "corvi-views-cfg-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        ));
         let v = Vault::open(&dir).unwrap();
         let mut def = starter_views().remove(0).1;
-        def.filters.push(Filter { key: "status".into(), op: Op::Is, value: "doing".into() });
-        def.sort = vec![Sort { key: "due".into(), desc: true }, Sort { key: "title".into(), desc: false }];
+        def.filters.push(Filter {
+            key: "status".into(),
+            op: Op::Is,
+            value: "doing".into(),
+            group: 0,
+        });
+        def.sort = vec![
+            Sort {
+                key: "due".into(),
+                desc: true,
+            },
+            Sort {
+                key: "title".into(),
+                desc: false,
+            },
+        ];
         def.widths.insert("due".into(), 180.0);
         def.limits.insert("doing".into(), 3);
         def.span = Span::Week;
@@ -390,8 +614,14 @@ mod tests {
         save(&v, "x", &def).unwrap();
         let back = load(&v).remove(0).1.unwrap();
         assert_eq!(back, def);
-        assert_eq!((back.width("due"), back.width("status"), back.width("title")), (180.0, DEFAULT_WIDTH, 260.0));
-        assert_eq!(back.new_record_props(), [("status".to_string(), "doing".to_string())]);
+        assert_eq!(
+            (back.width("due"), back.width("status"), back.width("title")),
+            (180.0, DEFAULT_WIDTH, 260.0)
+        );
+        assert_eq!(
+            back.new_record_props(),
+            [("status".to_string(), "doing".to_string())]
+        );
         // An old file without the new keys still reads.
         let old: ViewDef = serde_json::from_str(r#"{"version":1,"name":"a"}"#).unwrap();
         assert_eq!(old.span, Span::Month);

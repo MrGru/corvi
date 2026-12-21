@@ -28,7 +28,10 @@ pub struct Rev {
 
 impl Rev {
     pub fn of(bytes: &[u8]) -> Rev {
-        Rev { len: bytes.len() as u64, hash: text::fnv64(bytes) }
+        Rev {
+            len: bytes.len() as u64,
+            hash: text::fnv64(bytes),
+        }
     }
 }
 
@@ -43,7 +46,9 @@ pub struct Doc {
 pub enum SaveError {
     /// The file changed on disk since `expected`. Both versions are kept: the
     /// caller decides, nothing is overwritten.
-    Conflict { disk: Option<Doc> },
+    Conflict {
+        disk: Option<Doc>,
+    },
     ReadOnly,
     Io(io::Error),
 }
@@ -109,7 +114,9 @@ pub fn new_note_id() -> String {
 }
 
 pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 impl Vault {
@@ -118,18 +125,30 @@ impl Vault {
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Vault> {
         let root: PathBuf = root.into();
         fs::create_dir_all(root.join(META))?;
-        let lock = File::options().create(true).truncate(false).write(true).open(root.join(META).join("lock"))?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(META).join("lock"))?;
         let read_only = lock.try_lock().is_err();
         let exclude = fs::read_to_string(root.join(META).join("config.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .and_then(|v| {
                 v.get("exclude")?.as_array().map(|a| {
-                    a.iter().filter_map(|x| x.as_str()).map(|s| s.trim_end_matches('/').to_owned()).collect()
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|s| s.trim_end_matches('/').to_owned())
+                        .collect()
                 })
             })
             .unwrap_or_default();
-        Ok(Vault { root, exclude, read_only, _lock: (!read_only).then_some(lock) })
+        Ok(Vault {
+            root,
+            exclude,
+            read_only,
+            _lock: (!read_only).then_some(lock),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -137,7 +156,9 @@ impl Vault {
     }
 
     pub fn name(&self) -> String {
-        self.root.file_name().map_or_else(|| "Vault".into(), |n| n.to_string_lossy().into_owned())
+        self.root
+            .file_name()
+            .map_or_else(|| "Vault".into(), |n| n.to_string_lossy().into_owned())
     }
 
     pub fn read_only(&self) -> bool {
@@ -152,7 +173,10 @@ impl Vault {
     pub fn abs(&self, rel: &str) -> io::Result<PathBuf> {
         let p = Path::new(rel);
         if rel.is_empty() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a path inside the vault: {rel}")));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a path inside the vault: {rel}"),
+            ));
         }
         Ok(self.root.join(p))
     }
@@ -164,7 +188,11 @@ impl Vault {
         let canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         self.walk(&self.root, "", &canon, &mut |rel, meta| {
             if rel.ends_with(".md") {
-                out.push(FileEntry { path: rel.to_owned(), len: meta.len(), mtime_ns: mtime_ns(meta) });
+                out.push(FileEntry {
+                    path: rel.to_owned(),
+                    len: meta.len(),
+                    mtime_ns: mtime_ns(meta),
+                });
             }
         });
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -172,14 +200,24 @@ impl Vault {
     }
 
     fn walk(&self, dir: &Path, prefix: &str, canon: &Path, f: &mut dyn FnMut(&str, &fs::Metadata)) {
-        let Ok(entries) = fs::read_dir(dir) else { return };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let name = text::nfc(&entry.file_name().to_string_lossy());
             if name.starts_with('.') {
                 continue;
             }
-            let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-            if self.exclude.iter().any(|x| rel == *x || rel.starts_with(&format!("{x}/"))) {
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if self
+                .exclude
+                .iter()
+                .any(|x| rel == *x || rel.starts_with(&format!("{x}/")))
+            {
                 continue;
             }
             let path = entry.path();
@@ -190,7 +228,9 @@ impl Vault {
                     _ => continue,
                 }
             }
-            let Ok(meta) = fs::metadata(&path) else { continue };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
             if meta.is_dir() {
                 if !ft.is_symlink() {
                     self.walk(&path, &rel, canon, f);
@@ -237,7 +277,9 @@ impl Vault {
         };
         let current_rev = current.as_deref().map(Rev::of);
         if current_rev != expected {
-            return Err(SaveError::Conflict { disk: current.as_deref().and_then(|b| decode(b).ok()) });
+            return Err(SaveError::Conflict {
+                disk: current.as_deref().and_then(|b| decode(b).ok()),
+            });
         }
         let mut out = String::with_capacity(text.len() + 3);
         if let Some(old) = &current {
@@ -271,7 +313,12 @@ impl Vault {
     pub fn create_note(&self, folder: &str, title: &str, body: &str) -> Result<String, SaveError> {
         let name = sanitize_name(title);
         let rel = self.unique_path(folder, &name);
-        let text = format!("---\nnote_id: \"{}\"\n---\n# {}\n\n{}", uuid::Uuid::new_v4(), title.trim(), body);
+        let text = format!(
+            "---\nnote_id: \"{}\"\n---\n# {}\n\n{}",
+            uuid::Uuid::new_v4(),
+            title.trim(),
+            body
+        );
         self.save(&rel, &text, None)?;
         Ok(rel)
     }
@@ -280,7 +327,13 @@ impl Vault {
     /// case- and Unicode-insensitively, as macOS and Windows would).
     pub fn unique_path(&self, folder: &str, name: &str) -> String {
         let folder = folder.trim_matches('/');
-        let join = |n: &str| if folder.is_empty() { format!("{n}.md") } else { format!("{folder}/{n}.md") };
+        let join = |n: &str| {
+            if folder.is_empty() {
+                format!("{n}.md")
+            } else {
+                format!("{folder}/{n}.md")
+            }
+        };
         let taken = |rel: &str| {
             let key = text::fold(rel);
             self.exists(rel) || self.list().iter().any(|e| text::fold(&e.path) == key)
@@ -297,12 +350,18 @@ impl Vault {
     /// Moves a note. Refuses to overwrite; a case-only rename goes via a temp name.
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         if self.read_only {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only vault"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only vault",
+            ));
         }
         let (a, b) = (self.abs(from)?, self.abs(to)?);
         let case_only = from != to && text::fold(from) == text::fold(to);
         if b.exists() && !case_only {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{to} already exists")));
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{to} already exists"),
+            ));
         }
         if let Some(p) = b.parent() {
             fs::create_dir_all(p)?;
@@ -314,7 +373,10 @@ impl Vault {
         } else {
             fs::rename(&a, &b)?;
         }
-        let (ha, hb) = (self.meta("history").join(encode(from)), self.meta("history").join(encode(to)));
+        let (ha, hb) = (
+            self.meta("history").join(encode(from)),
+            self.meta("history").join(encode(to)),
+        );
         if ha.exists() && !hb.exists() {
             let _ = fs::rename(ha, hb);
         }
@@ -326,7 +388,10 @@ impl Vault {
     /// Moves a note to `.notes/trash`, restorable.
     pub fn trash(&self, rel: &str) -> io::Result<TrashEntry> {
         if self.read_only {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only vault"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only vault",
+            ));
         }
         let ms = now_ms();
         let mut id = ms.to_string();
@@ -338,19 +403,33 @@ impl Vault {
         let dest = self.meta("trash").join(&id).join(rel);
         fs::create_dir_all(dest.parent().expect("has parent"))?;
         fs::rename(self.abs(rel)?, &dest)?;
-        Ok(TrashEntry { id, path: rel.to_owned(), deleted_ms: ms })
+        Ok(TrashEntry {
+            id,
+            path: rel.to_owned(),
+            deleted_ms: ms,
+        })
     }
 
     pub fn list_trash(&self) -> Vec<TrashEntry> {
         let mut out = Vec::new();
-        let Ok(dirs) = fs::read_dir(self.meta("trash")) else { return out };
+        let Ok(dirs) = fs::read_dir(self.meta("trash")) else {
+            return out;
+        };
         for d in dirs.flatten() {
             let id = d.file_name().to_string_lossy().into_owned();
-            let deleted_ms = id.split('-').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let deleted_ms = id
+                .split('-')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             let mut files = Vec::new();
             collect_files(&d.path(), "", &mut files);
             for path in files {
-                out.push(TrashEntry { id: id.clone(), path, deleted_ms });
+                out.push(TrashEntry {
+                    id: id.clone(),
+                    path,
+                    deleted_ms,
+                });
             }
         }
         out.sort_by(|a, b| b.deleted_ms.cmp(&a.deleted_ms));
@@ -396,7 +475,10 @@ impl Vault {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                Some(Version { ms: name.strip_suffix(".md")?.parse().ok()?, file: e.path() })
+                Some(Version {
+                    ms: name.strip_suffix(".md")?.parse().ok()?,
+                    file: e.path(),
+                })
             })
             .collect();
         out.sort_by(|a, b| b.ms.cmp(&a.ms));
@@ -457,9 +539,9 @@ impl Vault {
         if self.exists(&rel) {
             return Ok(rel);
         }
-        let template = self
-            .template("Daily")
-            .unwrap_or_else(|| "# {{date}}\n\n## Việc cần làm\n- [ ] \n\n## Ghi chép\n\n".to_owned());
+        let template = self.template("Daily").unwrap_or_else(|| {
+            "# {{date}}\n\n## Việc cần làm\n- [ ] \n\n## Ghi chép\n\n".to_owned()
+        });
         let body = fill_template(&template, &day, &day);
         let text = format!("---\nnote_id: \"{}\"\n---\n{body}", uuid::Uuid::new_v4());
         match self.save(&rel, &text, None) {
@@ -479,7 +561,12 @@ impl Vault {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".md").map(str::to_owned))
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_suffix(".md")
+                    .map(str::to_owned)
+            })
             .collect();
         out.sort();
         out
@@ -490,7 +577,13 @@ impl Vault {
         let now = Local::now();
         let name = now.format("%Y-%m-%d %H%M%S").to_string();
         let rel = self.unique_path("Inbox", &name);
-        let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("Ghi nhanh").trim().trim_start_matches('#').trim();
+        let first = body
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Ghi nhanh")
+            .trim()
+            .trim_start_matches('#')
+            .trim();
         let text = format!(
             "---\nnote_id: \"{}\"\ncreated: {}\n---\n# {}\n\n{}\n",
             uuid::Uuid::new_v4(),
@@ -506,7 +599,12 @@ impl Vault {
 
     /// Rewrites a note that is still at `expected` with `f`, which refuses
     /// with a reason. Every property and task edit goes through here.
-    pub fn edit(&self, rel: &str, expected: Rev, f: impl FnOnce(&str) -> Result<String, String>) -> Result<Rev, SaveError> {
+    pub fn edit(
+        &self,
+        rel: &str,
+        expected: Rev,
+        f: impl FnOnce(&str) -> Result<String, String>,
+    ) -> Result<Rev, SaveError> {
         let doc = self.read(rel)?;
         if doc.rev != expected {
             return Err(SaveError::Conflict { disk: Some(doc) });
@@ -516,7 +614,13 @@ impl Vault {
     }
 
     /// Sets one frontmatter key of a note that is still at `expected`.
-    pub fn set_property(&self, rel: &str, key: &str, value: &md::Value, expected: Rev) -> Result<Rev, SaveError> {
+    pub fn set_property(
+        &self,
+        rel: &str,
+        key: &str,
+        value: &md::Value,
+        expected: Rev,
+    ) -> Result<Rev, SaveError> {
         self.edit(rel, expected, |t| md::set_field(t, key, value))
     }
 
@@ -524,16 +628,32 @@ impl Vault {
         self.edit(rel, expected, |t| md::remove_field(t, key))
     }
 
-    pub fn rename_property(&self, rel: &str, from: &str, to: &str, expected: Rev) -> Result<Rev, SaveError> {
+    pub fn rename_property(
+        &self,
+        rel: &str,
+        from: &str,
+        to: &str,
+        expected: Rev,
+    ) -> Result<Rev, SaveError> {
         self.edit(rel, expected, |t| md::rename_field(t, from, to))
     }
 
     pub fn toggle_task(&self, rel: &str, line: usize, expected: Rev) -> Result<Rev, SaveError> {
-        self.edit(rel, expected, |t| md::toggle_task(t, line).ok_or_else(|| "no checkbox on that line".into()))
+        self.edit(rel, expected, |t| {
+            md::toggle_task(t, line).ok_or_else(|| "no checkbox on that line".into())
+        })
     }
 
-    pub fn set_task_remind(&self, rel: &str, line: usize, at: Option<&str>, expected: Rev) -> Result<Rev, SaveError> {
-        self.edit(rel, expected, |t| md::set_task_remind(t, line, at).ok_or_else(|| "no checkbox on that line".into()))
+    pub fn set_task_remind(
+        &self,
+        rel: &str,
+        line: usize,
+        at: Option<&str>,
+        expected: Rev,
+    ) -> Result<Rev, SaveError> {
+        self.edit(rel, expected, |t| {
+            md::set_task_remind(t, line, at).ok_or_else(|| "no checkbox on that line".into())
+        })
     }
 
     // -- backup -----------------------------------------------------------
@@ -545,7 +665,10 @@ impl Vault {
         let canon_root = fs::canonicalize(&self.root)?;
         fs::create_dir_all(dest)?;
         if fs::canonicalize(dest)?.starts_with(&canon_root) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the backup folder must be outside the vault"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the backup folder must be outside the vault",
+            ));
         }
         let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
         let mut dir = dest.join(format!("{}-{stamp}", self.name()));
@@ -555,12 +678,20 @@ impl Vault {
             n += 1;
         }
         let mut files = Vec::new();
-        self.walk(&self.root, "", &canon_root, &mut |rel, _| files.push(rel.to_owned()));
+        self.walk(&self.root, "", &canon_root, &mut |rel, _| {
+            files.push(rel.to_owned())
+        });
         // Other apps' settings travel with the notes (an Obsidian vault keeps its own).
         for dir in [".obsidian"] {
             collect_files(&self.root.join(dir), dir, &mut files);
         }
-        for sub in ["views", "templates", "history", "config.json", "favorites.json"] {
+        for sub in [
+            "views",
+            "templates",
+            "history",
+            "config.json",
+            "favorites.json",
+        ] {
             let p = self.meta(sub);
             if p.is_file() {
                 files.push(format!("{META}/{sub}"));
@@ -571,7 +702,10 @@ impl Vault {
             }
         }
         let mut manifest = Vec::new();
-        let mut report = BackupReport { dir: dir.clone(), ..BackupReport::default() };
+        let mut report = BackupReport {
+            dir: dir.clone(),
+            ..BackupReport::default()
+        };
         for rel in &files {
             let bytes = fs::read(self.root.join(rel))?;
             let to = dir.join(rel);
@@ -581,8 +715,12 @@ impl Vault {
             report.bytes += bytes.len() as u64;
             manifest.push(serde_json::json!({ "path": rel, "len": bytes.len(), "fnv64": format!("{:016x}", text::fnv64(&bytes)) }));
         }
-        let manifest = serde_json::json!({ "vault": self.name(), "created_ms": now_ms(), "files": manifest });
-        write_atomic(&dir.join("corvi-backup.json"), serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+        let manifest =
+            serde_json::json!({ "vault": self.name(), "created_ms": now_ms(), "files": manifest });
+        write_atomic(
+            &dir.join("corvi-backup.json"),
+            serde_json::to_string_pretty(&manifest)?.as_bytes(),
+        )?;
         report.mismatched = verify_backup(&dir)?;
         Ok(report)
     }
@@ -590,12 +728,14 @@ impl Vault {
 
 /// Reads a backup's manifest and returns the paths whose copy is missing or differs.
 pub fn verify_backup(dir: &Path) -> io::Result<Vec<String>> {
-    let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("corvi-backup.json"))?)?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("corvi-backup.json"))?)?;
     let mut bad = Vec::new();
     for f in manifest["files"].as_array().into_iter().flatten() {
         let rel = f["path"].as_str().unwrap_or_default();
-        let ok = fs::read(dir.join(rel))
-            .is_ok_and(|b| format!("{:016x}", text::fnv64(&b)) == f["fnv64"].as_str().unwrap_or_default());
+        let ok = fs::read(dir.join(rel)).is_ok_and(|b| {
+            format!("{:016x}", text::fnv64(&b)) == f["fnv64"].as_str().unwrap_or_default()
+        });
         if !ok {
             bad.push(rel.to_owned());
         }
@@ -628,15 +768,28 @@ pub fn compare(source: &Path, copy: &Path) -> io::Result<CompareReport> {
         rel == "corvi-backup.json"
             || rel == format!("{META}/lock")
             || rel.rsplit('/').next() == Some(".DS_Store")
-            || [format!("{META}/drafts/"), format!("{META}/trash/"), format!("{META}/cache/")].iter().any(|p| rel.starts_with(p.as_str()))
+            || [
+                format!("{META}/drafts/"),
+                format!("{META}/trash/"),
+                format!("{META}/cache/"),
+            ]
+            .iter()
+            .any(|p| rel.starts_with(p.as_str()))
     };
     let files = |root: &Path| -> io::Result<std::collections::BTreeMap<String, PathBuf>> {
         if !root.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a folder", root.display())));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is not a folder", root.display()),
+            ));
         }
         let mut rels = Vec::new();
         collect_files(root, "", &mut rels);
-        Ok(rels.into_iter().filter(|r| !skip(r)).map(|r| (text::nfc(&r), root.join(&r))).collect())
+        Ok(rels
+            .into_iter()
+            .filter(|r| !skip(r))
+            .map(|r| (text::nfc(&r), root.join(&r)))
+            .collect())
     };
     let (a, b) = (files(source)?, files(copy)?);
     let mut r = CompareReport::default();
@@ -646,7 +799,11 @@ pub fn compare(source: &Path, copy: &Path) -> io::Result<CompareReport> {
             Some(pb) if fs::read(pa)? != fs::read(pb)? => r.changed.push(rel.clone()),
             Some(_) => {
                 r.same += 1;
-                if rel.ends_with(".md") { r.notes += 1 } else { r.assets += 1 }
+                if rel.ends_with(".md") {
+                    r.notes += 1
+                } else {
+                    r.assets += 1
+                }
             }
         }
     }
@@ -666,19 +823,31 @@ pub fn fill_template(template: &str, date: &str, title: &str) -> String {
 
 fn decode(bytes: &[u8]) -> io::Result<Doc> {
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = std::str::from_utf8(body)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8 text; open it in another editor"))?;
-    Ok(Doc { text: text.to_owned(), rev: Rev::of(bytes) })
+    let text = std::str::from_utf8(body).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not UTF-8 text; open it in another editor",
+        )
+    })?;
+    Ok(Doc {
+        text: text.to_owned(),
+        rev: Rev::of(bytes),
+    })
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> i64 {
-    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64)
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i64)
 }
 
 /// Temp file in the same folder, flushed, permissions kept, renamed over.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    let name = path.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+    let name = path
+        .file_name()
+        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
     let tmp = dir.join(format!(".{name}.corvi-{}.tmp", std::process::id()));
     let result = (|| {
         let mut f = File::create(&tmp)?;
@@ -704,7 +873,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
         match e.file_type() {
             Ok(t) if t.is_dir() => collect_files(&e.path(), &rel, out),
             Ok(t) if t.is_file() => out.push(rel),
@@ -734,23 +907,38 @@ fn decode_name(s: &str) -> String {
 pub fn sanitize_name(title: &str) -> String {
     let mut s: String = text::nfc(title.trim())
         .chars()
-        .map(|c| if c.is_control() || r#"/\:*?"<>|#^[]"#.contains(c) { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || r#"/\:*?"<>|#^[]"#.contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let s = s.trim_end_matches(['.', ' ']).trim_start_matches('.');
     let mut s: String = s.chars().take(120).collect();
-    let reserved = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"];
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3",
+    ];
     if reserved.contains(&s.to_uppercase().as_str()) {
         s.push('_');
     }
-    if s.is_empty() { "Không tên".into() } else { s }
+    if s.is_empty() {
+        "Không tên".into()
+    } else {
+        s
+    }
 }
 
 /// Problems a path would have on another platform (for imports).
 pub fn portability_issues(rel: &str) -> Vec<&'static str> {
     let mut out = Vec::new();
     for part in rel.split('/') {
-        if part.chars().any(|c| r#"\:*?"<>|"#.contains(c) || c.is_control()) {
+        if part
+            .chars()
+            .any(|c| r#"\:*?"<>|"#.contains(c) || c.is_control())
+        {
             out.push("ký tự không hợp lệ trên Windows");
         }
         if part.ends_with('.') || part.ends_with(' ') {
@@ -772,7 +960,11 @@ mod tests {
     use super::*;
 
     pub(crate) fn temp_vault(name: &str) -> (PathBuf, Vault) {
-        let dir = std::env::temp_dir().join(format!("corvi-test-{name}-{}-{}", std::process::id(), now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "corvi-test-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let v = Vault::open(&dir).unwrap();
         (dir, v)
@@ -782,7 +974,10 @@ mod tests {
     fn save_checks_revision_and_keeps_both_versions() {
         let (_d, v) = temp_vault("rev");
         let r1 = v.save("a.md", "one", None).unwrap();
-        assert!(matches!(v.save("a.md", "x", None), Err(SaveError::Conflict { .. })));
+        assert!(matches!(
+            v.save("a.md", "x", None),
+            Err(SaveError::Conflict { .. })
+        ));
         let r2 = v.save("a.md", "two", Some(r1)).unwrap();
         // Someone else writes.
         fs::write(v.abs("a.md").unwrap(), "outside").unwrap();
@@ -801,7 +996,10 @@ mod tests {
         let doc = v.read("b.md").unwrap();
         assert_eq!(doc.text, "# T\r\nline\r\n");
         v.save("b.md", "# T\nline\nmore\n", Some(doc.rev)).unwrap();
-        assert_eq!(fs::read(v.abs("b.md").unwrap()).unwrap(), b"\xEF\xBB\xBF# T\r\nline\r\nmore\r\n");
+        assert_eq!(
+            fs::read(v.abs("b.md").unwrap()).unwrap(),
+            b"\xEF\xBB\xBF# T\r\nline\r\nmore\r\n"
+        );
     }
 
     #[test]
@@ -859,7 +1057,10 @@ mod tests {
         assert!(!v.read_only());
         let second = Vault::open(&d).unwrap();
         assert!(second.read_only());
-        assert!(matches!(second.save("x.md", "x", None), Err(SaveError::ReadOnly)));
+        assert!(matches!(
+            second.save("x.md", "x", None),
+            Err(SaveError::ReadOnly)
+        ));
     }
 
     #[test]
@@ -907,7 +1108,11 @@ mod tests {
         v.save(".hidden/b.md", "", None).unwrap();
         v.save("Archive/c.md", "", None).unwrap();
         v.write_draft("a.md", "draft").unwrap();
-        fs::write(d.join(META).join("config.json"), r#"{"exclude":["Archive/"]}"#).unwrap();
+        fs::write(
+            d.join(META).join("config.json"),
+            r#"{"exclude":["Archive/"]}"#,
+        )
+        .unwrap();
         drop(v);
         let v = Vault::open(&d).unwrap();
         let paths: Vec<_> = v.list().into_iter().map(|e| e.path).collect();

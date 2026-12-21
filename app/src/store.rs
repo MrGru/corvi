@@ -3,6 +3,7 @@
 //! thread only ever awaits results and writes signals.
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -56,6 +57,16 @@ pub enum Overlay {
     Rename,
     Template,
     Settings,
+    /// Cut a section of the open note into a note of its own.
+    Extract,
+    /// Merge another note into the open one.
+    Merge,
+    /// Name and save the layout.
+    SaveWorkspace,
+    /// Switch to a saved layout.
+    Workspaces,
+    /// The shortcuts, to change.
+    Keys,
 }
 
 /// How notes look; kept between runs.
@@ -68,6 +79,10 @@ pub struct Settings {
     /// A narrow column of text, or the whole pane.
     pub wide: bool,
     pub wrap: bool,
+    /// The system's spelling corrections while writing prose (never in
+    /// code blocks or the Markdown source). Off by default: they can fight
+    /// a Vietnamese input method.
+    pub spellcheck: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +92,7 @@ impl Default for Settings {
             font_size: 15.0,
             wide: false,
             wrap: true,
+            spellcheck: false,
         }
     }
 }
@@ -107,6 +123,8 @@ pub struct Inspector {
     pub props: Vec<(String, md::Value)>,
     pub yaml_error: Option<String>,
     pub backlinks: Vec<LinkRow>,
+    /// Lines that name the note without linking to it.
+    pub mentions: Vec<LinkRow>,
     pub outgoing: Vec<(String, usize, Resolved)>,
     /// When the file was created and last changed, local time.
     pub times: Option<(String, String)>,
@@ -168,17 +186,34 @@ pub struct Store {
     pub can_forward: Signal<bool>,
     /// A `corvi://` link that writes, waiting for the person's yes.
     pub pending_link: Signal<Option<corvi_core::convert::DeepLink>>,
+    /// The heading line the Extract dialog starts on.
+    pub extract_line: Signal<Option<usize>>,
+    /// Bumped when a note's folds change, for the outline's markers.
+    pub fold_rev: Signal<u64>,
+    /// The note in the second pane; it stays while the main pane moves on.
+    pub side: Signal<Option<String>>,
+    /// Bumped each time the lists are read again from the index (after a
+    /// reindex), for what shows index results live (embedded views).
+    pub index_rev: Signal<u64>,
+    /// The second pane under the first instead of beside it.
+    pub side_below: Signal<bool>,
     back: Stored<Vec<String>>,
+    /// `#heading` or `#^block` to go to once the note being opened shows.
+    anchor: Stored<Option<String>>,
     forward: Stored<Vec<String>>,
     closed: Stored<Vec<String>>,
     errors: Stored<Vec<String>>,
     /// The editor of the open note, for edits made elsewhere (a checkbox in
     /// the tasks list, a card moved on a board) to join its undo history.
     pub editor: ComponentRef<nsh_base::Editor>,
-    /// The WYSIWYG editor's session while it is the one shown.
+    /// The WYSIWYG editor's session while it is the one shown; replace it
+    /// with [`Store::set_rich`], which keeps what it holds.
     pub rich: Stored<Option<nsh_base::rich_editor::view::EditorSession>>,
     // Not displayed: the editor's latest text and the save machinery.
     text: Stored<String>,
+    /// The WYSIWYG editor changed since `text` was last written from it:
+    /// its Markdown is made when read ([`Store::sync_rich`]), not per key.
+    rich_stale: Stored<bool>,
     rev: Stored<Option<Rev>>,
     save_timer: Stored<Option<Spawned<()>>>,
     dirty_since: Stored<Option<f64>>,
@@ -198,6 +233,20 @@ const SAVE_MAX_WAIT_MS: f64 = 2000.0;
 const LAST_VAULT: &str = "corvi.last-vault";
 const SETTINGS: &str = "corvi.settings";
 const FAVORITES: &str = "favorites.json";
+const WORKSPACES: &str = "workspaces.json";
+
+/// A saved layout: the tabs, the notes in the panes and which bars show.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Workspace {
+    pub name: String,
+    pub tabs: Vec<String>,
+    pub open: Option<String>,
+    pub side: Option<String>,
+    pub side_below: bool,
+    pub sidebar: bool,
+    pub inspector: bool,
+}
 
 /// Words and characters of the body (frontmatter left out); a character is
 /// what a person sees, so line breaks and tabs do not count.
@@ -224,6 +273,22 @@ impl Counts {
     pub fn minutes(&self) -> usize {
         self.words.div_ceil(230)
     }
+}
+
+/// The first lines of a note's body (no frontmatter, no first H1), at
+/// most about 400 characters.
+fn preview_of(text: &str) -> String {
+    let body = md::split_frontmatter(text).1;
+    let mut out = String::new();
+    for l in body.lines().skip_while(|l| l.trim().is_empty() || l.starts_with("# ")) {
+        if out.chars().count() > 400 {
+            out.push('…');
+            break;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
 }
 
 fn now_ms() -> f64 {
@@ -272,13 +337,20 @@ impl Store {
             recent: signal(Vec::new()),
             can_forward: signal(false),
             pending_link: signal(None),
+            extract_line: signal(None),
+            fold_rev: signal(0),
+            side: signal(None),
+            index_rev: signal(0),
+            side_below: signal(false),
             back: stored(Vec::new()),
+            anchor: stored(None),
             forward: stored(Vec::new()),
             closed: stored(Vec::new()),
             errors: stored(Vec::new()),
             editor: component_ref::<nsh_base::Editor>(),
             rich: stored(None),
             text: stored(String::new()),
+            rich_stale: stored(false),
             rev: stored(None),
             save_timer: stored(None),
             dirty_since: stored(None),
@@ -305,11 +377,149 @@ impl Store {
 
     /// The open note's text as last typed.
     pub fn current_text(&self) -> String {
+        self.sync_rich();
         self.text.get()
+    }
+
+    /// The vault's saved layouts (`.notes/workspaces.json`).
+    pub async fn workspaces(&self) -> Vec<Workspace> {
+        let Some(engine) = self.engine() else { return Vec::new() };
+        with_engine(engine, |e| {
+            std::fs::read_to_string(e.vault.root().join(corvi_core::vault::META).join(WORKSPACES))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        })
+        .await
+    }
+
+    async fn write_workspaces(&self, all: Vec<Workspace>) -> Result<(), String> {
+        let Some(engine) = self.engine() else { return Ok(()) };
+        with_engine(engine, move |e| {
+            let file = e.vault.root().join(corvi_core::vault::META).join(WORKSPACES);
+            corvi_core::vault::write_atomic(
+                &file,
+                serde_json::to_string_pretty(&all).unwrap_or_default().as_bytes(),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Saves the layout as `name`, over one of that name.
+    pub fn save_workspace(&self, name: String) {
+        let this = *self;
+        let ws = Workspace {
+            name: name.clone(),
+            tabs: self.tabs.get_untracked(),
+            open: self.open_path(),
+            side: self.side.get_untracked(),
+            side_below: self.side_below.get_untracked(),
+            sidebar: self.sidebar_open.get_untracked(),
+            inspector: self.inspector_open.get_untracked(),
+        };
+        self.spawn(async move {
+            let mut all = this.workspaces().await;
+            all.retain(|w| w.name != name);
+            all.push(ws);
+            match this.write_workspaces(all).await {
+                Ok(()) => this.say(format!("Đã lưu workspace “{name}”."), false),
+                Err(e) => this.say(format!("Không lưu được workspace: {e}"), true),
+            }
+        });
+    }
+
+    /// Switches to the saved layout `name`; notes gone since are left out.
+    pub fn open_workspace(&self, name: String) {
+        let this = *self;
+        self.spawn(async move {
+            let Some(ws) = this.workspaces().await.into_iter().find(|w| w.name == name) else {
+                return;
+            };
+            // On disk now, not as the index last saw it.
+            let Some(engine) = this.engine() else { return };
+            let wanted: Vec<String> = ws.tabs.iter().chain(&ws.side).chain(&ws.open).cloned().collect();
+            let here: Vec<String> = with_engine(engine, move |e| {
+                wanted.into_iter().filter(|p| e.vault.root().join(p).is_file()).collect()
+            })
+            .await;
+            let exists = |p: &String| here.contains(p);
+            let tabs: Vec<String> = ws.tabs.iter().filter(|p| exists(p)).cloned().collect();
+            let missing = ws.tabs.len() - tabs.len();
+            this.sidebar_open.set(ws.sidebar);
+            this.inspector_open.set(ws.inspector);
+            this.side_below.set(ws.side_below);
+            this.side.set(ws.side.filter(|p| exists(p)));
+            this.main.set(Main::Note);
+            this.tabs.set(tabs.clone());
+            match ws.open.filter(|p| exists(p)).or_else(|| tabs.first().cloned()) {
+                Some(p) => this.open(p),
+                None => this.say("Các note của workspace này không còn.", false),
+            }
+            if missing > 0 {
+                this.say(
+                    format!("Workspace “{name}”: bỏ qua {missing} note không còn trong kho."),
+                    false,
+                );
+            }
+        });
+    }
+
+    /// A note's whole text: the open note's as last typed, else the file's.
+    pub async fn note_text(&self, path: String) -> Option<String> {
+        if self.open_path().as_deref() == Some(path.as_str()) {
+            return Some(self.current_text());
+        }
+        let engine = self.engine()?;
+        with_engine(engine, move |e| e.vault.read(&path).ok().map(|d| d.text)).await
+    }
+
+    /// A note's title and the start of its body, for a hover preview.
+    pub async fn preview(&self, path: String) -> Option<(String, String)> {
+        if self.open_path().as_deref() == Some(path.as_str()) {
+            let t = self.current_text();
+            return Some((path, preview_of(&t)));
+        }
+        let engine = self.engine()?;
+        with_engine(engine, move |e| {
+            let text = e.vault.read(&path).ok()?.text;
+            let title = e.index.title(&path).unwrap_or_else(|| path.clone());
+            Some((title, preview_of(&text)))
+        })
+        .await
+    }
+
+    /// Reads the open note's text as last typed.
+    pub fn text_with<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        self.sync_rich();
+        self.text.with(|t| f(t))
+    }
+
+    /// Writes the WYSIWYG editor's document into `text` if it changed since.
+    fn sync_rich(&self) {
+        if !self.rich_stale.get() {
+            return;
+        }
+        self.rich_stale.replace(false);
+        if let Some(s) = self.rich.get() {
+            let body = crate::rich::body(&s);
+            self.text.with(|t| {
+                let fm_end = md::split_frontmatter(t).0.len();
+                t.replace_range(fm_end.., &body);
+            });
+        }
+    }
+
+    /// Shows `session` as the WYSIWYG editor (or none), keeping what the
+    /// one shown before held.
+    pub fn set_rich(&self, session: Option<nsh_base::rich_editor::view::EditorSession>) {
+        self.sync_rich();
+        self.rich.replace(session);
     }
 
     /// Line `n` (from 0) of the open note as last typed.
     pub fn line(&self, n: usize) -> Option<String> {
+        self.sync_rich();
         self.text.with(|t| t.lines().nth(n).map(str::to_owned))
     }
 
@@ -454,6 +664,7 @@ impl Store {
                 .last()
                 .cloned()
                 .or_else(|| pinned.first().cloned())
+                .or_else(|| this.home())
                 .or(first);
             this.pinned.set(pinned);
             if !session.is_empty() || this.pinned.with_untracked(|p| !p.is_empty()) {
@@ -494,6 +705,7 @@ impl Store {
                             .trim_end_matches(".md")
                             .to_owned(),
                         path: f.path,
+                        icon: None,
                     })
                     .collect()
             })
@@ -505,6 +717,7 @@ impl Store {
             self.notes.set(notes);
             self.tags.set(tags);
             self.views.set(views);
+            self.index_rev.update(|r| *r += 1);
         });
     }
 
@@ -662,6 +875,7 @@ impl Store {
                     *g
                 });
                 self.text.replace(doc.text.clone());
+                self.rich_stale.replace(false);
                 self.rev.replace(Some(doc.rev));
                 self.words.set(counts(&doc.text));
                 batch(|| {
@@ -684,15 +898,23 @@ impl Store {
                     }
                 });
                 log::info!("note shown: {path}");
+                if let Some(a) = self.anchor.replace(None) {
+                    // After the editor made for this note has laid out.
+                    let this = *self;
+                    self.spawn(async move {
+                        timer(Duration::from_millis(120)).await;
+                        this.jump_anchor(&a);
+                    });
+                }
                 self.refresh_inspector(path).await;
             }
             Err(e) => self.say(format!("Không đọc được “{path}”: {e}"), true),
         }
     }
 
-    async fn refresh_inspector(&self, path: String) {
+    pub(crate) async fn refresh_inspector(&self, path: String) {
         let Some(engine) = self.engine() else { return };
-        let text = self.text.get();
+        let text = self.current_text();
         let p = path.clone();
         let inspector = with_engine(engine, move |e| {
             let note = md::parse(&text, &p);
@@ -701,22 +923,38 @@ impl Store {
                 props: note.frontmatter.fields.clone(),
                 yaml_error: note.frontmatter.error,
                 backlinks: e.index.backlinks(&p).unwrap_or_default(),
+                mentions: e
+                    .index
+                    .unlinked_mentions(&e.vault, &p, 20)
+                    .unwrap_or_default(),
                 outgoing: e.index.outgoing(&p).unwrap_or_default(),
-                times: e.vault.abs(&p).ok().and_then(|a| std::fs::metadata(a).ok()).map(|m| {
-                    let fmt = |t: std::io::Result<std::time::SystemTime>| {
-                        t.ok()
-                            .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
-                            .unwrap_or_else(|| "—".into())
-                    };
-                    (fmt(m.created()), fmt(m.modified()))
-                }),
+                times: e
+                    .vault
+                    .abs(&p)
+                    .ok()
+                    .and_then(|a| std::fs::metadata(a).ok())
+                    .map(|m| {
+                        let fmt = |t: std::io::Result<std::time::SystemTime>| {
+                            t.ok()
+                                .map(|t| {
+                                    chrono::DateTime::<chrono::Local>::from(t)
+                                        .format("%Y-%m-%d %H:%M")
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|| "—".into())
+                        };
+                        (fmt(m.created()), fmt(m.modified()))
+                    }),
                 choices: note
                     .frontmatter
                     .fields
                     .iter()
                     .map(|(k, _)| {
                         let vals = e.index.property_values(k).unwrap_or_default();
-                        (k.clone(), vals.into_iter().take(20).map(|(v, _)| v).collect())
+                        (
+                            k.clone(),
+                            vals.into_iter().take(20).map(|(v, _)| v).collect(),
+                        )
                     })
                     .collect(),
             }
@@ -768,6 +1006,21 @@ impl Store {
             return;
         }
         self.text.replace(text.to_owned());
+        self.rich_stale.replace(false);
+        self.mark_dirty();
+    }
+
+    /// The WYSIWYG editor's document changed: saved like [`Store::edited`],
+    /// its Markdown made only when something reads the text.
+    pub fn rich_edited(&self) {
+        if self.read_only.get_untracked() {
+            return;
+        }
+        self.rich_stale.replace(true);
+        self.mark_dirty();
+    }
+
+    fn mark_dirty(&self) {
         if !matches!(self.save_state.get_untracked(), SaveState::Conflict(_)) {
             self.save_state.set(SaveState::Dirty);
         }
@@ -811,17 +1064,17 @@ impl Store {
         }
         self.saving.replace(true);
         self.dirty_since.replace(None);
-        let text = self.text.get();
+        let text = self.current_text();
         let rev = self.rev.get();
         self.save_state.set(SaveState::Saving);
         let p = path.clone();
         let t = text.clone();
         let result = with_engine(engine, move |e| {
             let r = e.vault.save(&p, &t, rev);
-                match &r {
+            match &r {
                 Ok(_) => {
                     let _ = e.index.update(&e.vault, &p);
-                            }
+                }
                 Err(SaveError::Conflict { .. }) | Err(SaveError::ReadOnly) => {}
                 Err(_) => {
                     // Disk full, permissions: keep the text where a restart finds it.
@@ -843,9 +1096,9 @@ impl Store {
                 self.rev.replace(Some(rev));
                 self.words.set(counts(&text));
                 // More was typed while saving: go again.
-                if self.text.with(|now| *now != text) {
+                if self.text_with(|now| *now != text) {
                     self.save_state.set(SaveState::Dirty);
-                    self.edited(&self.text.get());
+                    self.edited(&self.current_text());
                 } else {
                     self.save_state.set(SaveState::Saved);
                 }
@@ -897,7 +1150,7 @@ impl Store {
                 return;
             };
             if keep_copy {
-                let mine = this.text.get();
+                let mine = this.current_text();
                 let p = path.clone();
                 let copy = with_engine(engine, move |e| {
                     let (folder, file) = p.rsplit_once('/').unwrap_or(("", &p));
@@ -961,6 +1214,69 @@ impl Store {
         self.session_key().replace("corvi.tabs.", "corvi.pinned.")
     }
 
+    fn folds_key(&self) -> String {
+        self.session_key().replace("corvi.tabs.", "corvi.folds.")
+    }
+
+    /// The folded headings of the note `path` (their `rich::heading_key`s),
+    /// kept per note and vault between runs.
+    pub fn fold_keys(&self, path: &str) -> Vec<String> {
+        nsh_core::storage::Storage::get_item(&self.folds_key())
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, Vec<String>>>(&s).ok())
+            .and_then(|mut m| m.remove(path))
+            .unwrap_or_default()
+    }
+
+    pub fn set_fold_keys(&self, path: &str, keys: Vec<String>) {
+        let key = self.folds_key();
+        let mut all: BTreeMap<String, Vec<String>> = nsh_core::storage::Storage::get_item(&key)
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            all.remove(path);
+        } else {
+            all.insert(path.to_owned(), keys);
+        }
+        let _ = nsh_core::storage::Storage::set_item(
+            &key,
+            serde_json::to_string(&all).unwrap_or_default(),
+        );
+        self.fold_rev.update(|r| *r += 1);
+    }
+
+    /// Folds or unfolds the open note's `nth` heading, in either editor.
+    pub fn toggle_fold(&self, nth: usize) {
+        let Some(path) = self.open_path() else { return };
+        if let Some(s) = self.rich.get() {
+            let keys = crate::rich::toggle_fold(&s, nth);
+            self.set_fold_keys(&path, keys);
+        } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>() {
+            let heads = md::parse(&self.current_text(), "").headings;
+            if let Some(h) = heads.get(nth) {
+                let folded = api.folds().iter().any(|f| f.start_line as usize == h.line);
+                if folded {
+                    api.unfold(h.line as u32);
+                } else {
+                    api.fold(h.line as u32);
+                }
+            }
+        }
+    }
+
+    /// Whether the open note's `nth` heading is folded.
+    pub fn is_folded(&self, nth: usize) -> bool {
+        self.fold_rev.get();
+        let Some(path) = self.open_path() else { return false };
+        let keys = self.fold_keys(&path);
+        let mut seen = Vec::new();
+        md::parse(&self.current_text(), "")
+            .headings
+            .iter()
+            .map(|h| crate::rich::heading_key(&h.text, &mut seen))
+            .nth(nth)
+            .is_some_and(|k| keys.contains(&k))
+    }
+
     fn save_pinned(&self) {
         let _ = nsh_core::storage::Storage::set_item(
             &self.pinned_key(),
@@ -978,6 +1294,30 @@ impl Store {
                 self.open(p);
                 return;
             }
+        }
+    }
+
+    fn home_key(&self) -> String {
+        let root = self.vault_root.get_untracked().unwrap_or_default();
+        format!(
+            "corvi.home.{:016x}",
+            corvi_core::text::fnv64(root.to_string_lossy().as_bytes())
+        )
+    }
+
+    /// The vault's home page, if it is still there.
+    pub fn home(&self) -> Option<String> {
+        nsh_core::storage::Storage::get_item(&self.home_key())
+            .filter(|p| self.notes.with_untracked(|n| n.iter().any(|r| r.path == *p)))
+    }
+
+    pub fn set_home(&self, path: Option<String>) {
+        let key = self.home_key();
+        match path {
+            Some(p) => {
+                let _ = nsh_core::storage::Storage::set_item(&key, p);
+            }
+            None => nsh_core::storage::Storage::remove_item(&key),
         }
     }
 
@@ -1023,9 +1363,100 @@ impl Store {
         self.favorites.set(favs);
     }
 
-    /// Stars or unstars the open note (kept in `.notes/favorites.json`).
+    /// Stars or unstars the open note.
     pub fn toggle_favorite(&self) {
-        let (Some(engine), Some(path)) = (self.engine(), self.open_path()) else {
+        if let Some(path) = self.open_path() {
+            self.toggle_bookmark(path);
+        }
+    }
+
+    /// Bookmarks the block the caret is in as `note#^id`, giving the block
+    /// an id at its end when it has none.
+    pub fn bookmark_block(&self) {
+        let Some(path) = self.open_path() else { return };
+        let fresh: String = corvi_core::vault::new_note_id()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(6)
+            .collect();
+        let id = if let Some(s) = self.rich.get() {
+            crate::rich::block_id_at_caret(&s, &fresh)
+        } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>() {
+            let line = api.selections().first().map_or(0, |s| s.head.line);
+            let text = api.value();
+            let row = text.lines().nth(line as usize).unwrap_or("");
+            match md::block_id(row) {
+                Some(id) => Some(id.to_owned()),
+                None if row.trim().is_empty() => None,
+                None => {
+                    let end = nsh_base::editor::EditorPosition::new(
+                        line,
+                        row.encode_utf16().count() as u32,
+                    );
+                    api.edit(vec![nsh_base::editor::EditorEdit::new(
+                        nsh_base::editor::EditorRange::new(end, end),
+                        format!(" ^{fresh}"),
+                    )]);
+                    Some(fresh)
+                }
+            }
+        } else {
+            None
+        };
+        match id {
+            Some(id) => {
+                let item = format!("{path}#^{id}");
+                if !self.favorites.with_untracked(|f| f.contains(&item)) {
+                    self.toggle_bookmark(item);
+                }
+                self.say("Đã đánh dấu khối này.", false);
+            }
+            None => self.say("Đặt con trỏ vào một đoạn có chữ để đánh dấu.", false),
+        }
+    }
+
+    /// Bookmarks (or un-bookmarks) the open note's folder as `folder/`.
+    pub fn bookmark_folder(&self) {
+        match self.open_path().and_then(|p| p.rsplit_once('/').map(|(f, _)| format!("{f}/"))) {
+            Some(folder) => self.toggle_bookmark(folder),
+            None => self.say("Note này nằm ở gốc kho, không trong thư mục nào.", false),
+        }
+    }
+
+    /// Opens a favorite: a note, `note#heading`, `note#^block`, `folder/`
+    /// (shown in the tree, its parents opened), or `?query` (the search page).
+    pub fn open_bookmark(&self, item: String) {
+        if let Some(folder) = item.strip_suffix('/') {
+            let parts: Vec<&str> = folder.split('/').collect();
+            self.collapsed.update(|c| {
+                for i in 1..=parts.len() {
+                    c.remove(&parts[..i].join("/"));
+                }
+            });
+            self.sidebar_open.set(true);
+            self.main.set(Main::Note);
+            return;
+        }
+        if let Some(q) = item.strip_prefix('?') {
+            self.search_query.set(q.to_owned());
+            self.main.set(Main::Search);
+        } else if let Some((path, anchor)) = item.split_once('#') {
+            if self.open_path().as_deref() == Some(path) {
+                self.main.set(Main::Note);
+                self.jump_anchor(anchor);
+            } else {
+                self.anchor.replace(Some(anchor.to_owned()));
+                self.open(path.to_owned());
+            }
+        } else {
+            self.open(item);
+        }
+    }
+
+    /// Stars or unstars a favorite (kept in `.notes/favorites.json`): a
+    /// note's path, `path#heading`, or `?query`.
+    pub fn toggle_bookmark(&self, path: String) {
+        let Some(engine) = self.engine() else {
             return;
         };
         self.favorites
@@ -1086,7 +1517,7 @@ impl Store {
                 return;
             };
             this.flush().await;
-            let text = this.text.get();
+            let text = this.current_text();
             let r = with_engine(engine, move |e| {
                 let (folder, file) = path.rsplit_once('/').unwrap_or(("", &path));
                 let rel = e.vault.unique_path(
@@ -1219,7 +1650,7 @@ impl Store {
                 Ok(links) if this.insert_at_caret(&links.join("\n")) => {}
                 Ok(links) => {
                     // Reading mode: append to the text instead.
-                    let text = format!("{}\n{}\n", this.text.get().trim_end(), links.join("\n"));
+                    let text = format!("{}\n{}\n", this.current_text().trim_end(), links.join("\n"));
                     this.edited(&text);
                     this.flush().await;
                     if let Some(p) = this.open_path() {
@@ -1259,6 +1690,22 @@ impl Store {
         if !items.is_empty() {
             self.attach(items);
         }
+    }
+
+    /// Pastes the clipboard's text as it is, nothing read as formatting.
+    pub fn paste_plain(&self) {
+        let this = *self;
+        self.spawn(async move {
+            let text = clipboard_text().await;
+            if text.is_empty() {
+                return;
+            }
+            if let Some(s) = this.rich.get() {
+                crate::rich::paste_plain(&s, &text);
+            } else if let Some(api) = this.editor.api::<nsh_base::EditorApi>() {
+                api.insert(text);
+            }
+        });
     }
 
     /// Pastes the clipboard's files, else its image, as attachments.
@@ -1578,7 +2025,19 @@ impl Store {
     }
 
     /// Follows a `[[link]]` from the open note; a missing target is created.
+    /// Opens `[[target]]`; `target#heading` and `target#^block` go on to
+    /// that place, `#heading` alone stays in the open note.
     pub fn follow(&self, target: String) {
+        let (target, anchor) = match target.split_once('#') {
+            Some((t, a)) => (t.to_owned(), Some(a.to_owned()).filter(|a| !a.is_empty())),
+            None => (target, None),
+        };
+        if target.is_empty() {
+            if let Some(a) = anchor {
+                self.jump_anchor(&a);
+            }
+            return;
+        }
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
@@ -1589,7 +2048,15 @@ impl Store {
             })
             .await;
             match r {
-                Resolved::One(p) => this.open(p),
+                Resolved::One(p) if Some(&p) == this.open_path().as_ref() => {
+                    if let Some(a) = anchor {
+                        this.jump_anchor(&a);
+                    }
+                }
+                Resolved::One(p) => {
+                    this.anchor.replace(anchor);
+                    this.open(p)
+                }
                 Resolved::Ambiguous(ps) => this.say(
                     format!(
                         "“{target}” trùng tên: {}. Hãy ghi rõ đường dẫn.",
@@ -1602,12 +2069,129 @@ impl Store {
         });
     }
 
+    /// The open note's text with its `![[embeds]]` shown ([`md::expand_embeds`]).
+    pub async fn expand_embeds(&self, text: String) -> Option<String> {
+        let engine = self.engine()?;
+        let from = self.open_path().unwrap_or_default();
+        Some(
+            with_engine(engine, move |e| {
+                let read = |t: &str| {
+                    if let Some(q) = t.strip_prefix("query:") {
+                        let hits = e.index.search(&e.vault, q, 50).ok()?;
+                        if hits.is_empty() {
+                            return Some("Không có note nào khớp.".into());
+                        }
+                        return Some(
+                            hits.iter()
+                                .map(|h| {
+                                    format!(
+                                        "- [[{}|{}]]\n",
+                                        h.path.strip_suffix(".md").unwrap_or(&h.path),
+                                        h.title
+                                    )
+                                })
+                                .collect(),
+                        );
+                    }
+                    if let Some(name) = t.strip_prefix("view:") {
+                        let def = views::load(&e.vault)
+                            .into_iter()
+                            .filter_map(|(_, d)| d.ok())
+                            .find(|d| {
+                                corvi_core::text::fold(&d.name)
+                                    == corvi_core::text::fold(name.trim())
+                            })?;
+                        let rows = views::records(&e.index, &def).ok()?;
+                        return Some(views::as_markdown(&def, &rows, 50));
+                    }
+                    match e.index.resolve(&from, t) {
+                        Ok(Resolved::One(p)) if p.ends_with(".md") => {
+                            e.vault.read(&p).ok().map(|d| d.text)
+                        }
+                        _ => None,
+                    }
+                };
+                md::expand_embeds(&text, &read)
+            })
+            .await,
+        )
+    }
+
+    /// Opens a file a property names: a note in Corvi, anything else (a
+    /// PDF, an image) with the system's app for it.
+    pub fn open_vault_file(&self, target: String) {
+        let is_note = target
+            .rsplit_once('.')
+            .is_none_or(|(_, e)| e.eq_ignore_ascii_case("md"));
+        if is_note {
+            self.follow(target);
+            return;
+        }
+        let this = *self;
+        self.spawn(async move {
+            let Some(engine) = this.engine() else { return };
+            let t = target.clone();
+            let abs = with_engine(engine, move |e| {
+                // As written, else a file of that name anywhere in the vault.
+                e.vault.abs(&t).ok().filter(|p| p.exists()).or_else(|| {
+                    let name = std::path::Path::new(&t).file_name()?.to_owned();
+                    walk_find(e.vault.root(), &name)
+                })
+            })
+            .await;
+            match abs {
+                Some(p) => {
+                    let url = format!(
+                        "file://{}",
+                        p.to_string_lossy().replace('%', "%25").replace(' ', "%20")
+                    );
+                    if !nsh_core::prelude::open_url(url).await {
+                        this.say(format!("Không mở được “{target}”."), true);
+                    }
+                }
+                None => this.say(format!("Không thấy tệp “{target}” trong kho."), true),
+            }
+        });
+    }
+
+    /// Puts the caret at `#heading` or `#^block` of the open note.
+    pub fn jump_anchor(&self, anchor: &str) {
+        let text = self.current_text();
+        let Some(line) = md::anchor_line(&text, anchor) else {
+            self.say(format!("Không thấy “#{anchor}” trong note này."), false);
+            return;
+        };
+        if let Some(s) = self.rich.get() {
+            match anchor.strip_prefix('^') {
+                Some(id) => crate::rich::go_to_text(&s, &format!("^{id}")),
+                None => {
+                    let nth = md::parse(&text, "")
+                        .headings
+                        .iter()
+                        .position(|h| h.line == line);
+                    crate::rich::go_to_heading(&s, nth.unwrap_or(0));
+                }
+            }
+        } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>() {
+            api.go_to_line(line as u32 + 1);
+            api.focus();
+        }
+    }
+
+    /// A newer search stops an older one still reading files (a regex
+    /// over the whole vault).
     pub async fn search(&self, query: String) -> Vec<Hit> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LATEST: AtomicU64 = AtomicU64::new(0);
         let Some(engine) = self.engine() else {
             return Vec::new();
         };
+        let me = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
         with_engine(engine, move |e| {
-            e.index.search(&e.vault, &query, 50).unwrap_or_default()
+            let cancelled = || LATEST.load(Ordering::Relaxed) != me;
+            e.index
+                .search_until(&e.vault, &query, 50, &cancelled)
+                .unwrap_or_default()
         })
         .await
     }
@@ -1654,7 +2238,7 @@ impl Store {
             return false;
         };
         if self.open_path().as_deref() == Some(path.as_str()) {
-            let current = self.text.get();
+            let current = self.current_text();
             let new = match &edit {
                 FileEdit::Toggle(line) => md::toggle_task(&current, *line)
                     .ok_or_else(|| "không có checkbox ở dòng đó".to_owned()),
@@ -1696,10 +2280,12 @@ impl Store {
     /// Replaces the open note's text through the editor: it reports the
     /// change, which saves, and undo stays intact.
     pub async fn replace_open_text(&self, new: String) {
+        // The reader (reading mode, a locked page) has no editor to go through.
+        let reader = self.reading.get_untracked() || untracked(|| self.locked());
         if let Some(s) = self.rich.get() {
             self.edited(&new);
             crate::rich::set_body(&s, md::split_frontmatter(&new).1);
-        } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>() {
+        } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>().filter(|_| !reader) {
             api.set_value(new);
         } else {
             self.edited(&new);
@@ -1777,6 +2363,7 @@ impl Store {
             this.drafts.update(|d| d.retain(|(p, _)| *p != path));
             this.load(path.clone(), false, true).await;
             this.text.replace(text.clone());
+            this.rich_stale.replace(false);
             let generation = this.generation.with(|g| {
                 *g += 1;
                 *g
@@ -1851,6 +2438,32 @@ mod tests {
         assert_eq!((c.words, c.chars), (5, 30));
         assert_eq!(c.minutes(), 1);
         assert_eq!(counts("").minutes(), 0);
-        assert_eq!(Counts { words: 231, chars: 0 }.minutes(), 2);
+        assert_eq!(
+            Counts {
+                words: 231,
+                chars: 0
+            }
+            .minutes(),
+            2
+        );
     }
+}
+
+/// The first file named `name` under `dir`, hidden folders skipped.
+// ponytail: a plain walk on each press; an index of attachments if vaults get big.
+fn walk_find(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if e.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            if let Some(f) = walk_find(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name() == Some(name) {
+            return Some(p);
+        }
+    }
+    None
 }

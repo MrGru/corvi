@@ -2,3 +2,4 @@ target/
 /fixtures/
 /bench-out/
 .DS_Store
+docs/ui-snapshot-*/

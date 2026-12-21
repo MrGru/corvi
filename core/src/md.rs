@@ -105,7 +105,10 @@ pub struct Note {
 pub fn parse(src: &str, fallback: &str) -> Note {
     let frontmatter = frontmatter(src);
     let body_start = frontmatter.range.as_ref().map_or(0, |r| r.end);
-    let mut note = Note { frontmatter, ..Note::default() };
+    let mut note = Note {
+        frontmatter,
+        ..Note::default()
+    };
     let first_line = src[..body_start].lines().count();
 
     let mut fence: Option<&str> = None;
@@ -129,7 +132,11 @@ pub fn parse(src: &str, fallback: &str) -> Note {
         if raw.starts_with("    ") || raw.starts_with('\t') {
             // An indented code block unless it is a nested list item.
             let t = raw.trim_start();
-            if !(t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || starts_numbered(t)) {
+            if !(t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("+ ")
+                || starts_numbered(t))
+            {
                 continue;
             }
         }
@@ -137,22 +144,43 @@ pub fn parse(src: &str, fallback: &str) -> Note {
 
         if let Some((level, text)) = heading(&line) {
             if level == 1 && note.title.is_empty() {
-                note.title = text.clone();
+                note.title = plain_links(&text);
             }
-            note.headings.push(Heading { level, text, line: line_no });
+            note.headings.push(Heading {
+                level,
+                text,
+                line: line_no,
+            });
         }
-        if let Some((done, text)) = task(&line) {
+        // An empty checkbox (a template's `- [ ] `) is a place to write, not a task.
+        if let Some((done, text)) = task(&line).filter(|(_, t)| !t.trim().is_empty()) {
             let due = find_due(&text);
-            let priority = PRIORITIES.iter().find(|(m, _)| text.contains(m)).map(|(_, p)| *p);
+            let priority = PRIORITIES
+                .iter()
+                .find(|(m, _)| text.contains(m))
+                .map(|(_, p)| *p);
             let remind = find_remind(&text);
-            note.tasks.push(Task { line: line_no, done, text, due, priority, remind });
+            note.tasks.push(Task {
+                line: line_no,
+                done,
+                text,
+                due,
+                priority,
+                remind,
+            });
         }
         scan_links(&line, line_no, raw.trim(), &mut note.links);
         scan_tags(&line, &mut note.tags);
     }
     match note.frontmatter.get("tags") {
-        Some(Value::List(l)) => note.tags.extend(l.iter().map(|t| t.trim_start_matches('#').to_owned())),
-        Some(Value::Text(t)) => note.tags.extend(t.split([',', ' ']).filter(|t| !t.is_empty()).map(|t| t.trim_start_matches('#').to_owned())),
+        Some(Value::List(l)) => note
+            .tags
+            .extend(l.iter().map(|t| t.trim_start_matches('#').to_owned())),
+        Some(Value::Text(t)) => note.tags.extend(
+            t.split([',', ' '])
+                .filter(|t| !t.is_empty())
+                .map(|t| t.trim_start_matches('#').to_owned()),
+        ),
         _ => {}
     }
     note.tags.sort();
@@ -171,7 +199,14 @@ fn starts_numbered(t: &str) -> bool {
 fn heading(line: &str) -> Option<(u8, String)> {
     let hashes = line.bytes().take_while(|b| *b == b'#').count();
     if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
-        Some((hashes as u8, line[hashes..].trim().trim_end_matches('#').trim().to_owned()))
+        Some((
+            hashes as u8,
+            line[hashes..]
+                .trim()
+                .trim_end_matches('#')
+                .trim()
+                .to_owned(),
+        ))
     } else {
         None
     }
@@ -179,13 +214,18 @@ fn heading(line: &str) -> Option<(u8, String)> {
 
 fn task(line: &str) -> Option<(bool, String)> {
     let t = line.trim_start();
-    let rest = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")).or_else(|| {
-        let d = t.bytes().take_while(u8::is_ascii_digit).count();
-        (d > 0).then(|| t[d..].strip_prefix(". ")).flatten()
-    })?;
+    let rest = t
+        .strip_prefix("- ")
+        .or_else(|| t.strip_prefix("* "))
+        .or_else(|| t.strip_prefix("+ "))
+        .or_else(|| {
+            let d = t.bytes().take_while(u8::is_ascii_digit).count();
+            (d > 0).then(|| t[d..].strip_prefix(". ")).flatten()
+        })?;
     let done = if rest.starts_with("[ ] ") || rest == "[ ]" {
         false
-    } else if rest.starts_with("[x] ") || rest.starts_with("[X] ") || rest == "[x]" || rest == "[X]" {
+    } else if rest.starts_with("[x] ") || rest.starts_with("[X] ") || rest == "[x]" || rest == "[X]"
+    {
         true
     } else {
         return None;
@@ -210,14 +250,21 @@ fn find_remind(text: &str) -> Option<String> {
     let at = text.find('⏰')?;
     let d = text[at + '⏰'.len_utf8()..].trim_start();
     let date = d.get(..10).filter(|d| is_date(d))?;
-    let time = d[10..].trim_start().get(..5).filter(|t| is_time(t)).unwrap_or("09:00");
+    let time = d[10..]
+        .trim_start()
+        .get(..5)
+        .filter(|t| is_time(t))
+        .unwrap_or("09:00");
     Some(format!("{date} {time}"))
 }
 
 /// `HH:MM`, 24-hour.
 fn is_time(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 5 && b[2] == b':' && s[..2].parse::<u8>().is_ok_and(|h| h < 24) && s[3..].parse::<u8>().is_ok_and(|m| m < 60)
+    b.len() == 5
+        && b[2] == b':'
+        && s[..2].parse::<u8>().is_ok_and(|h| h < 24)
+        && s[3..].parse::<u8>().is_ok_and(|m| m < 60)
 }
 
 /// Sets (or with `None` removes) the `⏰` reminder of the task on `line`,
@@ -291,7 +338,9 @@ fn scan_links(line: &str, line_no: usize, context: &str, out: &mut Vec<Link>) {
     let mut i = 0;
     while let Some(at) = line[i..].find("[[") {
         let start = i + at;
-        let Some(len) = line[start + 2..].find("]]") else { break };
+        let Some(len) = line[start + 2..].find("]]") else {
+            break;
+        };
         let inner = &line[start + 2..start + 2 + len];
         let embed = start > 0 && line.as_bytes()[start - 1] == b'!';
         let target_part = inner.split('|').next().unwrap_or("");
@@ -300,7 +349,13 @@ fn scan_links(line: &str, line_no: usize, context: &str, out: &mut Vec<Link>) {
             None => (target_part, None),
         };
         if !target.trim().is_empty() || anchor.is_some() {
-            out.push(Link { target: target.trim().to_owned(), anchor, embed, line: line_no, context: context.to_owned() });
+            out.push(Link {
+                target: target.trim().to_owned(),
+                anchor,
+                embed,
+                line: line_no,
+                context: context.to_owned(),
+            });
         }
         i = start + 2 + len + 2;
     }
@@ -308,11 +363,17 @@ fn scan_links(line: &str, line_no: usize, context: &str, out: &mut Vec<Link>) {
     let mut i = 0;
     while let Some(at) = line[i..].find("](") {
         let open = i + at + 2;
-        let Some(len) = line[open..].find(')') else { break };
+        let Some(len) = line[open..].find(')') else {
+            break;
+        };
         let dest = line[open..open + len].trim();
         let dest = dest.trim_start_matches('<').trim_end_matches('>');
         i = open + len;
-        if dest.contains("://") || dest.starts_with("mailto:") || dest.starts_with('#') || dest.is_empty() {
+        if dest.contains("://")
+            || dest.starts_with("mailto:")
+            || dest.starts_with('#')
+            || dest.is_empty()
+        {
             continue;
         }
         let (path, anchor) = match dest.split_once('#') {
@@ -321,8 +382,16 @@ fn scan_links(line: &str, line_no: usize, context: &str, out: &mut Vec<Link>) {
         };
         let path = percent_decode(path);
         if path.ends_with(".md") || !path.contains('.') {
-            let embed = line[..open - 2].rfind('[').is_some_and(|b| b > 0 && line.as_bytes()[b - 1] == b'!');
-            out.push(Link { target: path, anchor, embed, line: line_no, context: context.to_owned() });
+            let embed = line[..open - 2]
+                .rfind('[')
+                .is_some_and(|b| b > 0 && line.as_bytes()[b - 1] == b'!');
+            out.push(Link {
+                target: path,
+                anchor,
+                embed,
+                line: line_no,
+                context: context.to_owned(),
+            });
         }
     }
 }
@@ -333,7 +402,10 @@ pub(crate) fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(b) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            if let Some(b) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 out.push(b);
                 i += 3;
                 continue;
@@ -351,8 +423,10 @@ fn scan_tags(line: &str, out: &mut Vec<String>) {
         if c != '#' || (i > 0 && !matches!(bytes[i - 1], b' ' | b'\t' | b'(' | b',')) {
             continue;
         }
-        let tag: String =
-            line[i + 1..].chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/')).collect();
+        let tag: String = line[i + 1..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+            .collect();
         let tag = tag.trim_end_matches('/');
         if !tag.is_empty() && tag.chars().any(|c| !c.is_ascii_digit()) {
             out.push(tag.to_owned());
@@ -367,7 +441,9 @@ fn scan_tags(line: &str, out: &mut Vec<String>) {
 fn frontmatter(src: &str) -> Frontmatter {
     let s = src.strip_prefix('\u{feff}').unwrap_or(src);
     let offset = src.len() - s.len();
-    let Some(first_end) = s.find('\n') else { return Frontmatter::default() };
+    let Some(first_end) = s.find('\n') else {
+        return Frontmatter::default();
+    };
     if s[..first_end].trim_end() != "---" {
         return Frontmatter::default();
     }
@@ -375,7 +451,10 @@ fn frontmatter(src: &str) -> Frontmatter {
     let mut lines = Vec::new();
     let end = loop {
         if pos >= s.len() {
-            return Frontmatter { error: Some("Frontmatter has no closing ---".into()), ..Frontmatter::default() };
+            return Frontmatter {
+                error: Some("Frontmatter has no closing ---".into()),
+                ..Frontmatter::default()
+            };
         }
         let next = s[pos..].find('\n').map_or(s.len(), |n| pos + n + 1);
         let line = s[pos..next].trim_end_matches(['\n', '\r']);
@@ -385,7 +464,10 @@ fn frontmatter(src: &str) -> Frontmatter {
         lines.push(line);
         pos = next;
     };
-    let mut fm = Frontmatter { range: Some(offset..offset + end), ..Frontmatter::default() };
+    let mut fm = Frontmatter {
+        range: Some(offset..offset + end),
+        ..Frontmatter::default()
+    };
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -394,11 +476,13 @@ fn frontmatter(src: &str) -> Frontmatter {
             continue;
         }
         if line.starts_with([' ', '\t', '-']) {
-            fm.error.get_or_insert_with(|| format!("Unexpected line: {line}"));
+            fm.error
+                .get_or_insert_with(|| format!("Unexpected line: {line}"));
             continue;
         }
         let Some((key, rest)) = line.split_once(':') else {
-            fm.error.get_or_insert_with(|| format!("Expected key: value, got: {line}"));
+            fm.error
+                .get_or_insert_with(|| format!("Expected key: value, got: {line}"));
             continue;
         };
         let key = key.trim().trim_matches('"').to_owned();
@@ -406,7 +490,9 @@ fn frontmatter(src: &str) -> Frontmatter {
         let value = if rest.is_empty() {
             let mut items = Vec::new();
             let mut raw = false;
-            while i < lines.len() && (lines[i].starts_with([' ', '\t', '-']) || lines[i].trim().is_empty()) {
+            while i < lines.len()
+                && (lines[i].starts_with([' ', '\t', '-']) || lines[i].trim().is_empty())
+            {
                 let t = lines[i].trim();
                 if let Some(item) = t.strip_prefix("- ").or_else(|| (t == "-").then_some("")) {
                     items.push(unquote(item.trim()));
@@ -432,7 +518,9 @@ fn frontmatter(src: &str) -> Frontmatter {
 
 fn unquote(s: &str) -> String {
     let s = s.split(" #").next().unwrap_or(s).trim();
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2) || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2) {
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
         s[1..s.len() - 1].replace("\\\"", "\"").replace("''", "'")
     } else {
         s.to_owned()
@@ -442,13 +530,22 @@ fn unquote(s: &str) -> String {
 fn scalar(s: &str) -> Value {
     if s.starts_with('[') {
         return match s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            Some(inner) => {
-                Value::List(inner.split(',').map(|v| unquote(v.trim())).filter(|v| !v.is_empty()).collect())
-            }
+            Some(inner) => Value::List(
+                inner
+                    .split(',')
+                    .map(|v| unquote(v.trim()))
+                    .filter(|v| !v.is_empty())
+                    .collect(),
+            ),
             None => Value::Raw(s.to_owned()),
         };
     }
-    if s.starts_with('{') || s.starts_with('|') || s.starts_with('>') || s.starts_with('&') || s.starts_with('*') {
+    if s.starts_with('{')
+        || s.starts_with('|')
+        || s.starts_with('>')
+        || s.starts_with('&')
+        || s.starts_with('*')
+    {
         return Value::Raw(s.to_owned());
     }
     let quoted = s.starts_with('"') || s.starts_with('\'');
@@ -472,14 +569,20 @@ fn scalar(s: &str) -> Value {
 pub fn render(value: &Value) -> String {
     fn text(s: &str) -> String {
         let plain = !s.is_empty()
-            && !s.starts_with([' ', '-', '[', '{', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
+            && !s.starts_with([
+                ' ', '-', '[', '{', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`',
+            ])
             && !s.contains(": ")
             && !s.contains(" #")
             && !s.ends_with([' ', ':'])
             && !matches!(s, "true" | "false" | "null" | "~" | "True" | "False")
             && s.parse::<f64>().is_err()
             && !s.contains(['\n', ',', ']']);
-        if plain { s.to_owned() } else { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) }
+        if plain {
+            s.to_owned()
+        } else {
+            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+        }
     }
     match value {
         Value::Null => String::new(),
@@ -487,7 +590,10 @@ pub fn render(value: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::Date(d) => d.clone(),
         Value::Text(s) => text(s),
-        Value::List(l) => format!("[{}]", l.iter().map(|s| text(s)).collect::<Vec<_>>().join(", ")),
+        Value::List(l) => format!(
+            "[{}]",
+            l.iter().map(|s| text(s)).collect::<Vec<_>>().join(", ")
+        ),
         Value::Raw(s) => s.clone(),
     }
 }
@@ -518,10 +624,17 @@ pub fn rename_field(src: &str, from: &str, to: &str) -> Result<String, String> {
     if fm.get(to).is_some() {
         return Err(format!("“{to}” is already set"));
     }
-    let range = fm.range.clone().filter(|_| fm.get(from).is_some()).ok_or_else(|| format!("“{from}” is not set"))?;
+    let range = fm
+        .range
+        .clone()
+        .filter(|_| fm.get(from).is_some())
+        .ok_or_else(|| format!("“{from}” is not set"))?;
     let mut at = range.start;
     for l in src[range.clone()].split_inclusive('\n') {
-        if !l.starts_with([' ', '\t', '-']) && l.split_once(':').is_some_and(|(k, _)| k.trim().trim_matches('"') == from) {
+        if !l.starts_with([' ', '\t', '-'])
+            && l.split_once(':')
+                .is_some_and(|(k, _)| k.trim().trim_matches('"') == from)
+        {
             let colon = l.find(':').unwrap_or(0);
             let mut out = src.to_owned();
             out.replace_range(at..at + colon, to);
@@ -536,6 +649,22 @@ pub fn rename_field(src: &str, from: &str, to: &str) -> Result<String, String> {
 /// address or a phone number: the URL to open it with.
 pub fn link_of(value: &str) -> Option<String> {
     let v = value.trim();
+    // A file in the vault: `[[name.pdf]]`, or a path with a file's extension.
+    if let Some(inner) = v.strip_prefix("[[").and_then(|r| r.strip_suffix("]]")) {
+        let t = inner.split('|').next().unwrap_or(inner).trim();
+        return (!t.is_empty() && !t.contains("]]")).then(|| format!("vault:{t}"));
+    }
+    const FILES: [&str; 22] = [
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "mp3", "m4a", "wav", "mp4",
+        "mov", "zip", "docx", "xlsx", "pptx", "csv", "txt", "md", "epub", "json",
+    ];
+    if !v.contains("://") && !v.contains('\n') {
+        if let Some((_, ext)) = v.rsplit_once('.') {
+            if FILES.contains(&ext.to_lowercase().as_str()) {
+                return Some(format!("vault:{v}"));
+            }
+        }
+    }
     if v.starts_with("http://") || v.starts_with("https://") {
         return (!v.contains(char::is_whitespace)).then(|| v.to_owned());
     }
@@ -550,15 +679,27 @@ pub fn link_of(value: &str) -> Option<String> {
         return plain.then(|| format!("mailto:{v}"));
     }
     let digits = v.chars().filter(char::is_ascii_digit).count();
-    let phone = digits >= 7 && v.chars().all(|c| c.is_ascii_digit() || " +-.()".contains(c)) && !v[1..].contains('+');
-    phone.then(|| format!("tel:{}", v.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect::<String>()))
+    let phone = digits >= 7
+        && v.chars()
+            .all(|c| c.is_ascii_digit() || " +-.()".contains(c))
+        && !v[1..].contains('+');
+    phone.then(|| {
+        format!(
+            "tel:{}",
+            v.chars()
+                .filter(|c| c.is_ascii_digit() || *c == '+')
+                .collect::<String>()
+        )
+    })
 }
 
 /// Whether `key` can be written as a plain top-level YAML key.
 pub fn is_key(key: &str) -> bool {
     !key.is_empty()
         && key.trim() == key
-        && !key.starts_with(['-', '#', '[', '{', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '?'])
+        && !key.starts_with([
+            '-', '#', '[', '{', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '?',
+        ])
         && !key.contains([':', '\n', '\r', '\t'])
 }
 
@@ -581,7 +722,13 @@ pub fn parse_input(kind: &str, input: &str) -> Option<Value> {
             "false" | "False" => Value::Bool(false),
             _ => return None,
         },
-        "list" => Value::List(s.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect()),
+        "list" => Value::List(
+            s.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        ),
         "text" => Value::Text(s.to_owned()),
         "raw" => return None,
         _ => match scalar(s) {
@@ -598,15 +745,21 @@ fn edit_field(src: &str, key: &str, value: Option<&Value>) -> Result<String, Str
     }
     // Removing a shape this reader does not understand is safe: its indented lines go with it.
     if value.is_some() && matches!(fm.get(key), Some(Value::Raw(_))) {
-        return Err(format!("“{key}” has a YAML shape Corvi does not edit; change it in the source"));
+        return Err(format!(
+            "“{key}” has a YAML shape Corvi does not edit; change it in the source"
+        ));
     }
     if value.is_none() && fm.get(key).is_none() {
         return Ok(src.to_owned());
     }
     let nl = if src.contains("\r\n") { "\r\n" } else { "\n" };
-    let line = value.map(|v| format!("{key}: {}", render(v)).trim_end().to_owned()).unwrap_or_default();
+    let line = value
+        .map(|v| format!("{key}: {}", render(v)).trim_end().to_owned())
+        .unwrap_or_default();
     let Some(range) = fm.range else {
-        let (bom, rest) = src.strip_prefix('\u{feff}').map_or(("", src), |r| ("\u{feff}", r));
+        let (bom, rest) = src
+            .strip_prefix('\u{feff}')
+            .map_or(("", src), |r| ("\u{feff}", r));
         return Ok(format!("{bom}---{nl}{line}{nl}---{nl}{rest}"));
     };
     let block = &src[range.clone()];
@@ -621,7 +774,9 @@ fn edit_field(src: &str, key: &str, value: Option<&Value>) -> Result<String, Str
     let mut i = 0;
     while i < body.len() {
         let l = body[i];
-        let is_key = !l.starts_with([' ', '\t', '-']) && l.split_once(':').is_some_and(|(k, _)| k.trim().trim_matches('"') == key);
+        let is_key = !l.starts_with([' ', '\t', '-'])
+            && l.split_once(':')
+                .is_some_and(|(k, _)| k.trim().trim_matches('"') == key);
         if is_key && !done {
             if value.is_some() {
                 out.push_str(&line);
@@ -654,7 +809,10 @@ pub fn toggle_task(src: &str, line: usize) -> Option<String> {
     let mut start = 0;
     for (i, l) in src.split_inclusive('\n').enumerate() {
         if i == line {
-            let open = l.find("[ ]").or_else(|| l.find("[x]")).or_else(|| l.find("[X]"))?;
+            let open = l
+                .find("[ ]")
+                .or_else(|| l.find("[x]"))
+                .or_else(|| l.find("[X]"))?;
             task(l.trim_end_matches(['\n', '\r']))?;
             let mut out = src.to_owned();
             let at = start + open + 1;
@@ -666,7 +824,6 @@ pub fn toggle_task(src: &str, line: usize) -> Option<String> {
     }
     None
 }
-
 
 /// The byte offset of UTF-16 column `col` in `line` (clamped to its end).
 pub fn utf16_to_byte(line: &str, col: usize) -> usize {
@@ -699,10 +856,36 @@ pub fn open_wikilink(before_caret: &str) -> Option<&str> {
     (!q.contains("]]") && !q.contains('[')).then_some(q)
 }
 
+/// `text` with each `[[target|label]]` shown as its label (`[[target]]` as
+/// its target), as a title reads.
+fn plain_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("[[") {
+        let Some(len) = rest[start + 2..].find("]]") else { break };
+        out.push_str(&rest[..start]);
+        let inner = &rest[start + 2..start + 2 + len];
+        out.push_str(inner.rsplit_once('|').map_or(inner, |(_, l)| l));
+        rest = &rest[start + 2 + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The block id a line ends with (`text ^id`), as `[[note#^id]]` finds it.
+pub fn block_id(line: &str) -> Option<&str> {
+    let (before, id) = line.trim_end().rsplit_once(" ^")?;
+    (!before.is_empty()
+        && !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    .then_some(id)
+}
+
 /// The note as plain Markdown for a reader: `[[t|a]]` becomes a link to
-/// `wiki:t` (and `![[x]]` one to `x`); code blocks stay as they are.
+/// `wiki:t` (and `![[x]]` one to `x`); code blocks stay as they are. The
+/// frontmatter is left out: the properties panel shows it.
 pub fn for_reading(src: &str) -> String {
-    wiki_to_links(src, false)
+    wiki_to_links(split_frontmatter(src).1, false)
 }
 
 /// The frontmatter block (with its closing `---` line) and the body after it.
@@ -742,8 +925,11 @@ pub fn from_rich(md: &str) -> String {
         }
         let line = links_to_wiki(line);
         let line = typed_wikilinks(&line);
+        let line = callout_marker(&html_tags(&line));
         let line = match line.strip_prefix("\\#") {
-            Some(rest) if rest.starts_with(|c: char| !c.is_whitespace() && c != '#') => format!("#{rest}"),
+            Some(rest) if rest.starts_with(|c: char| !c.is_whitespace() && c != '#') => {
+                format!("#{rest}")
+            }
             _ => line,
         };
         out.push_str(&intraword_underscores(&empty_task(&line)));
@@ -755,8 +941,13 @@ pub fn from_rich(md: &str) -> String {
 /// `[ ]`) → `- [ ]` again.
 fn empty_task(line: &str) -> String {
     let body = line.trim_start();
-    let marker = body.find(' ').filter(|&i| matches!(&body[..i], "-" | "*" | "+") || (body[..i].ends_with('.') && body[..i - 1].chars().all(|c| c.is_ascii_digit())));
-    let Some(i) = marker else { return line.to_owned() };
+    let marker = body.find(' ').filter(|&i| {
+        matches!(&body[..i], "-" | "*" | "+")
+            || (body[..i].ends_with('.') && body[..i - 1].chars().all(|c| c.is_ascii_digit()))
+    });
+    let Some(i) = marker else {
+        return line.to_owned();
+    };
     let after = &body[i + 1..];
     for b in ["\\[ \\]", "\\[x\\]", "\\[X\\]"] {
         if let Some(rest) = after.strip_prefix(b).filter(|r| r.trim().is_empty()) {
@@ -780,27 +971,90 @@ fn unescape(s: &str) -> String {
     out
 }
 
-/// `[alias](<wiki:target>)` → `[[target]]` or `[[target|alias]]`.
+/// `> \\[!note\\] Title` (a callout's marker, escaped by the writer) → `> [!note] Title`.
+fn callout_marker(line: &str) -> String {
+    let body = line.trim_start_matches(|c: char| c == '>' || c == ' ');
+    let quoted = &line[..line.len() - body.len()];
+    if !quoted.contains('>') {
+        return line.to_owned();
+    }
+    match body.strip_prefix("\\[!").and_then(|r| r.split_once("\\]")) {
+        Some((kind, rest))
+            if !kind.is_empty() && kind.chars().all(|c| c.is_alphanumeric() || c == '-') =>
+        {
+            format!("{quoted}[!{kind}]{rest}")
+        }
+        _ => line.to_owned(),
+    }
+}
+
+/// `\\<details>` → `<details>`: HTML in a note is the note's, not text to escape.
+// ponytail: a `<` typed as text before a letter is written back raw too, as
+// Obsidian writes it; code spans on the line are not told apart.
+fn html_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find("\\<") {
+        let tag =
+            rest[i + 2..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
+        out.push_str(&rest[..i]);
+        if !tag {
+            out.push('\\');
+        }
+        out.push('<');
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `[alias](<wiki:target>)` → `[[target]]` or `[[target|alias]]`; and the
+/// other links [`to_rich`] makes: `fn:`/`fnd:` → `[^id]`, `hl:` → `==text==`.
 fn links_to_wiki(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     loop {
-        let found = ["](<wiki:", "](wiki:"].iter().filter_map(|p| rest.find(p).map(|i| (i, *p))).min();
+        let found = [
+            "](<wiki:", "](wiki:", "](<fn:", "](fn:", "](<fnd:", "](fnd:", "](<hl:", "](hl:",
+        ]
+        .iter()
+        .filter_map(|p| rest.find(p).map(|i| (i, *p)))
+        .min();
         let Some((k, pat)) = found else { break };
         let close = if pat.contains('<') { ">)" } else { ")" };
-        let open = rest[..k].char_indices().rev().find(|&(i, c)| c == '[' && !rest[..i].ends_with('\\')).map(|(i, _)| i);
+        let open = rest[..k]
+            .char_indices()
+            .rev()
+            .find(|&(i, c)| c == '[' && !rest[..i].ends_with('\\'))
+            .map(|(i, _)| i);
         let (Some(open), Some(end)) = (open, rest[k + pat.len()..].find(close)) else {
             out.push_str(&rest[..k + pat.len()]);
             rest = &rest[k + pat.len()..];
             continue;
         };
-        let alias = unescape(&rest[open + 1..k]);
         let target = &rest[k + pat.len()..k + pat.len() + end];
+        if !pat.contains("wiki:") {
+            let text = &rest[open + 1..k];
+            out.push_str(&rest[..open]);
+            if pat.contains("hl:") {
+                out.push_str(&format!("=={text}=="));
+            } else {
+                let id = unescape(text);
+                out.push_str(&format!("[^{}]", id.trim_start_matches('^')));
+            }
+            rest = &rest[k + pat.len() + end + close.len()..];
+            continue;
+        }
+        let alias = unescape(&rest[open + 1..k]);
         let (embed, target) = match target.strip_prefix('!') {
             Some(t) => ("!", t),
             None => ("", target),
         };
-        let default = if embed.is_empty() { target.split('#').next().unwrap_or(target).trim() } else { target };
+        let default = if embed.is_empty() {
+            target.split('#').next().unwrap_or(target).trim()
+        } else {
+            target
+        };
         out.push_str(&rest[..open]);
         if alias == default {
             out.push_str(&format!("{embed}[[{target}]]"));
@@ -818,7 +1072,9 @@ fn typed_wikilinks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(i) = rest.find("\\[\\[") {
-        let Some(j) = rest[i + 4..].find("\\]\\]") else { break };
+        let Some(j) = rest[i + 4..].find("\\]\\]") else {
+            break;
+        };
         out.push_str(&rest[..i]);
         out.push_str(&format!("[[{}]]", unescape(&rest[i + 4..i + 4 + j])));
         rest = &rest[i + 4 + j + 4..];
@@ -870,23 +1126,103 @@ fn wiki_to_links(src: &str, keep_embeds: bool) -> String {
             if k % 2 == 1 {
                 out.push_str(seg);
             } else {
-                wiki_segment(&mut out, seg, keep_embeds);
+                let seg = highlights(seg);
+                let seg = if keep_embeds {
+                    footnotes(&seg, k == 0)
+                } else {
+                    seg
+                };
+                wiki_segment(&mut out, &seg, keep_embeds);
             }
         }
     }
     out
 }
 
+/// `==text==` → `[text](<hl:>)`: Markdown has no highlight, so it travels as
+/// a link the editor styles and [`from_rich`] turns back. A setext underline
+/// (`===`) and `a == b` (spaces inside) stay as they are.
+fn highlights(seg: &str) -> String {
+    if seg.trim().chars().all(|c| c == '=') {
+        return seg.to_owned();
+    }
+    let mut out = String::with_capacity(seg.len());
+    let mut rest = seg;
+    while let Some(i) = rest.find("==") {
+        let after = &rest[i + 2..];
+        let close = after.find("==").filter(|&j| {
+            j > 0
+                && !after[..j].starts_with(char::is_whitespace)
+                && !after[..j].ends_with(char::is_whitespace)
+        });
+        let Some(j) = close else {
+            out.push_str(&rest[..i + 2]);
+            rest = after;
+            continue;
+        };
+        out.push_str(&rest[..i]);
+        out.push_str(&format!("[{}](<hl:>)", &after[..j]));
+        rest = &after[j + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A footnote id: `[^id]` with no space or bracket in `id`.
+fn footnote_id(s: &str) -> Option<(&str, usize)> {
+    let inner = s.strip_prefix("[^")?;
+    let end = inner.find(']')?;
+    let id = &inner[..end];
+    (!id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == '['))
+        .then_some((id, end + 3))
+}
+
+/// `[^id]` → `[^id](<fn:>)` and a definition line's `[^id]:` →
+/// `[^id](<fnd:>):` (one href each, so the editor can style them; the id is
+/// the link's text). The editor's Markdown has no footnotes and would drop
+/// both; as links they show, jump (`fn:` → its definition and back) and come
+/// back through [`from_rich`].
+fn footnotes(seg: &str, line_start: bool) -> String {
+    let mut out = String::with_capacity(seg.len() + 16);
+    let mut rest = seg;
+    if line_start {
+        if let Some((id, len)) = footnote_id(seg).filter(|(_, len)| seg[*len..].starts_with(':')) {
+            out.push_str(&format!("[^{id}](<fnd:>)"));
+            rest = &seg[len..];
+        }
+    }
+    while let Some(i) = rest.find("[^") {
+        match footnote_id(&rest[i..]).filter(|(_, len)| !rest[i + len..].starts_with('(')) {
+            Some((id, len)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(&format!("[^{id}](<fn:>)"));
+                rest = &rest[i + len..];
+            }
+            None => {
+                out.push_str(&rest[..i + 2]);
+                rest = &rest[i + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn wiki_segment(out: &mut String, mut rest: &str, keep_embeds: bool) {
     while let Some(i) = rest.find("[[") {
-        let Some(j) = rest[i + 2..].find("]]") else { break };
+        let Some(j) = rest[i + 2..].find("]]") else {
+            break;
+        };
         let inner = &rest[i + 2..i + 2 + j];
         let embed = rest[..i].ends_with('!');
         let before = if embed { &rest[..i - 1] } else { &rest[..i] };
         out.push_str(before);
         let (target, alias) = match inner.split_once('|') {
             Some((t, a)) => (t.trim(), a.trim()),
-            None => (inner.trim(), inner.split('#').next().unwrap_or(inner).trim()),
+            None => (
+                inner.trim(),
+                inner.split('#').next().unwrap_or(inner).trim(),
+            ),
         };
         if embed && keep_embeds {
             out.push_str(&format!("[{target}](<wiki:!{target}>)"));
@@ -898,9 +1234,205 @@ fn wiki_segment(out: &mut String, mut rest: &str, keep_embeds: bool) {
     out.push_str(rest);
 }
 
+/// The line (0-based, in `text`) an anchor names: `^id` is the line ending
+/// in ` ^id`, anything else the heading whose text matches (accents aside).
+pub fn anchor_line(text: &str, anchor: &str) -> Option<usize> {
+    let anchor = anchor.trim();
+    if let Some(id) = anchor.strip_prefix('^') {
+        let tail = format!(" ^{id}");
+        return text.lines().position(|l| l.trim_end().ends_with(&tail));
+    }
+    let want = crate::text::fold(anchor);
+    parse(text, "")
+        .headings
+        .into_iter()
+        .find(|h| crate::text::fold(&h.text) == want)
+        .map(|h| h.line)
+}
+
+/// Cuts the section under the heading on `line` (to the next heading as
+/// high) out of `text`, `link` left in its place: (what is left, the
+/// section's body under its heading, the heading's text).
+pub fn cut_section(text: &str, line: usize, link: &str) -> Option<(String, String, String)> {
+    let headings = parse(text, "").headings;
+    let h = headings.iter().find(|h| h.line == line)?;
+    let end = headings
+        .iter()
+        .find(|o| o.line > line && o.level <= h.level)
+        .map_or(usize::MAX, |o| o.line);
+    let (mut rest, mut cut) = (String::new(), String::new());
+    for (i, l) in text.split_inclusive('\n').enumerate() {
+        if i == line {
+            rest.push_str(link);
+            rest.push('\n');
+        } else if (line + 1..end).contains(&i) {
+            cut.push_str(l);
+        } else {
+            rest.push_str(l);
+        }
+    }
+    Some((rest, format!("{}\n", cut.trim()), h.text.clone()))
+}
+
+/// What `![[note#anchor]]` shows: the heading's section (to the next
+/// heading as high), the `^id` block's line, or the body without anchor.
+pub fn section(text: &str, anchor: Option<&str>) -> Option<String> {
+    let body = split_frontmatter(text).1;
+    let Some(anchor) = anchor.filter(|a| !a.trim().is_empty()) else {
+        return Some(body.trim().to_owned());
+    };
+    let at = anchor_line(body, anchor)?;
+    let lines: Vec<&str> = body.lines().collect();
+    if anchor.starts_with('^') {
+        let l = lines[at].trim_end();
+        return Some(l[..l.rfind(" ^").unwrap_or(l.len())].trim().to_owned());
+    }
+    let level = |l: &str| l.bytes().take_while(|b| *b == b'#').count();
+    let own = level(lines[at]);
+    let end = lines[at + 1..]
+        .iter()
+        .position(|l| (1..=own).contains(&level(l)) && l.as_bytes().get(level(l)) == Some(&b' '))
+        .map_or(lines.len(), |p| at + 1 + p);
+    Some(lines[at..end].join("\n").trim().to_owned())
+}
+
+/// For reading: a line that is only `![[note]]` or `![[note#anchor]]`
+/// shows that note's text (its [`section`]) as a quote, embeds inside it
+/// too, up to three deep. A note already on the way is left a link, so two
+/// notes that embed each other end. `read(target)` gives a note's text, or
+/// `None` (missing, or not a note) to leave the line as it is.
+pub fn expand_embeds(src: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    fn go(src: &str, read: &dyn Fn(&str) -> Option<String>, seen: &mut Vec<String>) -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut fence = false;
+        for line in src.split_inclusive('\n') {
+            let t = line.trim();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                fence = !fence;
+            }
+            let embed = (!fence)
+                .then(|| t.strip_prefix("![[")?.strip_suffix("]]"))
+                .flatten()
+                .filter(|inner| !inner.contains("]]"));
+            let Some(inner) = embed else {
+                out.push_str(line);
+                continue;
+            };
+            let target = inner.split('|').next().unwrap_or(inner);
+            let (name, anchor) = match target.split_once('#') {
+                Some((n, a)) => (n, Some(a)),
+                None => (target, None),
+            };
+            let key = crate::text::fold(target);
+            let text = (seen.len() < 3 && !seen.contains(&key))
+                .then(|| read(name))
+                .flatten();
+            let Some(part) = text.as_deref().and_then(|t| section(t, anchor)) else {
+                out.push_str(line);
+                continue;
+            };
+            seen.push(key);
+            let inner = go(&part, read, seen);
+            seen.pop();
+            out.push_str(&format!("> **{target}**\n>\n"));
+            for l in inner.lines() {
+                out.push_str(if l.is_empty() { ">" } else { "> " });
+                out.push_str(l);
+                out.push('\n');
+            }
+            if !line.ends_with('\n') {
+                out.pop();
+            }
+        }
+        out
+    }
+    go(src, read, &mut Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_is_cut_out_with_a_link_in_its_place() {
+        let text = "# A\n\nintro\n\n## B\n\nb text\n\n### B1\n\ndeep\n\n```\n## not\n```\n\n## C\n\nc\n";
+        let (rest, note, title) = cut_section(text, 4, "[[B]]").unwrap();
+        assert_eq!(title, "B");
+        assert_eq!(rest, "# A\n\nintro\n\n[[B]]\n## C\n\nc\n");
+        assert!(note.starts_with("b text"));
+        assert!(note.contains("### B1") && note.contains("## not"));
+        assert_eq!(cut_section(text, 1, "x"), None);
+    }
+
+    #[test]
+    fn anchors_sections_and_embeds_without_loops() {
+        let note = "---\na: 1\n---\n# Đầu\nmở\n## Mục tiêu\nmột\n### Con\nhai\n## Khác\nba ^blk1\n";
+        assert_eq!(anchor_line(note, "muc tieu"), Some(5));
+        assert_eq!(anchor_line(note, "^blk1"), Some(10));
+        assert_eq!(anchor_line(note, "không có"), None);
+        assert_eq!(
+            section(note, Some("Mục tiêu")).unwrap(),
+            "## Mục tiêu\nmột\n### Con\nhai"
+        );
+        assert_eq!(section(note, Some("^blk1")).unwrap(), "ba");
+        assert_eq!(section(note, None).unwrap().lines().next(), Some("# Đầu"));
+        let read = |t: &str| match t {
+            "A" => Some("chữ A\n![[B]]\n".to_owned()),
+            "B" => Some("chữ B\n![[A]]\n".to_owned()),
+            "N" => Some(note.to_owned()),
+            _ => None,
+        };
+        let out = expand_embeds("trước\n![[A]]\nsau\n", &read);
+        // A shows B, B would show A again: that one stays a link.
+        assert_eq!(
+            out,
+            "trước\n> **A**\n>\n> chữ A\n> > **B**\n> >\n> > chữ B\n> > ![[A]]\nsau\n"
+        );
+        assert_eq!(
+            expand_embeds("![[N#^blk1]]", &read),
+            "> **N#^blk1**\n>\n> ba"
+        );
+        // Images, missing notes and code stay.
+        for s in ["![[ảnh.png]]\n", "x ![[A]] y\n", "```\n![[A]]\n```\n"] {
+            assert_eq!(expand_embeds(s, &read), s);
+        }
+    }
+
+    #[test]
+    fn footnotes_and_highlights_travel_as_links() {
+        assert_eq!(
+            to_rich("Có ==tô== và[^a].\n[^a]: Ghi.\n"),
+            "Có [tô](<hl:>) và[^a](<fn:>).\n[^a](<fnd:>): Ghi.\n"
+        );
+        // Not highlights or footnotes: spaced `==`, setext underlines, code, links.
+        for same in [
+            "a == b == c\n",
+            "Tiêu đề\n===\n",
+            "`==x==` và `[^1]`\n",
+            "[^x](https://x)\n",
+        ] {
+            assert_eq!(to_rich(same), same);
+        }
+        assert_eq!(
+            from_rich("Có [tô](<hl:>) và[\\^a](<fn:>).\n[^a](<fnd:>): Ghi.\n"),
+            "Có ==tô== và[^a].\n[^a]: Ghi.\n"
+        );
+        assert_eq!(
+            from_rich("> \\[!tip\\] Mẹo\n\\<br> 1 \\< 2\n"),
+            "> [!tip] Mẹo\n<br> 1 \\< 2\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_checkbox_is_not_a_task() {
+        let note = parse("- [ ] \n- [ ]\n- [ ] Viết\n- [x] Xong\n", "x");
+        let texts: Vec<_> = note
+            .tasks
+            .iter()
+            .map(|t| (t.line, t.text.as_str()))
+            .collect();
+        assert_eq!(texts, [(2, "Viết"), (3, "Xong")]);
+    }
 
     #[test]
     fn reading_turns_wikilinks_into_links() {
@@ -909,19 +1441,36 @@ mod tests {
             for_reading(src),
             "Xem [đây](<wiki:Kế hoạch>) và [ảnh.png](<wiki:ảnh.png>)\n```\n[[giữ]]\n```\n[A](<wiki:A#B>)\n"
         );
+        assert_eq!(for_reading("---\nicon: x\n---\n# T\n"), "# T\n");
+        assert_eq!(block_id("Một ý ^ab-12"), Some("ab-12"));
+        assert_eq!(parse("# Tin [[Kế hoạch]] và [[a/b|B]]\n", "x").title, "Tin Kế hoạch và B");
+        assert_eq!(block_id("^ab"), None);
+        assert_eq!(block_id("giá 2^3"), None);
     }
 
     #[test]
     fn rich_round_trip_keeps_note_syntax() {
         let body = "Xem [[Kế hoạch|đây]], [[A#B]], [[X]] và ![[ảnh.png]]\n```\n[[giữ]]\n```\nviết `[[Tên]]` nhé\n";
         let rich = to_rich(body);
-        assert_eq!(rich, "Xem [đây](<wiki:Kế hoạch>), [A](<wiki:A#B>), [X](<wiki:X>) và [ảnh.png](<wiki:!ảnh.png>)\n```\n[[giữ]]\n```\nviết `[[Tên]]` nhé\n");
+        assert_eq!(
+            rich,
+            "Xem [đây](<wiki:Kế hoạch>), [A](<wiki:A#B>), [X](<wiki:X>) và [ảnh.png](<wiki:!ảnh.png>)\n```\n[[giữ]]\n```\nviết `[[Tên]]` nhé\n"
+        );
         assert_eq!(from_rich(&rich), body);
         // What the Markdown writer escapes.
-        assert_eq!(from_rich("\\#tag và snake\\_case, \\_nghiêng\\_\n"), "#tag và snake_case, \\_nghiêng\\_\n");
+        assert_eq!(
+            from_rich("\\#tag và snake\\_case, \\_nghiêng\\_\n"),
+            "#tag và snake_case, \\_nghiêng\\_\n"
+        );
         assert_eq!(from_rich("\\# không phải tag\n"), "\\# không phải tag\n");
-        assert_eq!(from_rich("- \\[ \\]\n  1. \\[x\\]\n- \\[ \\] chữ\n"), "- [ ]\n  1. [x]\n- \\[ \\] chữ\n");
-        assert_eq!(from_rich("Gõ \\[\\[Dự án\\]\\] nhé, [a\\_b](wiki:a_b)\n"), "Gõ [[Dự án]] nhé, [[a_b]]\n");
+        assert_eq!(
+            from_rich("- \\[ \\]\n  1. \\[x\\]\n- \\[ \\] chữ\n"),
+            "- [ ]\n  1. [x]\n- \\[ \\] chữ\n"
+        );
+        assert_eq!(
+            from_rich("Gõ \\[\\[Dự án\\]\\] nhé, [a\\_b](wiki:a_b)\n"),
+            "Gõ [[Dự án]] nhé, [[a_b]]\n"
+        );
         let (fm, rest) = split_frontmatter(NOTE);
         assert!(fm.starts_with("---\n") && fm.ends_with("---\n"));
         assert!(rest.starts_with("# Đo bộ nhập liệu"));
@@ -932,7 +1481,10 @@ mod tests {
     fn finds_links_under_the_caret() {
         let line = "Xem [[Dự án#Mục|đây]] nhé";
         let col = "Xem [[Dự".encode_utf16().count();
-        assert_eq!(link_at(line, utf16_to_byte(line, col)).as_deref(), Some("Dự án"));
+        assert_eq!(
+            link_at(line, utf16_to_byte(line, col)).as_deref(),
+            Some("Dự án")
+        );
         assert_eq!(link_at(line, 1), None);
         assert_eq!(open_wikilink("abc [[Kế ho"), Some("Kế ho"));
         assert_eq!(open_wikilink("abc [[x]] y"), None);
@@ -944,8 +1496,14 @@ mod tests {
     fn reads_a_note() {
         let n = parse(NOTE, "fallback");
         assert_eq!(n.title, "Đo bộ nhập liệu");
-        assert_eq!(n.frontmatter.get("status"), Some(&Value::Text("doing".into())));
-        assert_eq!(n.frontmatter.get("due"), Some(&Value::Date("2027-01-12".into())));
+        assert_eq!(
+            n.frontmatter.get("status"),
+            Some(&Value::Text("doing".into()))
+        );
+        assert_eq!(
+            n.frontmatter.get("due"),
+            Some(&Value::Date("2027-01-12".into()))
+        );
         assert!(matches!(n.frontmatter.get("weird"), Some(Value::Raw(_))));
         assert_eq!(n.tasks.len(), 2);
         assert_eq!(n.tasks[0].due.as_deref(), Some("2027-01-10"));
@@ -966,16 +1524,28 @@ mod tests {
         let fresh = set_field("# Hi\n", "status", &Value::Text("todo".into())).unwrap();
         assert_eq!(fresh, "---\nstatus: todo\n---\n# Hi\n");
         let crlf = "---\r\na: 1\r\n---\r\nx\r\n";
-        assert_eq!(set_field(crlf, "a", &Value::Number(2.0)).unwrap(), "---\r\na: 2\r\n---\r\nx\r\n");
+        assert_eq!(
+            set_field(crlf, "a", &Value::Number(2.0)).unwrap(),
+            "---\r\na: 2\r\n---\r\nx\r\n"
+        );
     }
 
     #[test]
     fn removes_a_field_and_its_lines() {
-        assert_eq!(remove_field(NOTE, "status").unwrap(), NOTE.replace("status: doing\n", ""));
-        assert_eq!(remove_field(NOTE, "weird").unwrap(), NOTE.replace("weird:\n  nested: 1\n", ""));
+        assert_eq!(
+            remove_field(NOTE, "status").unwrap(),
+            NOTE.replace("status: doing\n", "")
+        );
+        assert_eq!(
+            remove_field(NOTE, "weird").unwrap(),
+            NOTE.replace("weird:\n  nested: 1\n", "")
+        );
         assert_eq!(remove_field(NOTE, "nope").unwrap(), NOTE);
         assert_eq!(remove_field("# Hi\n", "a").unwrap(), "# Hi\n");
-        assert_eq!(remove_field("---\r\na: 1\r\nb: 2\r\n---\r\n", "a").unwrap(), "---\r\nb: 2\r\n---\r\n");
+        assert_eq!(
+            remove_field("---\r\na: 1\r\nb: 2\r\n---\r\n", "a").unwrap(),
+            "---\r\nb: 2\r\n---\r\n"
+        );
     }
 
     #[test]
@@ -984,16 +1554,31 @@ mod tests {
         assert_eq!(parse_input("number", "ba"), None);
         assert_eq!(parse_input("number", ""), Some(Value::Null));
         assert_eq!(parse_input("date", "2027-02-30x"), None);
-        assert_eq!(parse_input("date", "2027-02-03"), Some(Value::Date("2027-02-03".into())));
+        assert_eq!(
+            parse_input("date", "2027-02-03"),
+            Some(Value::Date("2027-02-03".into()))
+        );
         assert_eq!(parse_input("text", "42"), Some(Value::Text("42".into())));
-        assert_eq!(parse_input("list", "a, b,,c"), Some(Value::List(vec!["a".into(), "b".into(), "c".into()])));
+        assert_eq!(
+            parse_input("list", "a, b,,c"),
+            Some(Value::List(vec!["a".into(), "b".into(), "c".into()]))
+        );
         assert_eq!(parse_input("null", "false"), Some(Value::Bool(false)));
         assert_eq!(parse_input("null", "{x"), Some(Value::Text("{x".into())));
         assert_eq!(parse_input("raw", "x"), None);
         // A text that looks like a number is written quoted, and reads back as text.
         let out = set_field("# T\n", "code", &Value::Text("007".into())).unwrap();
-        assert_eq!(parse(&out, "f").frontmatter.get("code"), Some(&Value::Text("007".into())));
-        assert!(is_key("trạng thái") && !is_key("a: b") && !is_key("") && !is_key("-x") && !is_key(" a"));
+        assert_eq!(
+            parse(&out, "f").frontmatter.get("code"),
+            Some(&Value::Text("007".into()))
+        );
+        assert!(
+            is_key("trạng thái")
+                && !is_key("a: b")
+                && !is_key("")
+                && !is_key("-x")
+                && !is_key(" a")
+        );
     }
 
     #[test]
@@ -1015,8 +1600,14 @@ mod tests {
     #[test]
     fn renames_a_key_and_keeps_its_value() {
         let src = "---\nstatus: doing # now\ntags:\n  - a\n---\nbody status: x\n";
-        assert_eq!(rename_field(src, "status", "state").unwrap(), src.replacen("status:", "state:", 1));
-        assert_eq!(rename_field(src, "tags", "labels").unwrap(), src.replace("tags:", "labels:"));
+        assert_eq!(
+            rename_field(src, "status", "state").unwrap(),
+            src.replacen("status:", "state:", 1)
+        );
+        assert_eq!(
+            rename_field(src, "tags", "labels").unwrap(),
+            src.replace("tags:", "labels:")
+        );
         assert!(rename_field(src, "status", "tags").is_err());
         assert!(rename_field(src, "missing", "x").is_err());
         assert!(rename_field("# no fm\n", "a", "b").is_err());
@@ -1024,25 +1615,74 @@ mod tests {
 
     #[test]
     fn reads_priority_and_reminders_and_moves_a_reminder() {
-        let n = parse("- [ ] call ⏫ ⏰ 2027-01-02 14:30\n- [ ] pay 🔽 ⏰ 2027-01-03\n- [ ] plain\n", "x");
-        let got: Vec<_> = n.tasks.iter().map(|t| (t.priority, t.remind.clone())).collect();
+        let n = parse(
+            "- [ ] call ⏫ ⏰ 2027-01-02 14:30\n- [ ] pay 🔽 ⏰ 2027-01-03\n- [ ] plain\n",
+            "x",
+        );
+        let got: Vec<_> = n
+            .tasks
+            .iter()
+            .map(|t| (t.priority, t.remind.clone()))
+            .collect();
         assert_eq!(
             got,
-            [(Some(2), Some("2027-01-02 14:30".into())), (Some(4), Some("2027-01-03 09:00".into())), (None, None)]
+            [
+                (Some(2), Some("2027-01-02 14:30".into())),
+                (Some(4), Some("2027-01-03 09:00".into())),
+                (None, None)
+            ]
         );
         let src = "a\n- [ ] call ⏰ 2027-01-02 14:30 #work\n";
-        assert_eq!(set_task_remind(src, 1, Some("2027-01-05 08:00")).unwrap(), "a\n- [ ] call #work ⏰ 2027-01-05 08:00\n");
-        assert_eq!(set_task_remind(src, 1, None).unwrap(), "a\n- [ ] call #work\n");
-        assert_eq!(set_task_remind("- [ ] x\r\n", 0, Some("2027-01-01 09:00")).unwrap(), "- [ ] x ⏰ 2027-01-01 09:00\r\n");
+        assert_eq!(
+            set_task_remind(src, 1, Some("2027-01-05 08:00")).unwrap(),
+            "a\n- [ ] call #work ⏰ 2027-01-05 08:00\n"
+        );
+        assert_eq!(
+            set_task_remind(src, 1, None).unwrap(),
+            "a\n- [ ] call #work\n"
+        );
+        assert_eq!(
+            set_task_remind("- [ ] x\r\n", 0, Some("2027-01-01 09:00")).unwrap(),
+            "- [ ] x ⏰ 2027-01-01 09:00\r\n"
+        );
         assert!(set_task_remind(src, 0, None).is_none());
     }
 
     #[test]
     fn text_properties_that_are_links() {
-        assert_eq!(link_of("https://corvi.dev/a?b=1").as_deref(), Some("https://corvi.dev/a?b=1"));
-        assert_eq!(link_of("an@corvi.dev").as_deref(), Some("mailto:an@corvi.dev"));
-        assert_eq!(link_of("+84 (28) 3822-1234").as_deref(), Some("tel:+842838221234"));
-        for no in ["doing", "a@b", "@x.y", "an @x.y", "123", "12-2027", "https://a b", "1+2345678"] {
+        assert_eq!(
+            link_of("https://corvi.dev/a?b=1").as_deref(),
+            Some("https://corvi.dev/a?b=1")
+        );
+        assert_eq!(
+            link_of("an@corvi.dev").as_deref(),
+            Some("mailto:an@corvi.dev")
+        );
+        assert_eq!(
+            link_of("+84 (28) 3822-1234").as_deref(),
+            Some("tel:+842838221234")
+        );
+        assert_eq!(
+            link_of("[[Báo cáo.pdf|bản in]]").as_deref(),
+            Some("vault:Báo cáo.pdf")
+        );
+        assert_eq!(link_of("[[Dự án]]").as_deref(), Some("vault:Dự án"));
+        assert_eq!(
+            link_of("attachments/ảnh 1.PNG").as_deref(),
+            Some("vault:attachments/ảnh 1.PNG")
+        );
+        for no in [
+            "doing",
+            "a@b",
+            "@x.y",
+            "an @x.y",
+            "123",
+            "12-2027",
+            "https://a b",
+            "1+2345678",
+            "v1.2",
+            "corvi.dev",
+        ] {
             assert_eq!(link_of(no), None, "{no}");
         }
     }

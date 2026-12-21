@@ -11,14 +11,16 @@ use crate::{
     vault::Vault,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5; // 5: empty checkboxes are no longer tasks
 
 pub type Result<T> = rusqlite::Result<T>;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct NoteRow {
     pub path: String,
     pub title: String,
+    /// The frontmatter's `icon` (an emoji or a short text), in [`Index::notes`].
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +88,9 @@ fn path_key(path: &str) -> String {
 
 /// Joins a relative link onto the folder of `from`, resolving `.` and `..`.
 fn join_rel(from: &str, target: &str) -> Option<String> {
-    let mut parts: Vec<&str> = from.rsplit_once('/').map_or(vec![], |(d, _)| d.split('/').collect());
+    let mut parts: Vec<&str> = from
+        .rsplit_once('/')
+        .map_or(vec![], |(d, _)| d.split('/').collect());
     for seg in target.split('/') {
         match seg {
             "" | "." => {}
@@ -163,17 +167,32 @@ impl Index {
     /// callers that share the index release it between calls, so a save
     /// never waits for a whole vault to be indexed. Call again while
     /// `remaining > 0`.
-    pub fn sync_some(&mut self, vault: &Vault, limit: usize, mut progress: impl FnMut(usize, usize)) -> Result<SyncStats> {
+    pub fn sync_some(
+        &mut self,
+        vault: &Vault,
+        limit: usize,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<SyncStats> {
         let files = vault.list();
         let known: HashMap<String, (i64, i64)> = {
             let mut st = self.db.prepare("SELECT path, mtime_ns, len FROM notes")?;
-            st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?.collect::<Result<_>>()?
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?
+                .collect::<Result<_>>()?
         };
-        let mut stats = SyncStats { scanned: files.len(), ..SyncStats::default() };
-        let changed: Vec<_> =
-            files.iter().filter(|f| known.get(&f.path) != Some(&(f.mtime_ns, f.len as i64))).collect();
-        let present: std::collections::HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        let gone: Vec<&String> = known.keys().filter(|p| !present.contains(p.as_str())).collect();
+        let mut stats = SyncStats {
+            scanned: files.len(),
+            ..SyncStats::default()
+        };
+        let changed: Vec<_> = files
+            .iter()
+            .filter(|f| known.get(&f.path) != Some(&(f.mtime_ns, f.len as i64)))
+            .collect();
+        let present: std::collections::HashSet<&str> =
+            files.iter().map(|f| f.path.as_str()).collect();
+        let gone: Vec<&String> = known
+            .keys()
+            .filter(|p| !present.contains(p.as_str()))
+            .collect();
         stats.remaining = changed.len().saturating_sub(limit);
         let changed = &changed[..changed.len().min(limit)];
         let total = changed.len();
@@ -229,22 +248,44 @@ impl Index {
     }
 
     pub fn count(&self) -> Result<usize> {
-        self.db.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+        self.db
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
     }
 
     /// All notes by path.
     pub fn notes(&self) -> Result<Vec<NoteRow>> {
-        let mut st = self.db.prepare_cached("SELECT path, title FROM notes ORDER BY path")?;
-        st.query_map([], |r| Ok(NoteRow { path: r.get(0)?, title: r.get(1)? }))?.collect()
+        let mut st = self
+            .db
+            .prepare_cached(
+                "SELECT path, title, (SELECT value FROM properties p WHERE p.note = notes.id AND p.key = 'icon' LIMIT 1)
+                 FROM notes ORDER BY path",
+            )?;
+        st.query_map([], |r| {
+            Ok(NoteRow {
+                path: r.get(0)?,
+                title: r.get(1)?,
+                icon: r.get::<_, Option<String>>(2)?.filter(|i| !i.trim().is_empty()),
+            })
+        })?
+        .collect()
     }
 
     pub fn title(&self, rel: &str) -> Option<String> {
-        self.db.query_row("SELECT title FROM notes WHERE path = ?", [rel], |r| r.get(0)).optional().ok().flatten()
+        self.db
+            .query_row("SELECT title FROM notes WHERE path = ?", [rel], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn yaml_error(&self, rel: &str) -> Option<String> {
         self.db
-            .query_row("SELECT yaml_error FROM notes WHERE path = ?", [rel], |r| r.get(0))
+            .query_row("SELECT yaml_error FROM notes WHERE path = ?", [rel], |r| {
+                r.get(0)
+            })
             .optional()
             .ok()
             .flatten()
@@ -256,8 +297,18 @@ impl Index {
     pub fn switch(&self, query: &str, limit: usize) -> Result<Vec<NoteRow>> {
         let q = fold(query.trim());
         if q.is_empty() {
-            let mut st = self.db.prepare_cached("SELECT path, title FROM notes ORDER BY mtime_ns DESC LIMIT ?")?;
-            return st.query_map([limit as i64], |r| Ok(NoteRow { path: r.get(0)?, title: r.get(1)? }))?.collect();
+            let mut st = self
+                .db
+                .prepare_cached("SELECT path, title FROM notes ORDER BY mtime_ns DESC LIMIT ?")?;
+            return st
+                .query_map([limit as i64], |r| {
+                    Ok(NoteRow {
+                        path: r.get(0)?,
+                        title: r.get(1)?,
+                        icon: None,
+                    })
+                })?
+                .collect();
         }
         let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
         let mut st = self.db.prepare_cached(
@@ -266,15 +317,46 @@ impl Index {
                       length(path), path LIMIT ?4",
         )?;
         let prefix = format!("{}%", q.replace('%', "\\%").replace('_', "\\_"));
-        st.query_map(params![like, q, prefix, limit as i64], |r| Ok(NoteRow { path: r.get(0)?, title: r.get(1)? }))?
-            .collect()
+        st.query_map(params![like, q, prefix, limit as i64], |r| {
+            Ok(NoteRow {
+                path: r.get(0)?,
+                title: r.get(1)?,
+                icon: None,
+            })
+        })?
+        .collect()
     }
 
     /// Full-text search. Plain words must all match (as prefixes), accents
     /// optional. Also: `"a phrase"`, `-word`, `a OR b`, `path:Folder`,
     /// `tag:name`, `title:word`. Matches that keep the query's accents rank first.
     pub fn search(&self, vault: &Vault, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        self.search_until(vault, query, limit, &|| false)
+    }
+
+    /// [`Index::search`], also with `/regex/` (case aside; read literally
+    /// when it does not compile) and `task:word` (notes with a task holding
+    /// the word, the task as snippet). Stops early, with what it found,
+    /// once `cancelled()` (a newer query was typed).
+    pub fn search_until(
+        &self,
+        vault: &Vault,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Hit>> {
         let q = parse_query(query);
+        let re = q.regex.as_ref().map(|r| {
+            regex::RegexBuilder::new(r)
+                .case_insensitive(true)
+                .build()
+                .unwrap_or_else(|_| {
+                    regex::RegexBuilder::new(&regex::escape(r))
+                        .case_insensitive(true)
+                        .build()
+                        .unwrap()
+                })
+        });
         let mut sql = String::from("SELECT n.path, n.title FROM notes n");
         let mut args: Vec<String> = Vec::new();
         let mut clauses = Vec::new();
@@ -292,37 +374,97 @@ impl Index {
             args.push(t.clone());
             args.push(format!("{t}/%"));
         }
-        if clauses.is_empty() {
+        if !q.tasks.is_empty() {
+            clauses.push("EXISTS (SELECT 1 FROM tasks k WHERE k.note = n.id)".into());
+        }
+        if clauses.is_empty() && re.is_none() {
             return Ok(Vec::new());
+        }
+        if clauses.is_empty() {
+            clauses.push("1".into());
         }
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
-        sql.push_str(if q.fts.is_some() { " ORDER BY bm25(fts, 8.0, 1.0) LIMIT 100" } else { " ORDER BY n.path LIMIT 100" });
+        // A regex or task filter reads every candidate, so none is cut here.
+        let cap = if re.is_some() || !q.tasks.is_empty() {
+            ""
+        } else {
+            " LIMIT 100"
+        };
+        sql.push_str(if q.fts.is_some() {
+            " ORDER BY bm25(fts, 8.0, 1.0)"
+        } else {
+            " ORDER BY n.path"
+        });
+        sql.push_str(cap);
         let mut st = self.db.prepare(&sql)?;
-        let rows: Vec<(String, String)> =
-            st.query_map(rusqlite::params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
+        let rows: Vec<(String, String)> = st
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_>>()?;
 
         let accented = query.to_lowercase();
-        let accent_words: Vec<&str> =
-            accented.split_whitespace().filter(|w| !w.contains(':') && !w.starts_with('-') && fold(w) != *w).collect();
-        let mut hits: Vec<(i32, usize, Hit)> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(rank, (path, title))| {
-                let body = vault.read(&path).map(|d| d.text).unwrap_or_default();
+        let accent_words: Vec<&str> = accented
+            .split_whitespace()
+            .filter(|w| !w.contains(':') && !w.starts_with('-') && fold(w) != *w)
+            .collect();
+        let mut task_text = self.db.prepare_cached(
+            "SELECT k.text FROM tasks k JOIN notes n ON n.id = k.note WHERE n.path = ? ORDER BY k.line",
+        )?;
+        let mut hits: Vec<(i32, usize, Hit)> = Vec::new();
+        for (rank, (path, title)) in rows.into_iter().enumerate() {
+            if cancelled() || hits.len() >= limit && (re.is_some() || !q.tasks.is_empty()) {
+                break;
+            }
+            let body = vault.read(&path).map(|d| d.text).unwrap_or_default();
+            let special = if let Some(re) = &re {
+                let Some(m) = re.find(&body) else { continue };
+                Some(around(&body, m.range()))
+            } else {
+                None
+            };
+            let special = if q.tasks.is_empty() {
+                special
+            } else {
+                let texts: Vec<String> = task_text
+                    .query_map([&path], |r| r.get(0))?
+                    .collect::<Result<_>>()?;
+                let Some(t) = texts.into_iter().find(|t| {
+                    let f = fold(t);
+                    q.tasks.iter().all(|w| f.contains(w.as_str()))
+                }) else {
+                    continue;
+                };
+                Some(snippet(&t, &q.tasks))
+            };
+            hits.push({
                 let lower_title = title.to_lowercase();
                 let mut bonus = 0;
                 if !accent_words.is_empty() {
                     let lower = body.to_lowercase();
-                    bonus += accent_words.iter().filter(|w| lower.contains(*w) || lower_title.contains(*w)).count() as i32 * 2;
+                    bonus += accent_words
+                        .iter()
+                        .filter(|w| lower.contains(*w) || lower_title.contains(*w))
+                        .count() as i32
+                        * 2;
                 }
                 if fold(&title) == fold(&q.terms.join(" ")) {
                     bonus += 10;
                 }
-                let (snippet, marks) = snippet(&body, &q.terms);
-                (bonus, rank, Hit { path, title, snippet, marks })
-            })
-            .collect();
+                let (snippet, marks) = special.unwrap_or_else(|| snippet(&body, &q.terms));
+                (
+                    bonus,
+                    rank,
+                    Hit {
+                        path,
+                        title,
+                        snippet,
+                        marks,
+                    },
+                )
+            });
+        }
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         Ok(hits.into_iter().take(limit).map(|h| h.2).collect())
     }
@@ -354,11 +496,17 @@ impl Index {
             });
         }
         let key = fold(target);
-        let found = paths("SELECT path FROM notes WHERE stem_key = ? ORDER BY path", &key)?;
+        let found = paths(
+            "SELECT path FROM notes WHERE stem_key = ? ORDER BY path",
+            &key,
+        )?;
         Ok(match found.len() {
             1 => Resolved::One(found[0].clone()),
             0 => {
-                let found = paths("SELECT DISTINCT n.path FROM aliases a JOIN notes n ON n.id = a.note WHERE a.key = ?", &key)?;
+                let found = paths(
+                    "SELECT DISTINCT n.path FROM aliases a JOIN notes n ON n.id = a.note WHERE a.key = ?",
+                    &key,
+                )?;
                 match found.len() {
                     0 => Resolved::Missing,
                     1 => Resolved::One(found[0].clone()),
@@ -367,6 +515,107 @@ impl Index {
             }
             _ => Resolved::Ambiguous(found),
         })
+    }
+
+    /// Lines in other notes that name `rel` (its title, file name or an
+    /// alias, accents aside, as whole words) without linking to it.
+    pub fn unlinked_mentions(
+        &self,
+        vault: &Vault,
+        rel: &str,
+        limit: usize,
+    ) -> Result<Vec<LinkRow>> {
+        let names = self.mention_names(rel)?;
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let linked: Vec<String> = self.backlinks(rel)?.into_iter().map(|b| b.src).collect();
+        let fts = names
+            .iter()
+            .map(|n| format!("\"{}\"", words(n).collect::<Vec<_>>().join(" ")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut st = self.db.prepare_cached(
+            "SELECT n.path, n.title FROM fts JOIN notes n ON n.id = fts.rowid WHERE fts MATCH ? ORDER BY n.path LIMIT 200",
+        )?;
+        let rows: Vec<(String, String)> = st
+            .query_map([fts], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        let mut out = Vec::new();
+        for (path, title) in rows {
+            if path == rel || linked.contains(&path) {
+                continue;
+            }
+            let body = vault.read(&path).map(|d| d.text).unwrap_or_default();
+            let skip = crate::md::split_frontmatter(&body).0.lines().count();
+            if let Some((i, line)) = body
+                .lines()
+                .enumerate()
+                .skip(skip)
+                .find(|(_, l)| mention_in(l, &names).is_some())
+            {
+                out.push(LinkRow {
+                    src: path.clone(),
+                    src_title: title.clone(),
+                    line: i + 1,
+                    context: line.trim().to_owned(),
+                });
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Turns the mention of `rel` on line `line` (1-based) of `src` into a
+    /// link: `[[Name]]`, or `[[Name|text as written]]`.
+    pub fn link_mention(
+        &mut self,
+        vault: &Vault,
+        src: &str,
+        line: usize,
+        rel: &str,
+    ) -> std::result::Result<(), String> {
+        let names = self.mention_names(rel).map_err(|e| e.to_string())?;
+        let doc = vault.read(src).map_err(|e| e.to_string())?;
+        let mut lines: Vec<String> = doc.text.split('\n').map(str::to_owned).collect();
+        let l = lines
+            .get_mut(line.wrapping_sub(1))
+            .ok_or("dòng không còn")?;
+        let r = mention_in(l, &names).ok_or("chỗ nhắc đến đã đổi")?;
+        let name = stem(rel);
+        let written = &l[r.clone()];
+        let link = if fold(written) == fold(name) {
+            format!("[[{written}]]")
+        } else {
+            format!("[[{name}|{written}]]")
+        };
+        l.replace_range(r, &link);
+        vault
+            .save(src, &lines.join("\n"), Some(doc.rev))
+            .map_err(|e| e.to_string())?;
+        self.update(vault, src).map_err(|e| e.to_string())
+    }
+
+    /// The folded names a note goes by: file name, title, aliases (3+ chars).
+    fn mention_names(&self, rel: &str) -> Result<Vec<String>> {
+        let mut names: Vec<String> = vec![fold(stem(rel))];
+        if let Some(t) = self.title(rel) {
+            names.push(fold(&t));
+        }
+        let mut st = self.db.prepare_cached(
+            "SELECT a.key FROM aliases a JOIN notes n ON n.id = a.note WHERE n.path = ?",
+        )?;
+        names.extend(
+            st.query_map([rel], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>>>()?,
+        );
+        names.retain(|n| n.chars().count() >= 3);
+        // Longest first, so "dự án lớn" wins over "dự án".
+        names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        names.dedup();
+        Ok(names)
     }
 
     /// Notes linking to `rel` (links that resolve to it, and only to it).
@@ -381,7 +630,15 @@ impl Index {
         )?;
         let rows: Vec<(LinkRow, String)> = st
             .query_map(params![pk, sk, rel], |r| {
-                Ok((LinkRow { src: r.get(0)?, src_title: r.get(1)?, line: r.get::<_, i64>(2)? as usize, context: r.get(3)? }, r.get(4)?))
+                Ok((
+                    LinkRow {
+                        src: r.get(0)?,
+                        src_title: r.get(1)?,
+                        line: r.get::<_, i64>(2)? as usize,
+                        context: r.get(3)?,
+                    },
+                    r.get(4)?,
+                ))
             })?
             .collect::<Result<_>>()?;
         let mut out = Vec::new();
@@ -398,8 +655,12 @@ impl Index {
         let mut st = self.db.prepare_cached(
             "SELECT l.raw_target, l.line FROM links l JOIN notes s ON s.id = l.src WHERE s.path = ? ORDER BY l.line",
         )?;
-        let rows: Vec<(String, i64)> = st.query_map([rel], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
-        rows.into_iter().map(|(t, line)| Ok((t.clone(), line as usize, self.resolve(rel, &t)?))).collect()
+        let rows: Vec<(String, i64)> = st
+            .query_map([rel], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        rows.into_iter()
+            .map(|(t, line)| Ok((t.clone(), line as usize, self.resolve(rel, &t)?)))
+            .collect()
     }
 
     /// Every link that resolves to nothing or to several notes: (from, target, line).
@@ -407,7 +668,9 @@ impl Index {
         let mut st = self.db.prepare(
             "SELECT s.path, l.raw_target, l.line FROM links l JOIN notes s ON s.id = l.src ORDER BY s.path, l.line",
         )?;
-        let rows: Vec<(String, String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?;
+        let rows: Vec<(String, String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_>>()?;
         let mut out = Vec::new();
         for (src, t, line) in rows {
             let r = self.resolve(&src, &t)?;
@@ -419,13 +682,18 @@ impl Index {
     }
 
     pub fn link_count(&self) -> Result<usize> {
-        self.db.query_row("SELECT COUNT(*) FROM links", [], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+        self.db
+            .query_row("SELECT COUNT(*) FROM links", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
     }
 
     /// Tags with how many notes carry them.
     pub fn tags(&self) -> Result<Vec<(String, usize)>> {
-        let mut st = self.db.prepare_cached("SELECT tag, COUNT(DISTINCT note) FROM tags GROUP BY tag ORDER BY lower(tag)")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?.collect()
+        let mut st = self.db.prepare_cached(
+            "SELECT tag, COUNT(DISTINCT note) FROM tags GROUP BY tag ORDER BY lower(tag)",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?
+            .collect()
     }
 
     /// Checkboxes across the vault: open ones only unless `all`.
@@ -450,24 +718,37 @@ impl Index {
     }
 
     pub fn task_count(&self) -> Result<usize> {
-        self.db.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+        self.db
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
     }
 
     /// Notes under `folder` (or all) with their properties: (path, title, [(key, kind, value)]).
-    pub fn records(&self, folder: Option<&str>, tag: Option<&str>) -> Result<Vec<(String, String, Vec<(String, String, String)>)>> {
+    pub fn records(
+        &self,
+        folder: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Vec<(String, String, Vec<(String, String, String)>)>> {
         let mut st = self.db.prepare_cached(
             "SELECT n.id, n.path, n.title FROM notes n
              WHERE (?1 IS NULL OR n.path LIKE ?1 || '/%')
                AND (?2 IS NULL OR EXISTS (SELECT 1 FROM tags t WHERE t.note = n.id AND (t.tag = ?2 OR t.tag LIKE ?2 || '/%')))
              ORDER BY n.path",
         )?;
-        let notes: Vec<(i64, String, String)> =
-            st.query_map(params![folder, tag], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?;
-        let mut props = self.db.prepare_cached("SELECT key, kind, value FROM properties WHERE note = ?")?;
+        let notes: Vec<(i64, String, String)> = st
+            .query_map(params![folder, tag], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<_>>()?;
+        let mut props = self
+            .db
+            .prepare_cached("SELECT key, kind, value FROM properties WHERE note = ?")?;
         notes
             .into_iter()
             .map(|(id, path, title)| {
-                let p = props.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?;
+                let p = props
+                    .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_>>()?;
                 Ok((path, title, p))
             })
             .collect()
@@ -478,7 +759,9 @@ impl Index {
         let mut st = self.db.prepare_cached(
             "SELECT key, kind, COUNT(*) c FROM properties GROUP BY key, kind ORDER BY key, c DESC",
         )?;
-        let rows: Vec<(String, String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?;
+        let rows: Vec<(String, String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_>>()?;
         let mut out: Vec<(String, String, usize)> = Vec::new();
         for (k, kind, c) in rows {
             match out.last_mut() {
@@ -492,9 +775,13 @@ impl Index {
     /// The values `key` holds across the vault, most used first, list items
     /// one by one: the choices of a select.
     pub fn property_values(&self, key: &str) -> Result<Vec<(String, usize)>> {
-        let mut st = self.db.prepare_cached("SELECT kind, value FROM properties WHERE key = ? AND value <> ''")?;
+        let mut st = self
+            .db
+            .prepare_cached("SELECT kind, value FROM properties WHERE key = ? AND value <> ''")?;
         let mut counts: HashMap<String, usize> = HashMap::new();
-        for row in st.query_map([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        for row in st.query_map([key], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
             let (kind, value) = row?;
             if kind == "list" {
                 for v in value.split(", ") {
@@ -558,16 +845,32 @@ impl Index {
 
     /// The edits a rename needs in other notes: (path, new text). Links by
     /// alias and ambiguous links are left alone.
-    pub fn rename_plan(&self, vault: &Vault, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+    pub fn rename_plan(
+        &self,
+        vault: &Vault,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>> {
         let mut edits: HashMap<String, String> = HashMap::new();
         let old_stem = fold(stem(from));
         let new_stem = stem(to).to_owned();
         let new_path = to.strip_suffix(".md").unwrap_or(to).to_owned();
-        let unique_stem = self.resolve(from, &new_stem).map(|r| matches!(r, Resolved::Missing))?;
+        // Missing for a rename; the note itself when merging into it.
+        let unique_stem = self.resolve(from, &new_stem).map(|r| match r {
+            Resolved::Missing => true,
+            Resolved::One(p) => p == to,
+            _ => false,
+        })?;
         for row in self.backlinks(from)? {
-            let Ok(doc) = vault.read(&row.src) else { continue };
+            let Ok(doc) = vault.read(&row.src) else {
+                continue;
+            };
             let text = edits.remove(&row.src).unwrap_or(doc.text);
-            let replacement = if unique_stem { new_stem.clone() } else { new_path.clone() };
+            let replacement = if unique_stem {
+                new_stem.clone()
+            } else {
+                new_path.clone()
+            };
             let out = rewrite_links(&text, row.line, |t| {
                 let bare = t.strip_suffix(".md").unwrap_or(t);
                 // Links by alias keep working after a rename: leave them.
@@ -576,12 +879,81 @@ impl Index {
                 }
                 let r = self.resolve(&row.src, bare).ok();
                 (r == Some(Resolved::One(from.to_owned()))).then(|| {
-                    if t.contains('/') || t.ends_with(".md") { format!("{new_path}.md") } else { replacement.clone() }
+                    if t.contains('/') || t.ends_with(".md") {
+                        format!("{new_path}.md")
+                    } else {
+                        replacement.clone()
+                    }
                 })
             });
             edits.insert(row.src.clone(), out);
         }
         let mut edits: Vec<_> = edits.into_iter().collect();
+        edits.sort();
+        Ok(edits)
+    }
+}
+
+/// Points `[[from#heading]]` links at `to` instead (its stem, an alias
+/// kept): (path, new text) for each note that changes. Markdown links
+/// with anchors are left alone.
+impl Index {
+    pub fn anchor_plan(
+        &self,
+        vault: &Vault,
+        from: &str,
+        heading: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let want = fold(heading);
+        let to_stem = stem(to).to_owned();
+        let mut edits: Vec<(String, String)> = Vec::new();
+        for row in self.backlinks(from)? {
+            let at = edits.iter().position(|(p, _)| *p == row.src);
+            let text = match at {
+                Some(i) => edits.remove(i).1,
+                None => match vault.read(&row.src) {
+                    Ok(d) => d.text,
+                    Err(_) => continue,
+                },
+            };
+            let mut out = String::with_capacity(text.len());
+            for (i, l) in text.split_inclusive('\n').enumerate() {
+                if i != row.line {
+                    out.push_str(l);
+                    continue;
+                }
+                let mut rest = l;
+                while let Some(w) = rest.find("[[") {
+                    let Some(end) = rest[w + 2..].find("]]") else {
+                        break;
+                    };
+                    let inner = &rest[w + 2..w + 2 + end];
+                    let (target, tail) = inner.split_once('#').unwrap_or((inner, ""));
+                    let (anchor, alias) = tail.split_once('|').unwrap_or((tail, ""));
+                    out.push_str(&rest[..w + 2]);
+                    let ours = fold(anchor.trim()) == want
+                        && self.resolve(&row.src, target.trim()).ok()
+                            == Some(Resolved::One(from.to_owned()));
+                    if ours {
+                        out.push_str(&to_stem);
+                        if !alias.is_empty() {
+                            out.push('|');
+                            out.push_str(alias);
+                        }
+                    } else {
+                        out.push_str(inner);
+                    }
+                    out.push_str("]]");
+                    rest = &rest[w + 2 + end + 2..];
+                }
+                out.push_str(rest);
+            }
+            if out != text || at.is_some() {
+                edits.push((row.src.clone(), out));
+            }
+        }
+        edits.retain(|(p, t)| vault.read(p).map_or(true, |d| d.text != *t));
         edits.sort();
         Ok(edits)
     }
@@ -601,7 +973,9 @@ fn rewrite_links(text: &str, line: usize, mut map: impl FnMut(&str) -> Option<St
             let mdl = rest.find("](");
             match (wiki, mdl) {
                 (Some(w), m) if m.is_none_or(|m| w < m) => {
-                    let Some(end) = rest[w + 2..].find("]]") else { break };
+                    let Some(end) = rest[w + 2..].find("]]") else {
+                        break;
+                    };
                     let inner = &rest[w + 2..w + 2 + end];
                     let cut = inner.find(['#', '|']).unwrap_or(inner.len());
                     out.push_str(&rest[..w + 2]);
@@ -616,11 +990,16 @@ fn rewrite_links(text: &str, line: usize, mut map: impl FnMut(&str) -> Option<St
                     rest = &rest[w + 2 + end + 2..];
                 }
                 (_, Some(m)) => {
-                    let Some(end) = rest[m + 2..].find(')') else { break };
+                    let Some(end) = rest[m + 2..].find(')') else {
+                        break;
+                    };
                     let dest = &rest[m + 2..m + 2 + end];
                     let cut = dest.find('#').unwrap_or(dest.len());
                     out.push_str(&rest[..m + 2]);
-                    match (!dest.contains("://")).then(|| map(&dest[..cut].replace("%20", " "))).flatten() {
+                    match (!dest.contains("://"))
+                        .then(|| map(&dest[..cut].replace("%20", " ")))
+                        .flatten()
+                    {
                         Some(new) => {
                             out.push_str(&new.replace(' ', "%20"));
                             out.push_str(&dest[cut..]);
@@ -661,21 +1040,35 @@ fn put(tx: &rusqlite::Transaction, rel: &str, text: &str, mtime_ns: i64, len: i6
         note.frontmatter.error
     ])?;
     let id = tx.last_insert_rowid();
-    let body = note.frontmatter.range.as_ref().map_or(text, |r| &text[r.end..]);
-    tx.prepare_cached("INSERT INTO fts(rowid, title, body) VALUES (?, ?, ?)")?.execute(params![
-        id,
-        fold(&note.title),
-        fold(body)
-    ])?;
+    let body = note
+        .frontmatter
+        .range
+        .as_ref()
+        .map_or(text, |r| &text[r.end..]);
+    tx.prepare_cached("INSERT INTO fts(rowid, title, body) VALUES (?, ?, ?)")?
+        .execute(params![id, fold(&note.title), fold(body)])?;
     let mut ins = tx.prepare_cached(
         "INSERT INTO links(src, raw_target, target_key, rel_key, anchor, embed, line, context) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     for l in &note.links {
         let t = nfc(&l.target);
         let bare = t.strip_suffix(".md").unwrap_or(&t);
-        let rel_key = bare.contains('/').then(|| join_rel(rel, bare)).flatten().map(|p| fold(&p));
+        let rel_key = bare
+            .contains('/')
+            .then(|| join_rel(rel, bare))
+            .flatten()
+            .map(|p| fold(&p));
         let context: String = l.context.chars().take(200).collect();
-        ins.execute(params![id, t, fold(bare), rel_key, l.anchor, l.embed, l.line as i64, context])?;
+        ins.execute(params![
+            id,
+            t,
+            fold(bare),
+            rel_key,
+            l.anchor,
+            l.embed,
+            l.line as i64,
+            context
+        ])?;
     }
     let mut ins = tx.prepare_cached("INSERT INTO tags(note, tag) VALUES (?, ?)")?;
     for t in &note.tags {
@@ -683,9 +1076,18 @@ fn put(tx: &rusqlite::Transaction, rel: &str, text: &str, mtime_ns: i64, len: i6
     }
     let mut ins = tx.prepare_cached("INSERT INTO tasks(note, line, done, text, due, priority, remind) VALUES (?, ?, ?, ?, ?, ?, ?)")?;
     for t in &note.tasks {
-        ins.execute(params![id, t.line as i64, t.done, t.text, t.due, t.priority, t.remind])?;
+        ins.execute(params![
+            id,
+            t.line as i64,
+            t.done,
+            t.text,
+            t.due,
+            t.priority,
+            t.remind
+        ])?;
     }
-    let mut ins = tx.prepare_cached("INSERT INTO properties(note, key, kind, value) VALUES (?, ?, ?, ?)")?;
+    let mut ins =
+        tx.prepare_cached("INSERT INTO properties(note, key, kind, value) VALUES (?, ?, ?, ?)")?;
     for (k, v) in &note.frontmatter.fields {
         ins.execute(params![id, k, v.kind(), v.display()])?;
         if k == "aliases" || k == "alias" {
@@ -695,7 +1097,8 @@ fn put(tx: &rusqlite::Transaction, rel: &str, text: &str, mtime_ns: i64, len: i6
                 _ => vec![],
             };
             for a in list {
-                tx.prepare_cached("INSERT INTO aliases(note, key, alias) VALUES (?, ?, ?)")?.execute(params![id, fold(&a), a])?;
+                tx.prepare_cached("INSERT INTO aliases(note, key, alias) VALUES (?, ?, ?)")?
+                    .execute(params![id, fold(&a), a])?;
             }
         }
     }
@@ -703,7 +1106,10 @@ fn put(tx: &rusqlite::Transaction, rel: &str, text: &str, mtime_ns: i64, len: i6
 }
 
 fn delete(tx: &rusqlite::Transaction, rel: &str) -> Result<()> {
-    let Some(id): Option<i64> = tx.query_row("SELECT id FROM notes WHERE path = ?", [rel], |r| r.get(0)).optional()? else {
+    let Some(id): Option<i64> = tx
+        .query_row("SELECT id FROM notes WHERE path = ?", [rel], |r| r.get(0))
+        .optional()?
+    else {
         return Ok(());
     };
     for sql in [
@@ -727,6 +1133,46 @@ struct Query {
     terms: Vec<String>,
     paths: Vec<String>,
     tags: Vec<String>,
+    /// `/pattern/`.
+    regex: Option<String>,
+    /// `task:word`, folded.
+    tasks: Vec<String>,
+}
+
+/// Where in `line` (bytes) one of `names` (folded) stands as whole words,
+/// outside headings and lines that already link.
+fn mention_in(line: &str, names: &[String]) -> Option<Range<usize>> {
+    if line.trim_start().starts_with('#') || line.contains("[[") || line.contains("](") {
+        return None;
+    }
+    let (f, map) = fold_with_map(line);
+    names.iter().find_map(|n| {
+        f.match_indices(n.as_str()).find_map(|(at, m)| {
+            let before = f[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let after = f[at + m.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+            (before && after).then(|| map[at]..map[at + m.len()])
+        })
+    })
+}
+
+/// About 160 bytes of `body` around `m`, with `m` marked.
+fn around(body: &str, m: Range<usize>) -> (String, Vec<Range<usize>>) {
+    let mut start = m.start.saturating_sub(60);
+    while !body.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (m.end + 100).min(body.len());
+    while !body.is_char_boundary(end) {
+        end += 1;
+    }
+    let s = body[start..end].replace('\n', " ");
+    (s, vec![m.start - start..m.end - start])
 }
 
 fn parse_query(q: &str) -> Query {
@@ -762,12 +1208,27 @@ fn parse_query(q: &str) -> Query {
             pending_or = !parts.is_empty();
             continue;
         }
+        if let Some(r) = tok
+            .strip_prefix('/')
+            .and_then(|t| t.strip_suffix('/'))
+            .filter(|r| !r.is_empty())
+        {
+            out.regex = Some(r.to_owned());
+            continue;
+        }
+        if let Some(t) = tok.strip_prefix("task:").filter(|t| !t.is_empty()) {
+            out.tasks
+                .extend(words(&fold(t.trim_matches('"'))).map(str::to_owned));
+            continue;
+        }
         let (neg, tok) = match tok.strip_prefix('-') {
             Some(t) if !t.is_empty() => (true, t.to_owned()),
             _ => (false, tok),
         };
         let (field, value) = match tok.split_once(':') {
-            Some((f, v)) if ["path", "tag", "title", "file"].contains(&f) && !v.is_empty() => (Some(f), v.to_owned()),
+            Some((f, v)) if ["path", "tag", "title", "file"].contains(&f) && !v.is_empty() => {
+                (Some(f), v.to_owned())
+            }
             _ => (None, tok.clone()),
         };
         let value = value.trim_matches('"');
@@ -783,9 +1244,16 @@ fn parse_query(q: &str) -> Query {
                 let expr = if tok.starts_with('"') || (field.is_none() && tok.contains('"')) {
                     format!("\"{}\"", ws.join(" "))
                 } else {
-                    ws.iter().map(|w| format!("\"{w}\"*")).collect::<Vec<_>>().join(" ")
+                    ws.iter()
+                        .map(|w| format!("\"{w}\"*"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 };
-                let expr = if field == Some("title") { format!("title : ({expr})") } else { expr };
+                let expr = if field == Some("title") {
+                    format!("title : ({expr})")
+                } else {
+                    expr
+                };
                 if neg {
                     negatives.push(expr);
                 } else {
@@ -813,7 +1281,10 @@ fn parse_query(q: &str) -> Query {
 
 /// A window of the body around the first match, with the matched words marked.
 fn snippet(body: &str, terms: &[String]) -> (String, Vec<Range<usize>>) {
-    let body = body.strip_prefix("---").and_then(|b| b.find("\n---").map(|e| &b[e + 4..])).unwrap_or(body);
+    let body = body
+        .strip_prefix("---")
+        .and_then(|b| b.find("\n---").map(|e| &b[e + 4..]))
+        .unwrap_or(body);
     let (folded, map) = fold_with_map(body);
     let first = terms.iter().filter_map(|t| folded.find(t.as_str())).min();
     let Some(at) = first else {
@@ -849,7 +1320,13 @@ fn snippet(body: &str, terms: &[String]) -> (String, Vec<Range<usize>>) {
     let prefix = if start > 0 { "…" } else { "" };
     let shift = prefix.len();
     let text = format!("{prefix}{}", window.replace('\n', " "));
-    (text, marks.into_iter().map(|r| r.start + shift..r.end + shift).collect())
+    (
+        text,
+        marks
+            .into_iter()
+            .map(|r| r.start + shift..r.end + shift)
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -858,16 +1335,30 @@ mod tests {
     use crate::vault::Vault;
 
     fn vault(name: &str) -> Vault {
-        let dir = std::env::temp_dir().join(format!("corvi-idx-{name}-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "corvi-idx-{name}-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        ));
         Vault::open(dir).unwrap()
     }
 
     fn seeded(name: &str) -> (Vault, Index) {
         let v = vault(name);
         v.save("Dự án.md", "---\naliases: [Project]\nstatus: doing\n---\n# Dự án\nTiếng Việt đẹp\n- [ ] việc một 📅 2027-01-02\n", None).unwrap();
-        v.save("Ideas/Ý tưởng.md", "# Ý tưởng\nXem [[Dự án#Mục tiêu]] và [[Project]] #idea\n- [x] xong\n", None).unwrap();
+        v.save(
+            "Ideas/Ý tưởng.md",
+            "# Ý tưởng\nXem [[Dự án#Mục tiêu]] và [[Project]] #idea\n- [x] xong\n",
+            None,
+        )
+        .unwrap();
         v.save("Ideas/Trùng.md", "# A\n", None).unwrap();
-        v.save("Other/Trùng.md", "# B\nLink [[Trùng]] và [rel](../Ideas/Ý%20tưởng.md) và [[Ideas/Trùng]]\n", None).unwrap();
+        v.save(
+            "Other/Trùng.md",
+            "# B\nLink [[Trùng]] và [rel](../Ideas/Ý%20tưởng.md) và [[Ideas/Trùng]]\n",
+            None,
+        )
+        .unwrap();
         let mut idx = Index::open_in_memory().unwrap();
         idx.sync(&v, |_, _| {}).unwrap();
         (v, idx)
@@ -878,27 +1369,151 @@ mod tests {
         let (v, idx) = seeded("search");
         for q in ["tieng viet", "Tiếng Việt", "TIENG", "dep"] {
             let hits = idx.search(&v, q, 10).unwrap();
-            assert_eq!(hits.first().map(|h| h.path.as_str()), Some("Dự án.md"), "{q}");
+            assert_eq!(
+                hits.first().map(|h| h.path.as_str()),
+                Some("Dự án.md"),
+                "{q}"
+            );
         }
         let h = &idx.search(&v, "viet", 10).unwrap()[0];
         let marked: Vec<&str> = h.marks.iter().map(|r| &h.snippet[r.clone()]).collect();
         assert_eq!(marked, ["Việt"]);
-        assert!(idx.search(&v, "tag:idea", 10).unwrap().iter().all(|h| h.path == "Ideas/Ý tưởng.md"));
+        assert!(
+            idx.search(&v, "tag:idea", 10)
+                .unwrap()
+                .iter()
+                .all(|h| h.path == "Ideas/Ý tưởng.md")
+        );
         assert_eq!(idx.search(&v, "path:Other", 10).unwrap().len(), 1);
         assert!(idx.search(&v, "viet -dep", 10).unwrap().is_empty());
         assert_eq!(idx.search(&v, "xem OR link", 10).unwrap().len(), 2);
     }
 
     #[test]
+    fn regex_and_task_searches_and_cancel() {
+        let (v, idx) = seeded("regex");
+        let hits = idx.search(&v, r"/việ?t\s+đẹp/", 10).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            ["Dự án.md"]
+        );
+        assert_eq!(&hits[0].snippet[hits[0].marks[0].clone()], "Việt đẹp");
+        // A pattern that does not compile is read literally.
+        assert!(
+            idx.search(&v, "/[[/", 10)
+                .unwrap()
+                .iter()
+                .all(|h| h.path == "Ideas/Ý tưởng.md" || h.path == "Other/Trùng.md")
+        );
+        let hits = idx.search(&v, "task:viec", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("việc một"), "{}", hits[0].snippet);
+        assert!(idx.search(&v, "task:khong-co", 10).unwrap().is_empty());
+        assert!(
+            idx.search_until(&v, "/./", 10, &|| true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn links_to_a_heading_and_a_merge_follow_the_moved_text() {
+        let (v, mut idx) = seeded("anchors");
+        v.save("Gốc.md", "# Gốc\n\n## Mục\n\nx\n", None).unwrap();
+        v.save("Đích.md", "# Đích\n", None).unwrap();
+        v.save(
+            "Trỏ.md",
+            "Xem [[Gốc#Mục]] và [[Gốc#mục|đây]], [[Gốc#Khác]], [[Gốc]].\n",
+            None,
+        )
+        .unwrap();
+        idx.sync(&v, |_, _| {}).unwrap();
+        let plan = idx.anchor_plan(&v, "Gốc.md", "Mục", "Mới.md").unwrap();
+        assert_eq!(
+            plan,
+            [(
+                "Trỏ.md".to_owned(),
+                "Xem [[Mới]] và [[Mới|đây]], [[Gốc#Khác]], [[Gốc]].\n".to_owned()
+            )]
+        );
+        // Merging Gốc into Đích: links to Gốc go to Đích, anchors kept.
+        let plan = idx.rename_plan(&v, "Gốc.md", "Đích.md").unwrap();
+        assert_eq!(plan[0].1, "Xem [[Đích#Mục]] và [[Đích#mục|đây]], [[Đích#Khác]], [[Đích]].\n");
+    }
+
+    #[test]
+    fn unlinked_mentions_skip_linked_notes() {
+        let (v, mut idx) = seeded("mentions");
+        v.save(
+            "Nhật ký.md",
+            "# Nhật ký
+Hôm nay làm dự án tiếp.
+project mới
+",
+            None,
+        )
+        .unwrap();
+        idx.update(&v, "Nhật ký.md").unwrap();
+        let m = idx.unlinked_mentions(&v, "Dự án.md", 10).unwrap();
+        assert_eq!(
+            m.iter()
+                .map(|r| (r.src.as_str(), r.line))
+                .collect::<Vec<_>>(),
+            [("Nhật ký.md", 2)]
+        );
+        // Ý tưởng links to it, so it is not listed though it names it.
+        assert!(m.iter().all(|r| r.src != "Ideas/Ý tưởng.md"));
+        idx.link_mention(&v, "Nhật ký.md", 2, "Dự án.md").unwrap();
+        assert_eq!(
+            v.read("Nhật ký.md").unwrap().text,
+            "# Nhật ký\nHôm nay làm [[dự án]] tiếp.\nproject mới\n"
+        );
+        assert!(
+            idx.unlinked_mentions(&v, "Dự án.md", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            idx.backlinks("Dự án.md")
+                .unwrap()
+                .iter()
+                .filter(|b| b.src == "Nhật ký.md")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn resolves_links_without_guessing() {
         let (_v, idx) = seeded("links");
-        assert_eq!(idx.resolve("x.md", "du an").unwrap(), Resolved::One("Dự án.md".into()));
-        assert_eq!(idx.resolve("x.md", "Project").unwrap(), Resolved::One("Dự án.md".into()));
-        assert!(matches!(idx.resolve("x.md", "Trùng").unwrap(), Resolved::Ambiguous(v) if v.len() == 2));
-        assert_eq!(idx.resolve("x.md", "Ideas/Trùng").unwrap(), Resolved::One("Ideas/Trùng.md".into()));
-        let back: Vec<_> = idx.backlinks("Dự án.md").unwrap().into_iter().map(|b| b.src).collect();
+        assert_eq!(
+            idx.resolve("x.md", "du an").unwrap(),
+            Resolved::One("Dự án.md".into())
+        );
+        assert_eq!(
+            idx.resolve("x.md", "Project").unwrap(),
+            Resolved::One("Dự án.md".into())
+        );
+        assert!(
+            matches!(idx.resolve("x.md", "Trùng").unwrap(), Resolved::Ambiguous(v) if v.len() == 2)
+        );
+        assert_eq!(
+            idx.resolve("x.md", "Ideas/Trùng").unwrap(),
+            Resolved::One("Ideas/Trùng.md".into())
+        );
+        let back: Vec<_> = idx
+            .backlinks("Dự án.md")
+            .unwrap()
+            .into_iter()
+            .map(|b| b.src)
+            .collect();
         assert_eq!(back, ["Ideas/Ý tưởng.md", "Ideas/Ý tưởng.md"]);
-        let back: Vec<_> = idx.backlinks("Ideas/Ý tưởng.md").unwrap().into_iter().map(|b| b.src).collect();
+        let back: Vec<_> = idx
+            .backlinks("Ideas/Ý tưởng.md")
+            .unwrap()
+            .into_iter()
+            .map(|b| b.src)
+            .collect();
         assert_eq!(back, ["Other/Trùng.md"]);
         assert_eq!(idx.unresolved().unwrap().len(), 1);
     }
@@ -907,13 +1522,21 @@ mod tests {
     fn edits_drop_old_edges_and_deletes_are_seen() {
         let (v, mut idx) = seeded("edges");
         let doc = v.read("Ideas/Ý tưởng.md").unwrap();
-        v.save("Ideas/Ý tưởng.md", "# Ý tưởng\nkhông còn link\n", Some(doc.rev)).unwrap();
+        v.save(
+            "Ideas/Ý tưởng.md",
+            "# Ý tưởng\nkhông còn link\n",
+            Some(doc.rev),
+        )
+        .unwrap();
         idx.update(&v, "Ideas/Ý tưởng.md").unwrap();
         assert!(idx.backlinks("Dự án.md").unwrap().is_empty());
         v.trash("Other/Trùng.md").unwrap();
         let s = idx.sync(&v, |_, _| {}).unwrap();
         assert_eq!(s.removed, 1);
-        assert_eq!(idx.resolve("x.md", "Trùng").unwrap(), Resolved::One("Ideas/Trùng.md".into()));
+        assert_eq!(
+            idx.resolve("x.md", "Trùng").unwrap(),
+            Resolved::One("Ideas/Trùng.md".into())
+        );
     }
 
     #[test]
@@ -925,7 +1548,11 @@ mod tests {
         assert_eq!(idx.tasks(true).unwrap().len(), 2);
         assert_eq!(idx.tags().unwrap(), [("idea".to_owned(), 1)]);
         let recs = idx.records(None, None).unwrap();
-        assert!(recs.iter().any(|(_, _, p)| p.contains(&("status".into(), "text".into(), "doing".into()))));
+        assert!(recs.iter().any(|(_, _, p)| p.contains(&(
+            "status".into(),
+            "text".into(),
+            "doing".into()
+        ))));
         let sw = idx.switch("trung", 10).unwrap();
         assert_eq!(sw.len(), 2);
         assert_eq!(idx.switch("du an", 10).unwrap()[0].path, "Dự án.md");
@@ -934,11 +1561,15 @@ mod tests {
     #[test]
     fn rename_plan_rewrites_only_matching_links() {
         let (v, idx) = seeded("rename");
-        let edits = idx.rename_plan(&v, "Dự án.md", "Projects/Kế hoạch.md").unwrap();
+        let edits = idx
+            .rename_plan(&v, "Dự án.md", "Projects/Kế hoạch.md")
+            .unwrap();
         assert_eq!(edits.len(), 1);
         assert!(edits[0].1.contains("[[Kế hoạch#Mục tiêu]]"));
         assert!(edits[0].1.contains("[[Project]]"));
-        let edits = idx.rename_plan(&v, "Ideas/Ý tưởng.md", "Ideas/Mới.md").unwrap();
+        let edits = idx
+            .rename_plan(&v, "Ideas/Ý tưởng.md", "Ideas/Mới.md")
+            .unwrap();
         assert!(edits[0].1.contains("[rel](Ideas/Mới.md)"), "{}", edits[0].1);
     }
 
@@ -952,13 +1583,20 @@ mod tests {
 
     #[test]
     fn sync_some_indexes_in_steps_and_finishes() {
-        let dir = std::env::temp_dir().join(format!("corvi-test-steps-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "corvi-test-steps-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        ));
         let v = Vault::open(&dir).unwrap();
         for i in 0..5 {
-            v.save(&format!("n{i}.md"), &format!("# N{i}"), None).unwrap();
+            v.save(&format!("n{i}.md"), &format!("# N{i}"), None)
+                .unwrap();
         }
         let mut idx = Index::open_in_memory().unwrap();
-        let remaining: Vec<usize> = (0..3).map(|_| idx.sync_some(&v, 2, |_, _| {}).unwrap().remaining).collect();
+        let remaining: Vec<usize> = (0..3)
+            .map(|_| idx.sync_some(&v, 2, |_, _| {}).unwrap().remaining)
+            .collect();
         assert_eq!(remaining, [3, 1, 0]);
         assert_eq!(idx.count().unwrap(), 5);
         assert_eq!(idx.sync_some(&v, 2, |_, _| {}).unwrap().updated, 0);
@@ -967,12 +1605,27 @@ mod tests {
     #[test]
     fn property_values_and_a_local_graph() {
         let (v, mut idx) = seeded("graph");
-        v.save("Projects/x.md", "---\nstatus: doing\ntags: [a, b]\n---\n", None).unwrap();
-        v.save("Projects/y.md", "---\nstatus: todo\ntags: [a]\n---\n", None).unwrap();
+        v.save(
+            "Projects/x.md",
+            "---\nstatus: doing\ntags: [a, b]\n---\n",
+            None,
+        )
+        .unwrap();
+        v.save("Projects/y.md", "---\nstatus: todo\ntags: [a]\n---\n", None)
+            .unwrap();
         idx.sync(&v, |_, _| {}).unwrap();
-        assert_eq!(idx.property_values("status").unwrap(), [("doing".into(), 2), ("todo".into(), 1)]);
-        assert_eq!(idx.property_values("tags").unwrap(), [("a".into(), 2), ("b".into(), 1)]);
-        assert_eq!(idx.notes_with_property("status").unwrap(), ["Dự án.md", "Projects/x.md", "Projects/y.md"]);
+        assert_eq!(
+            idx.property_values("status").unwrap(),
+            [("doing".into(), 2), ("todo".into(), 1)]
+        );
+        assert_eq!(
+            idx.property_values("tags").unwrap(),
+            [("a".into(), 2), ("b".into(), 1)]
+        );
+        assert_eq!(
+            idx.notes_with_property("status").unwrap(),
+            ["Dự án.md", "Projects/x.md", "Projects/y.md"]
+        );
 
         let (nodes, edges) = idx.local_graph("Dự án.md", 1, 50).unwrap();
         let names: Vec<_> = nodes.iter().map(|(p, d)| (p.as_str(), *d)).collect();

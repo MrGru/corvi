@@ -2,8 +2,11 @@
 //! from here, with its look, states and motion from the theme's tokens.
 //! Features pass layout (width, flex, margins), never colors or radii.
 
-use nsh_base::{button, input, theme};
+use nsh_base::{button, hover_card, input, theme};
 use nsh_core::prelude::*;
+
+mod icons;
+pub use icons::{Icon, icon};
 
 /// Motion tokens (ms). Leaving is faster than entering.
 pub mod motion {
@@ -12,6 +15,20 @@ pub mod motion {
     pub const BASE: f32 = 240.0;
     pub const PRESS_SCALE: f32 = 0.97;
     pub const ICON_PRESS_SCALE: f32 = 0.95;
+
+    use nsh_core::prelude::*;
+
+    /// A popup or panel arriving: fades in from 97% (`FAST`, ease-out);
+    /// a fade only with reduced motion.
+    pub fn popup_enter() -> MotionSpec {
+        if reduce_motion() {
+            MotionSpec::from(MotionPreset::FadeIn)
+        } else {
+            MotionSpec::new(KeyframeTiming::new(FAST).easing(Easing::EaseOut))
+                .values(MotionChannel::Opacity, [0.0, 1.0])
+                .values(MotionChannel::Scale, [PRESS_SCALE, 1.0])
+        }
+    }
 }
 
 /// The app's own color roles (theme.json), with a visible fallback.
@@ -51,6 +68,27 @@ pub fn btn(
     size: Size,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
+    make_btn(None, label, variant, size, on_press)
+}
+
+/// [`btn`] with an icon before its label.
+pub fn btn_icon(
+    glyph: Icon,
+    label: impl IntoReactive<SharedString>,
+    variant: Variant,
+    size: Size,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    make_btn(Some(glyph), label, variant, size, on_press)
+}
+
+fn make_btn(
+    glyph: Option<Icon>,
+    label: impl IntoReactive<SharedString>,
+    variant: Variant,
+    size: Size,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
     let (bg, fg, hover) = colors(variant);
     let b = button()
         .on_press(on_press)
@@ -75,17 +113,18 @@ pub fn btn(
         _ => b,
     };
     let b = match size {
-        Size::Sm => b.h_7().px_2p5(),
-        Size::Md => b.h_8().px_3(),
+        Size::Sm => b.h_7().px_2p5().gap_1p5(),
+        Size::Md => b.h_9().px_3p5(),
     };
     let t = text(label)
         .number_of_lines(1)
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg);
-    b.child(match size {
-        Size::Sm => t.text_xs(),
-        Size::Md => t.text_sm(),
-    })
+    let b = match glyph {
+        Some(i) => b.child(icon(i).size(px(16.0)).text_color(fg)),
+        None => b,
+    };
+    b.child(t.text_sm())
 }
 
 fn colors(
@@ -112,31 +151,182 @@ fn colors(
     (bg, fg, hover)
 }
 
-/// A square button with a glyph and a spoken name.
+/// What an icon button shows: an icon of the family, or a text glyph for
+/// the few marks it has no icon for (arrows, ±).
+#[derive(Clone, Copy)]
+pub enum Glyph {
+    Icon(Icon),
+    Text(&'static str),
+}
+
+impl From<Icon> for Glyph {
+    fn from(i: Icon) -> Self {
+        Glyph::Icon(i)
+    }
+}
+
+impl From<&'static str> for Glyph {
+    fn from(t: &'static str) -> Self {
+        Glyph::Text(t)
+    }
+}
+
+/// A square button with an icon, a spoken name and that name as its tooltip.
 pub fn icon_btn(
-    glyph: &'static str,
+    glyph: impl Into<Glyph>,
     label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
+    let label = label.into();
+    let shown = match glyph.into() {
+        Glyph::Icon(i) => icon(i).into_element(),
+        Glyph::Text(t) => text(t).text_sm().into_element(),
+    };
     button()
         .on_press(on_press)
-        .accessibility_label(label.into())
+        .accessibility_label(label.clone())
+        .tooltip(tip(label))
         .size(px(28.0))
         .items_center()
         .justify_center()
         .rounded(move || theme().radius)
-        .hover(|s| s.bg(move || theme().accent))
+        .text_color(move || theme().muted_foreground)
+        .hover(|s| {
+            s.bg(move || theme().accent)
+                .text_color(move || theme().foreground)
+        })
         .transition_all()
         .duration(motion::INSTANT)
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .disabled_style(|s| s.opacity(0.4))
         .when(!reduce_motion(), |b| {
             b.active(|s| s.scale(motion::ICON_PRESS_SCALE))
         })
+        .child(shown)
+}
+
+/// The hint over an icon-only control (desktops, after the pointer rests).
+pub fn tip(label: impl IntoReactive<SharedString>) -> View {
+    view()
+        .px_2()
+        .py_1()
+        .rounded(move || theme().radius)
+        .bg(move || theme().foreground)
         .child(
-            text(glyph)
-                .text_sm()
-                .text_color(move || theme().muted_foreground),
+            text(label)
+                .text_xs()
+                .text_color(move || theme().background),
         )
+}
+
+/// One option of a segmented control ([`segmented`]): icon and label, a
+/// raised fill while selected.
+pub fn segment(
+    glyph: Icon,
+    label: &'static str,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button()
+        .on_press(on_press)
+        .selected(selected)
+        .accessibility_label(label)
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .h_7()
+        .px_2p5()
+        .rounded(move || theme().radius)
+        .transition_colors()
+        .duration(motion::INSTANT)
+        .ease_out()
+        .style_with(move |s| {
+            if selected() {
+                s.bg(theme().background)
+                    .text_color(theme().foreground)
+                    .shadow_sm()
+            } else {
+                s.text_color(theme().muted_foreground)
+            }
+        })
+        .hover(|s| s.text_color(move || theme().foreground))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(icon(glyph).size(px(16.0)))
+        .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
+}
+
+/// A tab of a page's tab row: icon and label, underlined in the accent
+/// while it is the one shown.
+pub fn tab(
+    glyph: Icon,
+    label: impl IntoReactive<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button()
+        .on_press(on_press)
+        .selected(selected)
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h_10()
+        .px_3()
+        .border_b(px(2.0))
+        .transition_colors()
+        .duration(motion::INSTANT)
+        .ease_out()
+        .style_with(move |s| {
+            if selected() {
+                s.border_color(theme().primary).text_color(theme().primary)
+            } else {
+                s.border_color(theme().background.opacity(0.0))
+                    .text_color(theme().muted_foreground)
+            }
+        })
+        .hover(|s| s.text_color(move || theme().foreground))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(icon(glyph).size(px(16.0)))
+        .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
+}
+
+/// The track of a segmented control: its [`segment`]s side by side.
+pub fn segmented() -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_0p5()
+        .p_0p5()
+        .rounded_lg()
+        .bg(move || theme().muted)
+        .role(AccessibilityRole::Radiogroup)
+}
+
+/// A sidebar destination: icon, label and an optional trailing hint, in
+/// the accent while it is the current route.
+pub fn nav_row(
+    glyph: Icon,
+    label: impl Into<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let label = label.into();
+    row(selected, on_press)
+        .accessibility_label(label.clone())
+        .gap_2p5()
+        .child(icon(glyph).text_color(move || {
+            if selected() {
+                theme().sidebar_accent_foreground
+            } else {
+                theme().muted_foreground
+            }
+        }))
+        .child(row_label(label).style_with(move |s| {
+            if selected() {
+                s.font_weight(FontWeight::SEMIBOLD)
+            } else {
+                s
+            }
+        }))
 }
 
 /// A checkbox: a glyph that follows `checked`, with its name for screen readers.
@@ -144,6 +334,34 @@ pub fn check(
     checked: impl Fn() -> bool + Copy + 'static,
     label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    toggle_glyph(checked, label, on_press, ("☑".into(), "☐".into()), success)
+}
+
+/// A star that marks a favorite or bookmark: ★ in the warning role when on.
+pub fn star(
+    on: impl Fn() -> bool + Copy + 'static,
+    label: impl Into<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    toggle_glyph(on, label, on_press, (Icon::Star.into(), Icon::Star.into()), warning)
+}
+
+/// A section's fold: ▸ while folded, ▾ while open.
+pub fn fold(
+    folded: impl Fn() -> bool + Copy + 'static,
+    label: impl Into<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    toggle_glyph(folded, label, on_press, (Icon::Chevron.into(), Icon::Down.into()), || theme().muted_foreground)
+}
+
+fn toggle_glyph(
+    checked: impl Fn() -> bool + Copy + 'static,
+    label: impl Into<SharedString>,
+    on_press: impl Fn() + 'static,
+    (yes, no): (Glyph, Glyph),
+    on_color: fn() -> AdaptiveColor,
 ) -> nsh_base::ButtonElement {
     button()
         .on_press(on_press)
@@ -158,17 +376,17 @@ pub fn check(
         .when(!reduce_motion(), |b| {
             b.active(|s| s.scale(motion::ICON_PRESS_SCALE))
         })
-        .child(
-            text(move || if checked() { "☑" } else { "☐" })
-                .text_base()
-                .text_color(move || {
-                    if checked() {
-                        success()
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
-        )
+        .text_color(move || {
+            if checked() {
+                on_color()
+            } else {
+                theme().muted_foreground
+            }
+        })
+        .child(dynamic(move || match if checked() { yes } else { no } {
+            Glyph::Icon(i) => icon(i).size(px(16.0)).into_element(),
+            Glyph::Text(t) => text(t).text_base().into_element(),
+        }))
 }
 
 /// A single-line text field, controlled by `value`.
@@ -191,6 +409,18 @@ pub fn field(placeholder: &'static str, value: Signal<String>) -> Input {
         .focus(|s| s.border_color(move || theme().ring))
 }
 
+/// A field that reads as text until hovered or focused (inspector values).
+pub fn inline_field(placeholder: &'static str, value: Signal<String>) -> Input {
+    field(placeholder, value)
+        .h_8()
+        .px_2()
+        .border_color(move || theme().background.opacity(0.0))
+        .transition_colors()
+        .duration(motion::INSTANT)
+        .hover(|s| s.border_color(move || theme().input))
+        .focus(|s| s.border_color(move || theme().ring))
+}
+
 /// An inline field in a table cell: no frame until hovered or focused.
 pub fn cell_field(value: impl IntoReactive<String>) -> Input {
     input()
@@ -207,7 +437,10 @@ pub fn cell_field(value: impl IntoReactive<String>) -> Input {
         .transition_colors()
         .duration(motion::INSTANT)
         .hover(|s| s.border_color(move || theme().input))
-        .focus(|s| s.border_color(move || theme().ring).bg(move || theme().background))
+        .focus(|s| {
+            s.border_color(move || theme().ring)
+                .bg(move || theme().background)
+        })
 }
 
 /// A multi-line field.
@@ -229,32 +462,33 @@ pub fn row(
         .flex_row()
         .items_center()
         .gap_2()
-        .min_h(px(30.0))
+        .min_h(px(32.0))
         .px_2()
         .rounded(move || theme().radius)
         .transition_colors()
         .duration(motion::INSTANT)
         .ease_out()
-        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+        .hover(|s| s.bg(move || theme().accent))
         .style_with(move |s| {
             if selected() {
                 s.bg(theme().sidebar_accent)
+                    .text_color(theme().sidebar_accent_foreground)
             } else {
-                s
+                s.text_color(theme().foreground)
             }
         })
         .active(|s| s.bg(move || theme().sidebar_accent))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
 }
 
-/// Body text of a row: one line, truncated.
+/// Body text of a row: one line, truncated, in the color of where it sits
+/// (a selected row tints it).
 pub fn row_label(label: impl IntoReactive<SharedString>) -> Text {
     text(label)
         .flex_1()
         .min_w(px(0.0))
         .number_of_lines(1)
         .text_sm()
-        .text_color(move || theme().foreground)
 }
 
 /// Secondary text.
@@ -269,11 +503,12 @@ pub fn section(label: impl IntoReactive<SharedString>) -> Text {
     text(label)
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
+        .letter_spacing(px(0.6))
         .text_color(move || theme().muted_foreground)
         .role(AccessibilityRole::Header)
         .px_2()
-        .pt_3()
-        .pb_1()
+        .pt_5()
+        .pb_1p5()
 }
 
 /// A page title.
@@ -384,4 +619,31 @@ pub fn marked(snippet: String, marks: Vec<std::ops::Range<usize>>) -> View {
                     }
                 }),
         )
+}
+
+/// A preview of what `trigger` points at, while the pointer rests on it
+/// (desktops; a press on touch screens). `content` is made on each opening.
+/// The trigger keeps its own role and press, so the keyboard loses nothing.
+pub fn hover_preview<E: IntoElement>(
+    trigger: impl IntoElement,
+    enabled: impl Fn() -> bool + 'static,
+    content: impl Fn() -> E + 'static,
+) -> impl IntoElement {
+    hover_card()
+        .open_delay(move || if enabled() { 600.0 } else { f64::INFINITY })
+        .placement(Placement::Right)
+        .offset(px(8.0))
+        .popup_style(|s| {
+            s.w(px(320.0))
+                .max_h(px(260.0))
+                .p_3()
+                .gap_1()
+                .rounded_lg()
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+        })
+        .trigger(trigger)
+        .child(dynamic(move || content().into_element()))
 }

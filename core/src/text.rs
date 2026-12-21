@@ -62,7 +62,9 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
 
 /// Words of a folded string (letters and digits).
 pub fn words(folded: &str) -> impl Iterator<Item = &str> {
-    folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+    folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
 }
 
 #[cfg(test)]
@@ -71,7 +73,10 @@ mod tests {
 
     #[test]
     fn folds_vietnamese_in_nfc_and_nfd() {
-        assert_eq!(fold("Tôi đang ghi chú tiếng Việt"), "toi dang ghi chu tieng viet");
+        assert_eq!(
+            fold("Tôi đang ghi chú tiếng Việt"),
+            "toi dang ghi chu tieng viet"
+        );
         let nfd: String = "Đồng hồ".nfd().collect();
         assert_eq!(fold(&nfd), "dong ho");
     }

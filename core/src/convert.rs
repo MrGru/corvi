@@ -97,7 +97,9 @@ fn typed(s: &str) -> Value {
 
 /// "January 5, 2024" → "2024-01-05".
 fn english_date(s: &str) -> Option<String> {
-    chrono::NaiveDate::parse_from_str(s, "%B %d, %Y").ok().map(|d| d.format("%Y-%m-%d").to_string())
+    chrono::NaiveDate::parse_from_str(s, "%B %d, %Y")
+        .ok()
+        .map(|d| d.format("%Y-%m-%d").to_string())
 }
 
 /// The columns whose cells did not all read as one kind: kept as text.
@@ -119,7 +121,10 @@ fn untyped_columns(header: &[String], rows: &[Vec<String>]) -> Vec<String> {
 
 fn note_text(title: &str, props: &[(String, Value)], body: &str) -> String {
     let mut text = String::new();
-    let props: Vec<_> = props.iter().filter(|(k, v)| md::is_key(k) && *v != Value::Null).collect();
+    let props: Vec<_> = props
+        .iter()
+        .filter(|(k, v)| md::is_key(k) && *v != Value::Null)
+        .collect();
     if !props.is_empty() {
         text.push_str("---\n");
         for (k, v) in props {
@@ -140,7 +145,12 @@ fn note_text(title: &str, props: &[(String, Value)], body: &str) -> String {
 
 /// The row's properties: every column but the first (the title).
 fn row_props(header: &[String], row: &[String]) -> Vec<(String, Value)> {
-    header.iter().zip(row).skip(1).map(|(k, v)| (k.trim().to_owned(), typed(v))).collect()
+    header
+        .iter()
+        .zip(row)
+        .skip(1)
+        .map(|(k, v)| (k.trim().to_owned(), typed(v)))
+        .collect()
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -152,12 +162,25 @@ pub struct CsvReport {
 
 /// One new note per row in `folder`: the first column is its title, the
 /// others its properties. Existing notes are never overwritten.
-pub fn import_csv(vault: &Vault, csv: &str, folder: &str) -> Result<CsvReport, crate::vault::SaveError> {
+pub fn import_csv(
+    vault: &Vault,
+    csv: &str,
+    folder: &str,
+) -> Result<CsvReport, crate::vault::SaveError> {
     let rows = parse_csv(csv);
-    let Some((header, rows)) = rows.split_first() else { return Ok(CsvReport::default()) };
-    let mut report = CsvReport { untyped: untyped_columns(header, rows), ..CsvReport::default() };
+    let Some((header, rows)) = rows.split_first() else {
+        return Ok(CsvReport::default());
+    };
+    let mut report = CsvReport {
+        untyped: untyped_columns(header, rows),
+        ..CsvReport::default()
+    };
     for row in rows {
-        let title = row.first().map(|t| t.trim()).filter(|t| !t.is_empty()).unwrap_or("Không tên");
+        let title = row
+            .first()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Không tên");
         let rel = vault.unique_path(folder, &crate::vault::sanitize_name(title));
         vault.save(&rel, &note_text(title, &row_props(header, row), ""), None)?;
         report.created.push(rel);
@@ -168,12 +191,17 @@ pub fn import_csv(vault: &Vault, csv: &str, folder: &str) -> Result<CsvReport, c
 // -- HTML -------------------------------------------------------------------
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn is_image(target: &str) -> bool {
     let t = target.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].iter().any(|e| t.ends_with(e))
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]
+        .iter()
+        .any(|e| t.ends_with(e))
 }
 
 /// Inline Markdown to HTML: code, bold, italic, strike, highlight, links,
@@ -181,7 +209,9 @@ fn is_image(target: &str) -> bool {
 fn inline(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
-    let wrap = |out: &mut String, tag: &str, inner: &str| out.push_str(&format!("<{tag}>{}</{tag}>", inline(inner)));
+    let wrap = |out: &mut String, tag: &str, inner: &str| {
+        out.push_str(&format!("<{tag}>{}</{tag}>", inline(inner)))
+    };
     while let Some(c) = rest.chars().next() {
         let next = |n: usize| &rest[n..];
         if c == '`'
@@ -191,7 +221,12 @@ fn inline(s: &str) -> String {
             rest = next(end + 2);
             continue;
         }
-        for (mark, tag) in [("**", "strong"), ("__", "strong"), ("~~", "del"), ("==", "mark")] {
+        for (mark, tag) in [
+            ("**", "strong"),
+            ("__", "strong"),
+            ("~~", "del"),
+            ("==", "mark"),
+        ] {
             if let Some(body) = rest.strip_prefix(mark)
                 && let Some(end) = body.find(mark).filter(|e| *e > 0)
             {
@@ -218,10 +253,22 @@ fn inline(s: &str) -> String {
                 let (target, label) = inner.split_once('|').unwrap_or((inner, inner));
                 let target = target.split('#').next().unwrap_or(target);
                 if embed && is_image(target) {
-                    out.push_str(&format!("<img src=\"{}\" alt=\"{}\">", esc(target), esc(label)));
+                    out.push_str(&format!(
+                        "<img src=\"{}\" alt=\"{}\">",
+                        esc(target),
+                        esc(label)
+                    ));
                 } else {
-                    let stem = target.rsplit('/').next().unwrap_or(target).trim_end_matches(".md");
-                    out.push_str(&format!("<a href=\"{}.html\">{}</a>", esc(stem), esc(label)));
+                    let stem = target
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(target)
+                        .trim_end_matches(".md");
+                    out.push_str(&format!(
+                        "<a href=\"{}.html\">{}</a>",
+                        esc(stem),
+                        esc(label)
+                    ));
                 }
                 rest = next(start + end + 2);
                 continue;
@@ -236,7 +283,11 @@ fn inline(s: &str) -> String {
                 if let Some(end) = rest[url_at..].find(')') {
                     let url = &rest[url_at..url_at + end];
                     if image {
-                        out.push_str(&format!("<img src=\"{}\" alt=\"{}\">", esc(url), esc(label)));
+                        out.push_str(&format!(
+                            "<img src=\"{}\" alt=\"{}\">",
+                            esc(url),
+                            esc(label)
+                        ));
                     } else {
                         out.push_str(&format!("<a href=\"{}\">{}</a>", esc(url), inline(label)));
                     }
@@ -261,7 +312,13 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
     let mut lines = body.lines().peekable();
     let flush = |out: &mut String, para: &mut Vec<&str>| {
         if !para.is_empty() {
-            out.push_str(&format!("<p>{}</p>\n", para.iter().map(|l| inline(l.trim())).collect::<Vec<_>>().join("<br>\n")));
+            out.push_str(&format!(
+                "<p>{}</p>\n",
+                para.iter()
+                    .map(|l| inline(l.trim()))
+                    .collect::<Vec<_>>()
+                    .join("<br>\n")
+            ));
             para.clear();
         }
     };
@@ -279,7 +336,10 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
             .map(|r| ("ul", r))
             .or_else(|| {
                 let d = t.bytes().take_while(u8::is_ascii_digit).count();
-                (d > 0).then(|| t[d..].strip_prefix(". ")).flatten().map(|r| ("ol", r))
+                (d > 0)
+                    .then(|| t[d..].strip_prefix(". "))
+                    .flatten()
+                    .map(|r| ("ol", r))
             });
         if t.starts_with("```") || t.starts_with("~~~") {
             flush(&mut out, &mut para);
@@ -302,17 +362,23 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
             }
             let (check, rest) = match rest.get(..4) {
                 Some("[ ] ") => ("<input type=\"checkbox\" disabled> ", &rest[4..]),
-                Some("[x] " | "[X] ") => ("<input type=\"checkbox\" checked disabled> ", &rest[4..]),
+                Some("[x] " | "[X] ") => {
+                    ("<input type=\"checkbox\" checked disabled> ", &rest[4..])
+                }
                 _ => ("", rest),
             };
             out.push_str(&format!("<li>{check}{}</li>\n", inline(rest)));
         } else if t.is_empty() {
             flush(&mut out, &mut para);
             close(&mut out, &mut list);
-        } else if let Some(level) = (1..=6).find(|&n| t.starts_with(&format!("{} ", "#".repeat(n)))) {
+        } else if let Some(level) = (1..=6).find(|&n| t.starts_with(&format!("{} ", "#".repeat(n))))
+        {
             flush(&mut out, &mut para);
             close(&mut out, &mut list);
-            out.push_str(&format!("<h{level}>{}</h{level}>\n", inline(t[level + 1..].trim())));
+            out.push_str(&format!(
+                "<h{level}>{}</h{level}>\n",
+                inline(t[level + 1..].trim())
+            ));
         } else if let Some(q) = t.strip_prefix('>') {
             flush(&mut out, &mut para);
             close(&mut out, &mut list);
@@ -331,8 +397,16 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
             }
             out.push_str("<table>\n");
             for (i, r) in rows.iter().enumerate() {
-                let cells: Vec<&str> = r.trim().trim_matches('|').split('|').map(str::trim).collect();
-                if cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':'))) {
+                let cells: Vec<&str> = r
+                    .trim()
+                    .trim_matches('|')
+                    .split('|')
+                    .map(str::trim)
+                    .collect();
+                if cells
+                    .iter()
+                    .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':')))
+                {
                     continue;
                 }
                 let tag = if i == 0 { "th" } else { "td" };
@@ -357,7 +431,11 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
         .filter(|(k, v)| k != "note_id" && *v != Value::Null)
         .map(|(k, v)| format!("<tr><th>{}</th><td>{}</td></tr>", esc(k), esc(&v.display())))
         .collect();
-    let props = if props.is_empty() { String::new() } else { format!("<table class=\"props\">{props}</table>\n") };
+    let props = if props.is_empty() {
+        String::new()
+    } else {
+        format!("<table class=\"props\">{props}</table>\n")
+    };
     format!(
         "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>\n{CSS}</style>\n</head>\n<body>\n{props}{out}</body>\n</html>\n",
         esc(&note.title)
@@ -403,16 +481,27 @@ pub fn html_to_md(html: &str) -> String {
             rest = rest[lt..].find("-->").map_or("", |e| &rest[lt + e + 3..]);
             continue;
         }
-        let Some(gt) = rest[lt..].find('>') else { break };
+        let Some(gt) = rest[lt..].find('>') else {
+            break;
+        };
         let tag = &rest[lt + 1..lt + gt];
         rest = &rest[lt + gt + 1..];
         let closing = tag.starts_with('/');
-        let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_ascii_lowercase();
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let attr = |a: &str| -> Option<String> {
             let at = tag.to_ascii_lowercase().find(&format!("{a}="))? + a.len() + 1;
             let v = &tag[at..];
             let q = v.chars().next()?;
-            let v = if q == '"' || q == '\'' { v[1..].split(q).next()? } else { v.split(char::is_whitespace).next()? };
+            let v = if q == '"' || q == '\'' {
+                v[1..].split(q).next()?
+            } else {
+                v.split(char::is_whitespace).next()?
+            };
             Some(decode_entities(v))
         };
         match (name.as_str(), closing) {
@@ -428,7 +517,11 @@ pub fn html_to_md(html: &str) -> String {
                 block(&mut out);
                 out.push_str("> ");
             }
-            ("p" | "div" | "section" | "article" | "table" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote", _) => block(&mut out),
+            (
+                "p" | "div" | "section" | "article" | "table" | "h1" | "h2" | "h3" | "h4" | "h5"
+                | "h6" | "blockquote",
+                _,
+            ) => block(&mut out),
             ("br", _) => out.push('\n'),
             ("tr", true) => out.push('\n'),
             ("td" | "th", true) => out.push_str(" | "),
@@ -488,12 +581,20 @@ pub fn html_to_md(html: &str) -> String {
             }
             ("img", _) => {
                 let src = attr("src").unwrap_or_default();
-                out.push_str(&format!("![{}]({})", attr("alt").unwrap_or_default(), src.replace(' ', "%20")));
+                out.push_str(&format!(
+                    "![{}]({})",
+                    attr("alt").unwrap_or_default(),
+                    src.replace(' ', "%20")
+                ));
             }
             _ => {}
         }
     }
-    let mut md: String = out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+    let mut md: String = out
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
     while md.contains("\n\n\n") {
         md = md.replace("\n\n\n", "\n\n");
     }
@@ -595,7 +696,10 @@ fn clean_segment(seg: &str) -> String {
 }
 
 fn clean_path(rel: &str) -> String {
-    rel.split('/').map(clean_segment).collect::<Vec<_>>().join("/")
+    rel.split('/')
+        .map(clean_segment)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn normalize(path: &str) -> Option<String> {
@@ -623,7 +727,11 @@ pub fn import_notion(vault: &Vault, src: &Path, dest: &str) -> io::Result<Notion
     let in_export: std::collections::HashSet<String> = files.iter().cloned().collect();
     let target = |rel: &str| {
         let c = clean_path(rel);
-        if dest.is_empty() { c } else { format!("{dest}/{c}") }
+        if dest.is_empty() {
+            c
+        } else {
+            format!("{dest}/{c}")
+        }
     };
     let mut report = NotionReport::default();
     // Database rows by their page's export path: properties from the CSV.
@@ -632,8 +740,14 @@ pub fn import_notion(vault: &Vault, src: &Path, dest: &str) -> io::Result<Notion
         let db_dir = csv_rel.trim_end_matches(".csv").trim_end_matches("_all");
         let db_name = clean_segment(db_dir.rsplit('/').next().unwrap_or(db_dir));
         let rows = parse_csv(&fs::read_to_string(src.join(csv_rel))?);
-        let Some((header, rows)) = rows.split_first() else { continue };
-        report.untyped.extend(untyped_columns(header, rows).into_iter().map(|c| (db_name.clone(), c)));
+        let Some((header, rows)) = rows.split_first() else {
+            continue;
+        };
+        report.untyped.extend(
+            untyped_columns(header, rows)
+                .into_iter()
+                .map(|c| (db_name.clone(), c)),
+        );
         for row in rows {
             let title = row.first().map(|t| t.trim()).unwrap_or("");
             if title.is_empty() {
@@ -643,7 +757,8 @@ pub fn import_notion(vault: &Vault, src: &Path, dest: &str) -> io::Result<Notion
             let page = files.iter().find(|f| {
                 f.ends_with(".md")
                     && f.rsplit_once('/').map(|(d, _)| d) == Some(db_dir)
-                    && clean_segment(f.rsplit('/').next().unwrap_or(f)).trim_end_matches(".md") == title
+                    && clean_segment(f.rsplit('/').next().unwrap_or(f)).trim_end_matches(".md")
+                        == title
             });
             match page {
                 Some(p) => {
@@ -652,13 +767,20 @@ pub fn import_notion(vault: &Vault, src: &Path, dest: &str) -> io::Result<Notion
                 None => {
                     let folder = target(db_dir);
                     let rel = vault.unique_path(&folder, &crate::vault::sanitize_name(title));
-                    vault.save(&rel, &note_text(title, &props, ""), None).map_err(io::Error::other)?;
+                    vault
+                        .save(&rel, &note_text(title, &props, ""), None)
+                        .map_err(io::Error::other)?;
                     report.rows_without_page.push(rel);
                     report.notes += 1;
                 }
             }
         }
-        let columns: Vec<String> = header.iter().skip(1).map(|h| h.trim().to_owned()).filter(|h| md::is_key(h)).collect();
+        let columns: Vec<String> = header
+            .iter()
+            .skip(1)
+            .map(|h| h.trim().to_owned())
+            .filter(|h| md::is_key(h))
+            .collect();
         let view = ViewDef {
             version: views::VERSION,
             name: db_name.clone(),
@@ -691,11 +813,19 @@ pub fn import_notion(vault: &Vault, src: &Path, dest: &str) -> io::Result<Notion
                 return None;
             }
             let decoded = md::percent_decode(t);
-            let resolved = normalize(&if dir.is_empty() { decoded.clone() } else { format!("{dir}/{decoded}") });
+            let resolved = normalize(&if dir.is_empty() {
+                decoded.clone()
+            } else {
+                format!("{dir}/{decoded}")
+            });
             if resolved.as_ref().is_some_and(|r| in_export.contains(r)) {
                 Some(clean_path(&decoded).replace(' ', "%20"))
             } else {
-                let list = if decoded.ends_with(".md") { &mut report.missing } else { &mut report.broken };
+                let list = if decoded.ends_with(".md") {
+                    &mut report.missing
+                } else {
+                    &mut report.broken
+                };
                 list.push((out.clone(), decoded));
                 None
             }
@@ -720,13 +850,21 @@ fn with_properties(text: &str, props: &[(String, Value)]) -> String {
             i += 1;
         }
         let start = i;
-        while i < lines.len() && lines[i].split_once(": ").is_some_and(|(k, _)| props.iter().any(|(p, _)| p == k.trim())) {
+        while i < lines.len()
+            && lines[i]
+                .split_once(": ")
+                .is_some_and(|(k, _)| props.iter().any(|(p, _)| p == k.trim()))
+        {
             i += 1;
         }
         lines.drain(start..i);
     }
     match title_at {
-        Some(t) => note_text(lines[t].trim_start_matches("# "), props, &lines[t + 1..].join("\n")),
+        Some(t) => note_text(
+            lines[t].trim_start_matches("# "),
+            props,
+            &lines[t + 1..].join("\n"),
+        ),
         None => {
             let head = note_text("", props, "");
             format!("{}{text}", head.trim_end_matches("# \n"))
@@ -758,7 +896,11 @@ fn collect(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
         if name.starts_with('.') {
             continue;
         }
-        let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
         if e.file_type()?.is_dir() {
             collect(&e.path(), &rel, out)?;
         } else {
@@ -775,11 +917,18 @@ fn collect(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeepLink {
     /// `corvi://open?path=…` or `?title=…`.
-    Open { path: Option<String>, title: Option<String> },
+    Open {
+        path: Option<String>,
+        title: Option<String>,
+    },
     /// `corvi://search?q=…`.
     Search(String),
     /// `corvi://new?title=…&text=…&folder=…`.
-    New { folder: String, title: String, text: String },
+    New {
+        folder: String,
+        title: String,
+        text: String,
+    },
     /// `corvi://append?path=…&text=…`.
     Append { path: String, text: String },
 }
@@ -793,14 +942,20 @@ impl DeepLink {
 /// A vault path from outside: relative, no `..`, no hidden folders.
 fn safe_rel(p: &str) -> Result<String, String> {
     let p = p.trim().trim_start_matches('/');
-    if p.is_empty() || p.split('/').any(|s| s == ".." || s.starts_with('.')) || p.contains('\\') || p.contains(':') {
+    if p.is_empty()
+        || p.split('/').any(|s| s == ".." || s.starts_with('.'))
+        || p.contains('\\')
+        || p.contains(':')
+    {
         return Err(format!("đường dẫn không hợp lệ: {p}"));
     }
     Ok(p.to_owned())
 }
 
 pub fn parse_deep_link(url: &str) -> Result<DeepLink, String> {
-    let rest = url.strip_prefix("corvi://").ok_or("không phải liên kết corvi://")?;
+    let rest = url
+        .strip_prefix("corvi://")
+        .ok_or("không phải liên kết corvi://")?;
     let (action, query) = rest.split_once('?').unwrap_or((rest, ""));
     let q: BTreeMap<String, String> = query
         .split('&')
@@ -808,7 +963,11 @@ pub fn parse_deep_link(url: &str) -> Result<DeepLink, String> {
         .filter(|(k, _)| !k.is_empty())
         .map(|(k, v)| (k.to_owned(), md::percent_decode(&v.replace('+', " "))))
         .collect();
-    let get = |k: &str| q.get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let get = |k: &str| {
+        q.get(k)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
     match action.trim_end_matches('/') {
         "open" => {
             let path = get("path").map(|p| safe_rel(&p)).transpose()?;
@@ -820,7 +979,10 @@ pub fn parse_deep_link(url: &str) -> Result<DeepLink, String> {
         }
         "search" => Ok(DeepLink::Search(get("q").ok_or("thiếu q")?)),
         "new" => Ok(DeepLink::New {
-            folder: get("folder").map(|f| safe_rel(&f)).transpose()?.unwrap_or_default(),
+            folder: get("folder")
+                .map(|f| safe_rel(&f))
+                .transpose()?
+                .unwrap_or_default(),
             title: get("title").ok_or("thiếu title")?,
             text: q.get("text").cloned().unwrap_or_default(),
         }),
@@ -829,7 +991,10 @@ pub fn parse_deep_link(url: &str) -> Result<DeepLink, String> {
             if !path.ends_with(".md") {
                 return Err("chỉ nối vào tệp .md".into());
             }
-            Ok(DeepLink::Append { path, text: q.get("text").cloned().ok_or("thiếu text")? })
+            Ok(DeepLink::Append {
+                path,
+                text: q.get("text").cloned().ok_or("thiếu text")?,
+            })
         }
         other => Err(format!("không biết lệnh “{other}”")),
     }
@@ -841,17 +1006,32 @@ mod tests {
     use crate::index::Index;
 
     fn vault(name: &str) -> Vault {
-        let dir = std::env::temp_dir().join(format!("corvi-conv-{name}-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "corvi-conv-{name}-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        ));
         Vault::open(dir).unwrap()
     }
 
     #[test]
     fn csv_round_trip_and_import() {
         let rows = parse_csv("\u{feff}a,\"b, c\",\"say \"\"hi\"\"\"\r\n1,\"two\nlines\",3\r\n\r\n");
-        assert_eq!(rows, [vec!["a", "b, c", "say \"hi\""], vec!["1", "two\nlines", "3"]]);
+        assert_eq!(
+            rows,
+            [
+                vec!["a", "b, c", "say \"hi\""],
+                vec!["1", "two\nlines", "3"]
+            ]
+        );
 
         let v = vault("csv");
-        let r = import_csv(&v, "Name,due,hours,done,note\nA,2027-01-02,2,Yes,x\nB,January 5, 2027,,No,\n", "Imp").unwrap();
+        let r = import_csv(
+            &v,
+            "Name,due,hours,done,note\nA,2027-01-02,2,Yes,x\nB,January 5, 2027,,No,\n",
+            "Imp",
+        )
+        .unwrap();
         // "January 5, 2027" has a comma: unquoted, it splits; that row shifts.
         assert_eq!(r.created, ["Imp/A.md", "Imp/B.md"]);
         assert_eq!(
@@ -859,12 +1039,19 @@ mod tests {
             "---\ndue: 2027-01-02\nhours: 2\ndone: true\nnote: x\n---\n# A\n"
         );
         let r = import_csv(&v, "Name,due\nC,\"January 5, 2027\"\nD,soon\n", "Imp").unwrap();
-        assert_eq!(v.read("Imp/C.md").unwrap().text, "---\ndue: 2027-01-05\n---\n# C\n");
+        assert_eq!(
+            v.read("Imp/C.md").unwrap().text,
+            "---\ndue: 2027-01-05\n---\n# C\n"
+        );
         assert_eq!(r.untyped, ["due"]);
 
         let mut idx = Index::open_in_memory().unwrap();
         idx.sync(&v, |_, _| {}).unwrap();
-        let def = ViewDef { folder: Some("Imp".into()), columns: vec!["due".into()], ..ViewDef::default() };
+        let def = ViewDef {
+            folder: Some("Imp".into()),
+            columns: vec!["due".into()],
+            ..ViewDef::default()
+        };
         let recs = views::records(&idx, &def).unwrap();
         let csv = records_to_csv(&def.columns, &recs);
         assert!(csv.starts_with("title,due\r\nA,2027-01-02\r\n"));
@@ -895,12 +1082,19 @@ mod tests {
         let md = html_to_md(
             "<html><head><title>t</title><style>p{}</style></head><body><h2>Hi &amp; bye</h2><p>One <b>two</b>\n  <a href=\"a b.html\">link</a><br>next</p><ul><li>x</li><li>y<ol><li>z</li></ol></li></ul><pre>a  &lt;b\n</pre><script>bad()</script></body></html>",
         );
-        assert_eq!(md, "## Hi & bye\n\nOne **two** [link](a%20b.html)\nnext\n\n- x\n- y\n  1. z\n\n```\na  <b\n```\n");
+        assert_eq!(
+            md,
+            "## Hi & bye\n\nOne **two** [link](a%20b.html)\nnext\n\n- x\n- y\n  1. z\n\n```\na  <b\n```\n"
+        );
     }
 
     #[test]
     fn imports_a_notion_export() {
-        let src = std::env::temp_dir().join(format!("corvi-notion-{}-{}", std::process::id(), crate::vault::now_ms()));
+        let src = std::env::temp_dir().join(format!(
+            "corvi-notion-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        ));
         let id = |c: char| c.to_string().repeat(32);
         let a = id('a');
         let b = id('b');
@@ -926,7 +1120,10 @@ mod tests {
         let r = import_notion(&v, &src, "Notion").unwrap();
         assert_eq!(r.notes, 3);
         assert_eq!((r.files, r.views), (1, 1));
-        assert_eq!(r.missing, [("Notion/Home.md".into(), format!("Gone {a}.md"))]);
+        assert_eq!(
+            r.missing,
+            [("Notion/Home.md".into(), format!("Gone {a}.md"))]
+        );
         assert!(r.broken.is_empty());
         assert_eq!(r.rows_without_page, ["Notion/Home/Tasks/Orphan.md"]);
         assert_eq!(r.untyped, [("Tasks".into(), "Mixed".into())]);
@@ -938,21 +1135,40 @@ mod tests {
             v.read("Notion/Home/Tasks/Write.md").unwrap().text,
             "---\nStatus: Done\nDue: 2024-01-05\nMixed: 3\n---\n# Write\n\nBody [home](../../Home.md)\n"
         );
-        assert_eq!(fs::read(v.abs("Notion/Home/pic.png").unwrap()).unwrap(), [0, 1, 2]);
+        assert_eq!(
+            fs::read(v.abs("Notion/Home/pic.png").unwrap()).unwrap(),
+            [0, 1, 2]
+        );
         let views = views::load(&v);
         let def = views[0].1.clone().unwrap();
-        assert_eq!((def.folder.as_deref(), def.columns.len()), (Some("Notion/Home/Tasks"), 3));
+        assert_eq!(
+            (def.folder.as_deref(), def.columns.len()),
+            (Some("Notion/Home/Tasks"), 3)
+        );
     }
 
     #[test]
     fn deep_links_are_checked() {
         assert_eq!(
             parse_deep_link("corvi://open?path=Projects/K%E1%BA%BF.md").unwrap(),
-            DeepLink::Open { path: Some("Projects/Kế.md".into()), title: None }
+            DeepLink::Open {
+                path: Some("Projects/Kế.md".into()),
+                title: None
+            }
         );
-        assert_eq!(parse_deep_link("corvi://search?q=a+b").unwrap(), DeepLink::Search("a b".into()));
+        assert_eq!(
+            parse_deep_link("corvi://search?q=a+b").unwrap(),
+            DeepLink::Search("a b".into())
+        );
         let n = parse_deep_link("corvi://new?title=Hi&text=line%0Atwo&folder=Inbox").unwrap();
-        assert_eq!(n, DeepLink::New { folder: "Inbox".into(), title: "Hi".into(), text: "line\ntwo".into() });
+        assert_eq!(
+            n,
+            DeepLink::New {
+                folder: "Inbox".into(),
+                title: "Hi".into(),
+                text: "line\ntwo".into()
+            }
+        );
         assert!(n.writes());
         for bad in [
             "corvi://open?path=../etc/passwd",

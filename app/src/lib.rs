@@ -50,17 +50,63 @@ pub fn App() -> impl IntoElement {
     }
     store.watch_reminders();
     store.watch_links();
-    let content = move || {
+    app_window().id("main").title("Corvi").content(move || content(store))
+}
+
+/// A window's page: the vault's shell, or the welcome page without one.
+fn content(store: Store) -> impl IntoElement {
+    view()
+        .flex_1()
+        .bg(move || theme().background)
+        .text_color(move || theme().foreground)
+        .child(
+            when(move || store.vault_name.with(Option::is_some), shell::shell)
+                .otherwise(pages::welcome),
+        )
+        .child(shell::notice_bar())
+        .child(overlays::link_confirm())
+}
+
+/// Opens the vault at `root` in a window of its own, with its own tabs,
+/// history and session (desktops). A vault open already comes to the front.
+pub(crate) fn open_vault_window(root: std::path::PathBuf) {
+    use nsh_core::element::desktop::open_window;
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Kho".into());
+    let id = format!(
+        "vault-{:016x}",
+        corvi_core::text::fnv64(root.to_string_lossy().as_bytes())
+    );
+    open_window(app_window().id(id).title(format!("Corvi — {name}")).content(move || {
+        let store = Store::new();
+        provide_context(store);
+        store.open_vault(root.clone());
+        content(store)
+    }));
+}
+
+/// Shows the note `path` in a window of its own, beside the main one: the
+/// same pane as the second pane (desktops).
+pub(crate) fn open_note_window(store: Store, path: String) {
+    use nsh_core::element::desktop::open_window;
+    let title = store
+        .notes
+        .with_untracked(|n| n.iter().find(|r| r.path == path).map(|r| r.title.clone()))
+        .unwrap_or_else(|| path.clone());
+    let id = format!("note-{:016x}", corvi_core::text::fnv64(path.as_bytes()));
+    if !is_desktop() {
+        store.side.set(Some(path));
+        return;
+    }
+    open_window(app_window().id(id).title(title).content(move || {
+        provide_context(store);
+        let which = signal(Some(path.clone()));
         view()
             .flex_1()
             .bg(move || theme().background)
             .text_color(move || theme().foreground)
-            .child(
-                when(move || store.vault_name.with(Option::is_some), shell::shell)
-                    .otherwise(pages::welcome),
-            )
-            .child(shell::notice_bar())
-            .child(overlays::link_confirm())
-    };
-    app_window().id("main").title("Corvi").content(content)
+            .child(editor_pane::note_view(which))
+    }));
 }

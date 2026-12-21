@@ -5,14 +5,22 @@
 use std::sync::{Arc, OnceLock};
 
 use nsh_base::rich_editor::{
+    commands::{BoxCommand, set_block_type, wrap_in, wrap_in_list},
     extensions::{
-        ExtensionManager, kit,
+        Extension, ExtensionManager, GlobalAttributes, kit,
         link::{LinkOptions, link},
         markdown::markdown,
+        suggestion::{
+            SuggestionOptions, SuggestionTrigger, replace_suggestion, suggestion, suggestion_state,
+        },
     },
     formats::{DocFormat, MarkdownFormat},
-    model::{Node, Schema, Slice},
-    state::{EditorState, EditorStateConfig, TextSelection},
+    model::{AttrSpec, Fragment, Node, Schema, Slice},
+    state::{
+        ADD_TO_HISTORY, Decoration, DecorationSet, EditorState, PluginState, EditorStateConfig, PluginKey, PluginSpec, TextSelection,
+        Transaction,
+    },
+    tables::{commands::insert_table, is_in_table, selected_rect},
     view::{EditorSession, NodeViews},
 };
 use serde_json::json;
@@ -29,7 +37,24 @@ fn manager() -> &'static ExtensionManager {
             "underline": false, "highlight": false, "subscript": false, "superscript": false,
             "textStyle": false, "textAlign": false, "typography": false,
         }));
-        ExtensionManager::with_core(vec![starter, kit::table_kit()]).expect("the kits resolve")
+        // A table column's alignment (`:--:`) is its cells' paragraphs'
+        // `textAlign`; with no keys, so other paragraphs (which Markdown
+        // cannot align) never get one.
+        let cell_align = Extension::new("cellAlign").add_global_attributes(|_| {
+            let mut attr = AttrSpec::default();
+            attr.default = Some(serde_json::Value::Null);
+            let mut callout = AttrSpec::default();
+            callout.default = Some(serde_json::Value::Null);
+            vec![
+                GlobalAttributes::new(vec!["paragraph".into()], vec![("textAlign".into(), attr)]),
+                // The family of a `> [!kind]` callout, kept by `Callouts`.
+                GlobalAttributes::new(vec!["blockquote".into()], vec![("callout".into(), callout)]),
+            ]
+        });
+        // The starter kit colors code blocks by language already
+        // (`codeBlockHighlight`).
+        ExtensionManager::with_core(vec![starter, kit::table_kit(), cell_align])
+            .expect("the kits resolve")
     })
 }
 
@@ -49,29 +74,556 @@ fn parse(body: &str) -> Node {
         })
 }
 
-/// An editor over the body of `text`. `open` gets a link's target when one
-/// is pressed with Mod held (or read-only).
-pub fn session(text: &str, open: impl Fn(String) + Send + Sync + 'static) -> EditorSession {
+/// An editor over the body of `text`. `open` gets a link's target and its
+/// position when one is pressed with Mod held (or read-only).
+#[cfg(test)]
+pub fn session(text: &str, open: impl Fn(String, usize) + Send + Sync + 'static) -> EditorSession {
+    session_with(text, open, NodeViews::new())
+}
+
+/// [`session`] with the app's own views of some node types.
+pub fn session_with(
+    text: &str,
+    open: impl Fn(String, usize) + Send + Sync + 'static,
+    views: NodeViews,
+) -> EditorSession {
     let mut links = LinkOptions::default();
-    links.is_allowed_uri = Some(Arc::new(|_| true));
+    // Any scheme a note may link to, but none that runs code when pressed.
+    links.is_allowed_uri = Some(Arc::new(safe_uri));
     links.open = Some(Arc::new(move |p| {
-        open(p.href.clone());
+        open(p.href.clone(), p.pos);
         true
     }));
-    let mut plugins = markdown(Default::default());
+    // First: while a `/query` is open, its keys are the menu's, not the keymap's.
+    let mut plugins = vec![suggestion({
+        let mut o = SuggestionOptions::default();
+        o.key = SLASH.into();
+        let mut t = SuggestionTrigger::default();
+        t.char = "/".into();
+        o.trigger = t;
+        o.decoration_class = Some("text-primary".into());
+        o.capture_keys = ["ArrowUp", "ArrowDown", "Enter", "Tab"]
+            .map(String::from)
+            .to_vec();
+        o
+    })];
+    // `[[query` lists notes to link to (`WIKI`), titles with spaces included.
+    plugins.push(suggestion({
+        let mut o = SuggestionOptions::default();
+        o.key = WIKI.into();
+        let mut t = SuggestionTrigger::default();
+        t.char = "[[".into();
+        t.allow_spaces = true;
+        t.allowed_prefixes = None;
+        o.trigger = t;
+        o.decoration_class = Some("text-primary".into());
+        o.capture_keys = ["ArrowUp", "ArrowDown", "Enter", "Tab"]
+            .map(String::from)
+            .to_vec();
+        o
+    }));
+    plugins.extend(markdown(Default::default()));
     plugins.extend(manager().plugins());
     plugins.extend(link(links));
+    plugins.push(Arc::new(Callouts));
+    plugins.push(Arc::new(Folds));
     let config = EditorStateConfig::new(schema().clone())
         .doc(parse(md::split_frontmatter(text).1))
         .plugins(plugins);
-    EditorSession::new(
-        EditorState::create(config).expect("valid plugins and document"),
-        NodeViews::new(),
-    )
+    let state = EditorState::create(config).expect("valid plugins and document");
+    let session = EditorSession::new(state.clone(), views);
+    if let Some(tr) = sync_callouts(&state) {
+        let _ = session.dispatch(tr);
+    }
+    session
+}
+
+/// The `/` menu's plugin key.
+pub const SLASH: &str = "slash";
+
+/// A block the `/` menu makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    Text,
+    Heading(u8),
+    Bullets,
+    Numbers,
+    Tasks,
+    Quote,
+    Callout,
+    Code,
+    Table,
+    Divider,
+    Footnote,
+}
+
+/// The `/` menu: each block, its label and the words it is found by
+/// (accents and case aside, `text::fold`).
+pub const BLOCKS: [(Block, &str, &str); 13] = [
+    (Block::Text, "Văn bản", "text paragraph doan"),
+    (Block::Heading(1), "Tiêu đề 1", "h1 heading"),
+    (Block::Heading(2), "Tiêu đề 2", "h2 heading"),
+    (Block::Heading(3), "Tiêu đề 3", "h3 heading"),
+    (Block::Bullets, "Danh sách", "bullet list ul"),
+    (Block::Numbers, "Danh sách số", "number ordered list ol"),
+    (Block::Tasks, "Việc cần làm", "task todo checkbox"),
+    (Block::Quote, "Trích dẫn", "quote blockquote"),
+    (Block::Callout, "Callout", "ghi chu note tip canh bao"),
+    (Block::Code, "Khối code", "code block"),
+    (Block::Table, "Bảng", "table"),
+    (Block::Divider, "Đường kẻ", "divider hr rule"),
+    (Block::Footnote, "Chú thích cuối trang", "footnote"),
+];
+
+/// The blocks whose label or words hold `query`.
+pub fn slash_matches(query: &str) -> Vec<(Block, &'static str)> {
+    let q = corvi_core::text::fold(query.trim());
+    BLOCKS
+        .iter()
+        .filter(|(_, label, words)| {
+            corvi_core::text::fold(&format!("{label} {words}")).contains(&q)
+        })
+        .map(|(b, label, _)| (*b, *label))
+        .collect()
+}
+
+/// The `view:Name` / `query:…` a paragraph embeds when it holds just
+/// `![[view:Name]]` or `![[query:…]]` (a `wiki:!` link, `md::to_rich`).
+pub fn embedded(node: &Node) -> Option<String> {
+    if node.ty().name() != "paragraph" || node.child_count() != 1 {
+        return None;
+    }
+    let text = node.child(0);
+    let href = text
+        .marks()
+        .iter()
+        .find(|m| m.ty().name() == "link")?
+        .attrs()
+        .get("href")?
+        .as_str()?
+        .to_owned();
+    let target = href.strip_prefix("wiki:!")?;
+    (target.starts_with("view:") || target.starts_with("query:")).then(|| target.to_owned())
+}
+
+/// The `[[` link menu's plugin key.
+pub const WIKI: &str = "wiki";
+
+/// The active `/` query and where it starts, or `None`.
+pub fn slash_query(state: &EditorState) -> Option<(String, usize, Option<String>, u64)> {
+    menu_query(state, SLASH)
+}
+
+/// The active query of the menu `key` (`SLASH`, `WIKI`): its text, where it
+/// starts, the last key the menu took and how many it took.
+pub fn menu_query(state: &EditorState, key: &str) -> Option<(String, usize, Option<String>, u64)> {
+    let s = suggestion_state(state, key)?;
+    s.active.then(|| {
+        (
+            s.query.clone().unwrap_or_default(),
+            s.range.from,
+            s.last_key.clone(),
+            s.key_count,
+        )
+    })
+}
+
+/// Replaces the `[[query` with a link to `target` (shown as `label`), as
+/// `[[target|label]]` reads.
+pub fn apply_link(session: &EditorSession, target: &str, label: &str) {
+    let wiki = if target == label {
+        format!("[[{target}]] ")
+    } else {
+        format!("[[{target}|{label}]] ")
+    };
+    let doc = parse(&wiki);
+    let content = doc
+        .maybe_child(0)
+        .map(|p| p.content().clone())
+        .unwrap_or_else(Fragment::empty);
+    session.run(&replace_suggestion(WIKI, content));
+}
+
+/// Replaces the `/query` with `block`, the caret inside it.
+pub fn apply_block(session: &EditorSession, block: Block) {
+    session.run(&replace_suggestion(SLASH, Fragment::empty()));
+    let ty = |n: &str| schema().node_type(n).expect("the kit has it");
+    let run = |c: BoxCommand| session.run(&c);
+    match block {
+        Block::Text => run(set_block_type(ty("paragraph"), None)),
+        Block::Heading(l) => run(set_block_type(
+            ty("heading"),
+            Some([("level".to_owned(), serde_json::Value::from(l))].into()),
+        )),
+        Block::Bullets => run(wrap_in_list(ty("bulletList"), None)),
+        Block::Numbers => run(wrap_in_list(ty("orderedList"), None)),
+        Block::Tasks => run(wrap_in_list(ty("taskList"), None)),
+        Block::Quote => run(wrap_in(ty("blockquote"), None)),
+        Block::Callout => {
+            if run(wrap_in(ty("blockquote"), None)) {
+                let mut tr = session.state().tr();
+                tr.insert_text("[!note] ", None, None);
+                let _ = session.dispatch(tr);
+            }
+            true
+        }
+        Block::Code => run(set_block_type(ty("codeBlock"), None)),
+        Block::Table => {
+            let before = session.state().selection().from();
+            if run(insert_table(3, 3, true)) {
+                // The caret into the new table's first cell.
+                let state = session.state();
+                let mut cell = None;
+                state.doc().descendants(&mut |n, pos, _, _| {
+                    if cell.is_none() && pos >= before && n.ty().name() == "tableHeader" {
+                        cell = Some(pos + 2);
+                    }
+                    cell.is_none()
+                });
+                if let Some(at) = cell {
+                    let mut tr = state.tr();
+                    tr.set_selection(TextSelection::create(state.doc(), at, None));
+                    let _ = session.dispatch(tr);
+                }
+            }
+            true
+        }
+        Block::Divider => {
+            insert(session, "---\n");
+            true
+        }
+        Block::Footnote => {
+            add_footnote(session);
+            true
+        }
+    };
+    session.focus();
+}
+
+/// A new footnote: `[^n]` at the caret and `[^n]: ` as the note's last
+/// paragraph, the caret in it to write the note.
+fn add_footnote(session: &EditorSession) {
+    let state = session.state();
+    let mut n = 0;
+    state.doc().descendants(&mut |node, _, _, _| {
+        if let Some(id) = node
+            .text()
+            .and_then(|t| t.strip_prefix('^'))
+            .and_then(|t| t.parse::<u32>().ok())
+        {
+            n = n.max(id);
+        }
+        true
+    });
+    let n = n + 1;
+    insert(session, &format!("[^{n}]"));
+    let state = session.state();
+    let end = state.doc().content().size();
+    let mut tr = state.tr();
+    if tr
+        .insert(end, parse(&format!("[^{n}]: chú thích")).content().clone())
+        .is_ok()
+    {
+        let caret = tr.doc().content().size().saturating_sub(1);
+        let doc = tr.doc().clone();
+        tr.set_selection(TextSelection::create(&doc, caret, None))
+            .scroll_into_view();
+        let _ = session.dispatch(tr);
+    }
+}
+
+/// Whether the caret is in a table (its row and column commands apply).
+pub fn in_table(session: &EditorSession) -> bool {
+    is_in_table(&session.state())
+}
+
+/// Aligns the selected columns' cells: `left`, `center`, `right`, or
+/// `None` for the default (`| --- |`).
+pub fn align_columns(session: &EditorSession, align: Option<&str>) {
+    let state = session.state();
+    let Some(r) = selected_rect(&state) else {
+        return;
+    };
+    let mut whole = r.rect;
+    whole.top = 0;
+    whole.bottom = r.map.height;
+    let value = align.map_or(serde_json::Value::Null, serde_json::Value::from);
+    let mut tr = state.tr();
+    for cell in r.map.cells_in_rect(whole) {
+        let at = r.table_start + cell;
+        let Some(node) = state.doc().node_at(at) else {
+            continue;
+        };
+        node.for_each(&mut |child, offset, _| {
+            if child.ty().name() == "paragraph" {
+                let _ = tr.set_node_attribute(at + 1 + offset, "textAlign", value.clone());
+            }
+        });
+    }
+    let _ = session.dispatch(tr);
+}
+
+/// A callout's family, from its first line's `[!kind]`: what its look is
+/// keyed by (`blockquote[callout=tip]`).
+fn callout_family(quote: &Node) -> Option<&'static str> {
+    let first = quote.first_child()?.text_content();
+    let kind = first.strip_prefix("[!")?.split(']').next()?.to_lowercase();
+    Some(match kind.as_str() {
+        "tip" | "hint" | "important" | "success" | "check" | "done" => "tip",
+        "warning" | "caution" | "attention" | "question" | "help" | "faq" => "warning",
+        "danger" | "error" | "bug" | "failure" | "fail" | "missing" => "danger",
+        _ => "info",
+    })
+}
+
+/// The steps that bring each blockquote's `callout` in line with its text;
+/// none when they all are. Not an undo step: it follows the typing.
+fn sync_callouts(state: &EditorState) -> Option<Transaction> {
+    let mut tr = state.tr();
+    let mut changed = false;
+    state.doc().descendants(&mut |n, pos, _, _| {
+        if n.is_textblock() {
+            return false;
+        }
+        if n.ty().name() == "blockquote" {
+            let want = callout_family(n).map_or(serde_json::Value::Null, serde_json::Value::from);
+            if n.attrs().get("callout") != Some(&want)
+                && tr.set_node_attribute(pos, "callout", want).is_ok()
+            {
+                changed = true;
+            }
+        }
+        true
+    });
+    changed.then(|| {
+        tr.set_meta(ADD_TO_HISTORY, serde_json::Value::Bool(false));
+        tr
+    })
+}
+
+struct Callouts;
+
+impl PluginSpec for Callouts {
+    fn key(&self) -> PluginKey {
+        PluginKey::new("corviCallouts")
+    }
+
+    fn append_transaction(
+        &self,
+        trs: &[Transaction],
+        _old: &EditorState,
+        new: &EditorState,
+    ) -> Option<Transaction> {
+        trs.iter()
+            .any(|t| t.doc_changed())
+            .then(|| sync_callouts(new))
+            .flatten()
+    }
+}
+
+// -- folding ---------------------------------------------------------------
+
+const FOLD_META: &str = "corviFolds";
+
+/// What names a heading for its fold, the same in the editor and in the
+/// Markdown source: its folded text (markup left out), with `#n` from the
+/// second heading of that text on.
+pub fn heading_key(text: &str, seen: &mut Vec<String>) -> String {
+    let base: String = corvi_core::text::fold(text)
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let n = seen.iter().filter(|k| **k == base).count();
+    seen.push(base.clone());
+    if n == 0 { base } else { format!("{base}#{n}") }
+}
+
+/// The document's top-level headings: (position, level, key).
+fn headings(doc: &Node) -> Vec<(usize, u64, String)> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    doc.for_each(&mut |n, at, _| {
+        if n.ty().name() == "heading" {
+            let level = n.attrs().get("level").and_then(|l| l.as_u64()).unwrap_or(1);
+            out.push((at, level, heading_key(&n.text_content(), &mut seen)));
+        }
+    });
+    out
+}
+
+/// Folded headings, by key: their sections hide (a view state, never an
+/// edit or an undo step).
+struct Folds;
+
+impl PluginSpec for Folds {
+    fn key(&self) -> PluginKey {
+        PluginKey::new(FOLD_META)
+    }
+
+    fn init_state(&self, _: &EditorStateConfig, _: &EditorState) -> Option<PluginState> {
+        Some(Arc::new(Vec::<String>::new()))
+    }
+
+    fn apply_state(
+        &self,
+        tr: &Transaction,
+        value: &PluginState,
+        _: &EditorState,
+        _: &EditorState,
+    ) -> PluginState {
+        match tr.get_meta(FOLD_META).and_then(|v| v.as_array()) {
+            Some(keys) => Arc::new(
+                keys.iter()
+                    .filter_map(|k| k.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>(),
+            ),
+            None => value.clone(),
+        }
+    }
+
+    fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+        let folded = folds_of(state);
+        if folded.is_empty() {
+            return None;
+        }
+        let doc = state.doc();
+        let heads = headings(doc);
+        let mut decos = Vec::new();
+        let mut hide_until: Option<u64> = None;
+        doc.for_each(&mut |n, at, _| {
+            let end = at + n.node_size();
+            if let Some(&(_, level, ref key)) = heads.iter().find(|h| h.0 == at) {
+                if hide_until.is_some_and(|l| level <= l) {
+                    hide_until = None;
+                }
+                if hide_until.is_none() && folded.contains(key) {
+                    hide_until = Some(level);
+                    let mut a = std::collections::BTreeMap::new();
+                    a.insert("class".into(), json!("border-b border-dashed border-border pb-1"));
+                    decos.push(Decoration::node(at, end, a));
+                    return;
+                }
+            }
+            if hide_until.is_some() {
+                let mut a = std::collections::BTreeMap::new();
+                a.insert("class".into(), json!("hidden"));
+                decos.push(Decoration::node(at, end, a));
+            }
+        });
+        Some(DecorationSet::create(doc, decos))
+    }
+}
+
+fn folds_of(state: &EditorState) -> Vec<String> {
+    PluginKey::new(FOLD_META)
+        .get_state::<Vec<String>>(state)
+        .map(|v| (*v).clone())
+        .unwrap_or_default()
+}
+
+/// The keys of the folded headings.
+pub fn folds(session: &EditorSession) -> Vec<String> {
+    folds_of(&session.state())
+}
+
+/// Folds exactly the headings `keys` names.
+pub fn set_folds(session: &EditorSession, keys: &[String]) {
+    let mut tr = session.state().tr();
+    tr.set_meta(FOLD_META, json!(keys));
+    tr.set_meta(ADD_TO_HISTORY, json!(false));
+    let _ = session.dispatch(tr);
+}
+
+/// Folds or unfolds the `nth` heading (in document order); the keys after.
+pub fn toggle_fold(session: &EditorSession, nth: usize) -> Vec<String> {
+    let Some((_, _, key)) = headings(session.state().doc()).into_iter().nth(nth) else {
+        return folds(session);
+    };
+    let mut keys = folds(session);
+    match keys.iter().position(|k| *k == key) {
+        Some(i) => {
+            keys.remove(i);
+        }
+        None => keys.push(key),
+    }
+    set_folds(session, &keys);
+    keys
+}
+
+/// Which heading the caret is under (the last one before it), in order.
+pub fn heading_at_caret(session: &EditorSession) -> Option<usize> {
+    let state = session.state();
+    let from = state.selection().from();
+    headings(state.doc()).iter().rposition(|h| h.0 <= from)
+}
+
+/// The text of the text node at `pos`.
+fn link_run(doc: &Node, pos: usize) -> Option<String> {
+    let mut found = None;
+    doc.descendants(&mut |n, at, _, _| {
+        if found.is_some() {
+            return false;
+        }
+        if n.is_text() && at <= pos && pos < at + n.node_size() {
+            found = n.text().map(str::to_owned);
+        }
+        true
+    });
+    found
+}
+
+/// Moves to the other end of a footnote: from a reference (`fn:`) to its
+/// definition (`fnd:`), and back to the first reference.
+pub fn jump_footnote(session: &EditorSession, pos: usize, href: &str) {
+    let state = session.state();
+    let doc = state.doc();
+    let Some(id) = link_run(doc, pos) else { return };
+    let want = if href == "fn:" { "fnd:" } else { "fn:" };
+    let mut to = None;
+    doc.descendants(&mut |n, at, _, _| {
+        if to.is_some() {
+            return false;
+        }
+        let linked = n.marks().iter().any(|m| {
+            m.ty().name() == "link" && m.attrs().get("href").and_then(|h| h.as_str()) == Some(want)
+        });
+        if n.is_text() && linked && n.text() == Some(id.as_str()) {
+            to = Some(at);
+        }
+        true
+    });
+    let Some(at) = to else { return };
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(doc, at, None))
+        .scroll_into_view();
+    let _ = session.dispatch(tr);
+    session.focus();
 }
 
 /// The document as the note's Markdown body, ending in one newline (the
 /// editor keeps an empty paragraph last to type into).
+/// Not `javascript:`, `vbscript:` or an HTML `data:` URI (spaces and case
+/// ignored, as browsers do).
+fn safe_uri(uri: &str) -> bool {
+    let u: String = uri
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !(u.starts_with("javascript:") || u.starts_with("vbscript:") || u.starts_with("data:text/html"))
+}
+
+/// Pastes `text` as it is: a paragraph per line, nothing read as Markdown
+/// or HTML.
+pub fn paste_plain(session: &EditorSession, text: &str) {
+    let esc = |l: &str| l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let html: String = text.lines().map(|l| format!("<p>{}</p>", esc(l))).collect();
+    session.paste_html(&html);
+}
+
 pub fn body(session: &EditorSession) -> String {
     let md = md::from_rich(
         &MarkdownFormat::default()
@@ -135,9 +687,104 @@ pub fn go_to_heading(session: &EditorSession, nth: usize) {
         }
         true
     });
-    let Some(at) = at else { return };
+    if let Some(at) = at {
+        caret_to(session, at);
+    }
+}
+
+/// Puts the caret at the first `needle` in the text and scrolls to it.
+pub fn go_to_text(session: &EditorSession, needle: &str) {
+    let state = session.state();
+    let mut at = None;
+    state.doc().descendants(&mut |n, pos, _, _| {
+        if at.is_none() {
+            at = n
+                .text()
+                .and_then(|t| t.find(needle))
+                .map(|i| pos + n.text().unwrap()[..i].chars().count());
+        }
+        at.is_none()
+    });
+    if let Some(at) = at {
+        caret_to(session, at);
+    }
+}
+
+/// Moves the blocks the selection touches one place up or down among their
+/// siblings: list items with everything nested in them inside a list, else
+/// the document's blocks. One transaction, so one undo puts it back.
+pub fn move_blocks(session: &EditorSession, up: bool) -> bool {
+    let state = session.state();
+    let doc = state.doc();
+    let sel = state.selection();
+    let (Ok(a), Ok(b)) = (doc.resolve(sel.from()), doc.resolve(sel.to())) else {
+        return false;
+    };
+    let is_list = |n: &Node| {
+        matches!(n.ty().name(), "bulletList" | "orderedList" | "taskList")
+    };
+    let mut d = a.shared_depth(sel.to());
+    while d > 0 && !is_list(a.node(d)) {
+        d -= 1;
+    }
+    let parent = a.node(d);
+    let (i0, i1) = (a.index(d), b.index(d));
+    if (up && i0 == 0) || (!up && i1 + 1 >= parent.child_count()) {
+        return false;
+    }
+    let start = a.pos_at_index(i0, d);
+    let end = a.pos_at_index(i1 + 1, d);
+    let Ok(moved) = doc.slice(start, end, false) else {
+        return false;
+    };
     let mut tr = state.tr();
-    tr.set_selection(TextSelection::create(doc, at, None))
+    let (at, shift): (usize, isize) = if up {
+        let prev = parent.child(i0 - 1).node_size();
+        (start - prev, -(prev as isize))
+    } else {
+        let next = parent.child(i1 + 1).node_size();
+        (end + next - (end - start), next as isize)
+    };
+    if tr.delete(start, end).is_err() || tr.insert(at, moved.content).is_err() {
+        return false;
+    }
+    let map = |p: usize| (p as isize + shift).max(0) as usize;
+    let sel = TextSelection::create(tr.doc(), map(sel.anchor()), Some(map(sel.head())));
+    tr.set_selection(sel).scroll_into_view();
+    session.dispatch(tr).is_ok()
+}
+
+/// The `^id` of the text block the caret is in, given one at its end first
+/// when it has none (`"text ^id"`, as Obsidian writes block ids).
+pub fn block_id_at_caret(session: &EditorSession, fresh: &str) -> Option<String> {
+    let state = session.state();
+    let r = state.doc().resolve(state.selection().from()).ok()?;
+    if !r.parent().is_textblock() {
+        return None;
+    }
+    let text = r.parent().text_content();
+    if let Some(id) = corvi_core::md::block_id(&text) {
+        return Some(id.to_owned());
+    }
+    let mut tr = state.tr();
+    let end = r.end(r.depth);
+    tr.insert_text(&format!(" ^{fresh}"), Some(end), Some(end));
+    session.dispatch(tr).ok()?;
+    Some(fresh.to_owned())
+}
+
+/// The position of the top-level block the caret is in.
+pub fn block_at_caret(session: &EditorSession) -> Option<usize> {
+    let state = session.state();
+    let from = state.selection().from();
+    let r = state.doc().resolve(from).ok()?;
+    (r.depth >= 1).then(|| r.before(1))
+}
+
+fn caret_to(session: &EditorSession, at: usize) {
+    let state = session.state();
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(state.doc(), at, None))
         .scroll_into_view();
     let _ = session.dispatch(tr);
     session.focus();
@@ -150,9 +797,102 @@ mod tests {
     /// What a note looks like after a trip through the editor: the syntax
     /// Corvi relies on (frontmatter aside) comes back as it was.
     #[test]
+    fn pasted_html_keeps_no_code_and_plain_paste_keeps_marks_as_text() {
+        let s = session("", |_, _| {});
+        s.paste_html(
+            "<p>An <b>toàn</b><script>alert(1)</script> <a href=\"javascript:alert(1)\">x</a> <a href=\"https://a.vn\">y</a></p><style>p{}</style>",
+        );
+        let out = body_of(&s);
+        assert!(out.contains("**toàn**"), "{out}");
+        assert!(!out.contains("alert") && !out.contains("javascript"), "{out}");
+        assert!(out.contains("[y](https://a.vn)"), "{out}");
+        let s = session("", |_, _| {});
+        paste_plain(&s, "**không đậm**\n<b>thẻ</b>");
+        let out = body_of(&s);
+        // Raw: the file gets the text as it was, a paragraph per line.
+        assert_eq!(out.trim_end(), "**không đậm**\n\n<b>thẻ</b>");
+    }
+
+    #[test]
+    fn a_folded_heading_hides_its_section_up_to_the_next_one_as_high() {
+        let s = session("# A\n\na\n\n## B\n\nb\n\n### B1\n\nb1\n\n## C\n\nc\n", |_, _| {});
+        assert_eq!(toggle_fold(&s, 1), ["b"]);
+        let state = s.state();
+        let plugin = state
+            .plugins()
+            .iter()
+            .find(|p| p.key().name() == FOLD_META)
+            .cloned()
+            .unwrap();
+        let set = plugin.decorations(&state).unwrap();
+        let hidden: Vec<String> = set
+            .iter()
+            .filter(|d| format!("{:?}", d.kind).contains("hidden"))
+            .map(|d| state.doc().text_between(d.from, d.to, Some("\n"), None))
+            .collect();
+        assert_eq!(hidden, ["b", "B1", "b1"]);
+        assert_eq!(toggle_fold(&s, 1), Vec::<String>::new());
+        // Duplicate headings get keys of their own.
+        let mut seen = Vec::new();
+        assert_eq!(heading_key("**Ghi** chú", &mut seen), "ghi chu");
+        assert_eq!(heading_key("Ghi chú", &mut seen), "ghi chu#1");
+    }
+
+    #[test]
+    fn two_brackets_open_the_link_menu_and_a_choice_links() {
+        let s = session("Xem \n", |_, _| {});
+        go_to_text(&s, "Xem");
+        let mut tr = s.state().tr();
+        let end = s.state().doc().content().size() - 1;
+        tr.set_selection(TextSelection::create(s.state().doc(), end, None));
+        s.dispatch(tr).unwrap();
+        for ch in ["[", "[", "k", "e", " ", "h"] {
+            let mut tr = s.state().tr();
+            tr.insert_text(ch, None, None);
+            s.dispatch(tr).unwrap();
+        }
+        let q = menu_query(&s.state(), WIKI).map(|q| q.0);
+        assert_eq!(q.as_deref(), Some("ke h"));
+        apply_link(&s, "Kế hoạch Corvi", "Kế hoạch Corvi");
+        assert!(body_of(&s).contains("Xem[[Kế hoạch Corvi]]") || body_of(&s).contains("Xem [[Kế hoạch Corvi]]"));
+    }
+
+    #[test]
+    fn blocks_move_with_their_children_in_one_undo() {
+        use nsh_base::rich_editor::extensions::history::undo;
+        // Lines without the blank ones: what moved where.
+        let lines = |s: &EditorSession| {
+            body_of(s).lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("|")
+        };
+        let s = session("# T\n\nmột\n\nhai\n\n- a\n  - a1\n- b\n", |_, _| {});
+        go_to_text(&s, "hai");
+        assert!(move_blocks(&s, true));
+        assert_eq!(lines(&s), "# T|hai|một|- a|  - a1|- b");
+        // The caret came along: up again goes past the heading.
+        assert!(move_blocks(&s, true));
+        assert!(lines(&s).starts_with("hai|# T"));
+        // A list item moves with its nested items.
+        go_to_text(&s, "b");
+        assert!(move_blocks(&s, true));
+        assert!(lines(&s).ends_with("- b|- a|  - a1"), "{}", lines(&s));
+        assert!(!move_blocks(&s, true), "the first item stays");
+        // A selection over two paragraphs moves both.
+        let s = session("x\n\ny\n\nz\n", |_, _| {});
+        let doc = s.state().doc().clone();
+        let mut tr = s.state().tr();
+        tr.set_selection(TextSelection::create(&doc, 1, Some(5)));
+        s.dispatch(tr).unwrap();
+        assert!(move_blocks(&s, false));
+        assert_eq!(lines(&s), "z|x|y");
+        let st = s.state();
+        assert!(undo(&st, Some(&mut |tr| { s.dispatch(tr).unwrap(); })));
+        assert_eq!(lines(&s), "x|y|z");
+    }
+
+    #[test]
     fn a_note_survives_the_editor() {
         let body = "# Đo bộ nhập liệu\n\n- [ ] Thử gõ #telex 📅 2027-01-10\n- [x] Xong\n\nXem [[Kịch bản benchmark]] và [[Dự án#Mục tiêu|đây]], ![[ảnh.png]]\ndòng hai snake_case\n\n#tag ở đầu\n\n```rust\nlet x = [[1]];\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n";
-        let s = session(&format!("---\nstatus: doing\n---\n{body}"), |_| {});
+        let s = session(&format!("---\nstatus: doing\n---\n{body}"), |_, _| {});
         let out = body_of(&s);
         assert!(
             out.contains("[[Kịch bản benchmark]] và [[Dự án#Mục tiêu|đây]], ![[ảnh.png]]"),
@@ -171,6 +911,52 @@ mod tests {
         assert_eq!(body_of(&s), "- [x] một\n");
         insert(&s, "Xem [[A]]");
         assert!(body_of(&s).contains("[[A]]"));
+    }
+
+    /// Syntax the editor's Markdown has no node for still comes back as typed.
+    #[test]
+    fn callouts_footnotes_highlights_html_and_alignment_survive() {
+        let body = "> [!note]- Tiêu đề\n> Nội dung callout\n\nCó ==tô sáng== và chú thích[^1].\n\n[^1]: Chú thích một.\n\nĐoạn có id ^abc123\n\n![[Note khác#Mục]]\n\n<details><summary>Gập</summary>\n\nẨn bên trong\n\n</details>\n\n| a \\| b | c |\n| :--- | ---: |\n|  | 2 |\n";
+        let s = session(body, |_, _| {});
+        assert_eq!(body_of(&s), body);
+    }
+
+    #[test]
+    fn callouts_get_their_family_and_footnotes_jump_both_ways() {
+        let s = session(
+            "> [!warning] Cẩn thận\n\n> trích dẫn thường\n\nA[^n] B.\n\n[^n]: Định nghĩa.\n",
+            |_, _| {},
+        );
+        let state = s.state();
+        let doc = state.doc();
+        let families: Vec<_> = (0..doc.child_count())
+            .map(|i| doc.child(i))
+            .filter(|n| n.ty().name() == "blockquote")
+            .map(|n| n.attrs().get("callout").cloned())
+            .collect();
+        assert_eq!(
+            families,
+            [
+                Some(serde_json::json!("warning")),
+                Some(serde_json::Value::Null)
+            ]
+        );
+        let at = |s: &EditorSession, text: &str| {
+            let mut found = 0;
+            s.state().doc().descendants(&mut |n, pos, _, _| {
+                if n.text().is_some_and(|t| t.contains(text)) && found == 0 {
+                    found = pos;
+                }
+                true
+            });
+            found
+        };
+        let reference = at(&s, "^n");
+        jump_footnote(&s, reference, "fn:");
+        let def = s.state().selection().from();
+        assert!(def > reference, "moved to the definition");
+        jump_footnote(&s, def, "fnd:");
+        assert_eq!(s.state().selection().from(), reference, "and back");
     }
 
     fn body_of(s: &EditorSession) -> String {

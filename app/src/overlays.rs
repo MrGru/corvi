@@ -20,15 +20,6 @@ pub fn overlays() -> impl IntoElement {
         move || {
             let close = move || store.overlay.set(Overlay::None);
             let wide = move || is_desktop() && window().width.0 >= 640.0;
-            let enter = || {
-                if reduce_motion() {
-                    MotionSpec::from(MotionPreset::FadeIn)
-                } else {
-                    MotionSpec::new(KeyframeTiming::new(ui::motion::FAST).easing(Easing::EaseOut))
-                        .values(MotionChannel::Opacity, [0.0, 1.0])
-                        .values(MotionChannel::Scale, [0.97, 1.0])
-                }
-            };
             dialog()
                 .on_cancel(close)
                 .flex_1()
@@ -71,7 +62,7 @@ pub fn overlays() -> impl IntoElement {
                                         s.flex_1().max_h(percentage(1.0)).rounded_none()
                                     }
                                 })
-                                .bind_motion(&motion().entering(enter()))
+                                .bind_motion(&motion().entering(ui::motion::popup_enter()))
                                 .child(dynamic(move || match store.overlay.get() {
                                     Overlay::Switcher => switcher().into_element(),
                                     Overlay::Palette => palette().into_element(),
@@ -81,6 +72,11 @@ pub fn overlays() -> impl IntoElement {
                                     Overlay::Rename => rename().into_element(),
                                     Overlay::Template => templates().into_element(),
                                     Overlay::Settings => settings().into_element(),
+                                    Overlay::Extract => extract().into_element(),
+                                    Overlay::Merge => merge().into_element(),
+                                    Overlay::SaveWorkspace => save_workspace().into_element(),
+                                    Overlay::Workspaces => workspaces().into_element(),
+                                    Overlay::Keys => keys().into_element(),
                                     Overlay::None => view().into_element(),
                                 })),
                         ),
@@ -89,9 +85,9 @@ pub fn overlays() -> impl IntoElement {
     )
 }
 
-const ITEM_CLASS: &str = "flex-row items-center px-3 py-2 mx-1 rounded-md text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground hover:bg-accent/60";
-const GROUP_CLASS: &str = "px-3 pt-3 pb-1 text-xs font-semibold text-muted-foreground";
-const SEARCH_CLASS: &str = "h-11 px-4 text-base text-foreground";
+const ITEM_CLASS: &str = "flex-row items-center px-3 py-2 mx-2 rounded-md text-sm text-popover-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground hover:bg-accent";
+const GROUP_CLASS: &str = "px-4 pt-3 pb-1 text-xs font-semibold tracking-wide text-muted-foreground";
+const SEARCH_CLASS: &str = "h-11 mx-3 mt-3 mb-1 px-3 rounded-lg border border-ring text-base text-foreground";
 
 /// Notes by title, accents optional; Enter on no match creates the note.
 fn switcher() -> impl IntoElement {
@@ -139,7 +135,7 @@ fn switcher() -> impl IntoElement {
             items.set(list);
         });
     });
-    command()
+    let list = command()
         .items(move || items.get())
         .filterable(false)
         .placeholder("Mở note… (gõ không dấu cũng được)")
@@ -159,7 +155,33 @@ fn switcher() -> impl IntoElement {
         })
         .on_cancel(move || store.overlay.set(Overlay::None))
         .empty(ui::muted("Không có note nào khớp.").p_4())
-        .h(px(420.0))
+        .h(px(380.0));
+    with_hints(list)
+}
+
+/// A list overlay with the keys that work in it, under the list.
+fn with_hints(list: impl IntoElement) -> View {
+    let hint = |keys: &'static str, what: &'static str| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(ui::muted(keys).font_weight(FontWeight::SEMIBOLD))
+            .child(ui::muted(what))
+    };
+    view().child(list).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(move || theme().border)
+            .child(hint("↑↓", "Di chuyển"))
+            .child(hint("↵", "Chọn"))
+            .child(hint("Esc", "Đóng")),
+    )
 }
 
 /// Every command, with its shortcut.
@@ -172,13 +194,13 @@ fn palette() -> impl IntoElement {
             let mut item = CommandItem::new(c.id, c.label)
                 .group(c.group)
                 .disabled(c.needs_note && !has_note);
-            if let Some(k) = c.shortcut {
+            if let Some(k) = commands::shortcut_of(c) {
                 item = item.shortcut(k);
             }
             item.keywords([corvi_core::text::fold(c.label)])
         })
         .collect();
-    command()
+    let list = command()
         .items(items)
         .placeholder("Gõ tên lệnh…")
         .auto_focus(true)
@@ -189,7 +211,8 @@ fn palette() -> impl IntoElement {
         .on_select(move |id: &SharedString| commands::run(store, id))
         .on_cancel(move || store.overlay.set(Overlay::None))
         .empty(ui::muted("Không có lệnh nào khớp.").p_4())
-        .h(px(420.0))
+        .h(px(380.0));
+    with_hints(list)
 }
 
 fn header(title: &'static str) -> View {
@@ -207,7 +230,7 @@ fn header(title: &'static str) -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .role(AccessibilityRole::Header),
         )
-        .child(ui::icon_btn("✕", "Đóng", move || {
+        .child(ui::icon_btn(ui::Icon::Close, "Đóng", move || {
             store.overlay.set(Overlay::None)
         }))
 }
@@ -410,13 +433,24 @@ pub fn link_confirm() -> impl IntoElement {
         move || {
             let what = move || {
                 store.pending_link.with(|l| match l {
-                    Some(DeepLink::New { folder, title, text }) => format!(
+                    Some(DeepLink::New {
+                        folder,
+                        title,
+                        text,
+                    }) => format!(
                         "Một liên kết bên ngoài muốn tạo note “{title}”{} với {} ký tự nội dung.",
-                        if folder.is_empty() { String::new() } else { format!(" trong {folder}") },
+                        if folder.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" trong {folder}")
+                        },
                         text.chars().count()
                     ),
                     Some(DeepLink::Append { path, text }) => {
-                        format!("Một liên kết bên ngoài muốn nối {} ký tự vào cuối “{path}”.", text.chars().count())
+                        format!(
+                            "Một liên kết bên ngoài muốn nối {} ký tự vào cuối “{path}”.",
+                            text.chars().count()
+                        )
                     }
                     _ => String::new(),
                 })
@@ -460,12 +494,17 @@ pub fn link_confirm() -> impl IntoElement {
                                 .justify_end()
                                 .gap_2()
                                 .child(ui::btn("Từ chối", Variant::Ghost, Size::Md, deny))
-                                .child(ui::btn("Cho phép", Variant::Primary, Size::Md, move || {
-                                    if let Some(l) = store.pending_link.get_untracked() {
-                                        store.pending_link.set(None);
-                                        store.follow_link(l);
-                                    }
-                                })),
+                                .child(ui::btn(
+                                    "Cho phép",
+                                    Variant::Primary,
+                                    Size::Md,
+                                    move || {
+                                        if let Some(l) = store.pending_link.get_untracked() {
+                                            store.pending_link.set(None);
+                                            store.follow_link(l);
+                                        }
+                                    },
+                                )),
                         ),
                 )
         },
@@ -501,6 +540,326 @@ fn rename() -> impl IntoElement {
                     .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || store.overlay.set(Overlay::None)))
                     .child(ui::btn("Đổi tên", Variant::Primary, Size::Md, apply).disabled(move || name.with(|n| n.trim().is_empty() || *n == current))),
             ),
+    )
+}
+
+/// The notes a split or merge rewrites, before it does.
+fn link_preview(paths: Signal<Option<Vec<String>>>) -> impl IntoElement {
+    view()
+        .gap_1()
+        .child(ui::muted(move || {
+            SharedString::from(match paths.with(|p| p.as_ref().map(Vec::len)) {
+                None => "Đang xem các liên kết sẽ đổi…".to_owned(),
+                Some(0) => "Không note nào khác cần sửa liên kết.".to_owned(),
+                Some(n) => format!("Liên kết sẽ được sửa trong {n} note:"),
+            })
+        }))
+        .child(each(
+            move || paths.get().unwrap_or_default(),
+            |p| p.clone(),
+            |p, _| ui::muted(move || SharedString::from(format!("• {}", p.get()))).pl_2(),
+        ))
+}
+
+/// Cuts a heading's section into a note beside this one, a link left in
+/// its place; links to that heading follow it.
+fn extract() -> impl IntoElement {
+    let store = store();
+    let outline = store.inspector.get_untracked().outline;
+    let first = store
+        .extract_line
+        .get_untracked()
+        .or(outline.first().map(|h| h.line));
+    let line = signal(first);
+    let name = signal(
+        outline
+            .iter()
+            .find(|h| Some(h.line) == first)
+            .map(|h| h.text.clone())
+            .unwrap_or_default(),
+    );
+    let plan = signal(None::<Vec<String>>);
+    effect(move || {
+        let Some(l) = line.get() else { return };
+        plan.set(None);
+        store.spawn(async move { plan.set(Some(store.extract_plan(l).await)) });
+    });
+    let apply = move || {
+        let (Some(l), n) = (line.get_untracked(), name.get_untracked()) else {
+            return;
+        };
+        if n.trim().is_empty() {
+            return;
+        }
+        store.overlay.set(Overlay::None);
+        store.extract_section(l, n.trim().to_owned());
+    };
+    let heads = outline.clone();
+    view().child(header("Tách mục thành note")).child(
+        scroll().max_h(px(480.0)).child(
+            view()
+                .p_4()
+                .gap_3()
+                .child(ui::muted("Mục"))
+                .child(
+                    view()
+                        .gap_1()
+                        .role(AccessibilityRole::Radiogroup)
+                        .label("Mục cần tách")
+                        .children(heads.into_iter().map(move |h| {
+                            let (l, text) = (h.line, h.text.clone());
+                            let pad = (h.level.saturating_sub(1)) as f32 * 12.0;
+                            ui::row(move || line.get() == Some(l), move || {
+                                line.set(Some(l));
+                                name.set(text.clone());
+                            })
+                            .role(AccessibilityRole::Radio)
+                            .child(view().w(px(pad)))
+                            .child(ui::row_label(h.text.clone()))
+                        })),
+                )
+                .child(when(
+                    move || outline.is_empty(),
+                    || ui::muted("Note này chưa có tiêu đề để tách."),
+                ))
+                .child(
+                    ui::field("Tên note mới", name)
+                        .test_id("extract-name")
+                        .on_submit(move |_: &str| apply()),
+                )
+                .child(link_preview(plan))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || {
+                            store.overlay.set(Overlay::None)
+                        }))
+                        .child(
+                            ui::btn("Tách", Variant::Primary, Size::Md, apply).disabled(move || {
+                                line.get().is_none() || name.with(|n| n.trim().is_empty())
+                            }),
+                        ),
+                ),
+        ),
+    )
+}
+
+/// Picks a note, shows the links that will follow it, then appends it to
+/// the open note and moves it to the trash.
+fn merge() -> impl IntoElement {
+    let store = store();
+    let chosen = signal(None::<String>);
+    let plan = signal(None::<Vec<String>>);
+    let items = signal(Vec::<CommandItem>::new());
+    let open = store.open_path().unwrap_or_default();
+    items.set(
+        store
+            .notes
+            .get_untracked()
+            .into_iter()
+            .filter(|n| n.path != open)
+            .map(|n| CommandItem::new(n.path.clone(), n.title.clone()))
+            .collect(),
+    );
+    dynamic(move || match chosen.get() {
+        None => command()
+            .items(move || items.get())
+            .placeholder("Gộp note nào vào note này?")
+            .auto_focus(true)
+            .accessibility_label("Chọn note để gộp")
+            .search_class(SEARCH_CLASS)
+            .item_class(ITEM_CLASS)
+            .on_select(move |id: &SharedString| {
+                let from = id.to_string();
+                chosen.set(Some(from.clone()));
+                store.spawn(async move { plan.set(Some(store.merge_plan(from).await)) });
+            })
+            .on_cancel(move || store.overlay.set(Overlay::None))
+            .h(px(320.0))
+            .into_element(),
+        Some(from) => {
+            let f = from.clone();
+            view()
+                .child(header("Gộp note"))
+                .child(
+                    view()
+                        .p_4()
+                        .gap_3()
+                        .child(ui::row_label(format!(
+                            "Nội dung của “{from}” được nối vào cuối note này, rồi “{from}” vào thùng rác (khôi phục được)."
+                        )))
+                        .child(link_preview(plan))
+                        .child(
+                            view()
+                                .flex_row()
+                                .justify_end()
+                                .gap_2()
+                                .child(ui::btn("Chọn note khác", Variant::Ghost, Size::Md, move || {
+                                    chosen.set(None);
+                                    plan.set(None);
+                                }))
+                                .child(ui::btn("Gộp", Variant::Primary, Size::Md, move || {
+                                    store.overlay.set(Overlay::None);
+                                    store.merge_into_open(f.clone());
+                                })),
+                        ),
+                )
+                .into_element()
+        }
+    })
+}
+
+/// Names the current layout and saves it.
+fn save_workspace() -> impl IntoElement {
+    let store = store();
+    let name = signal(String::new());
+    let apply = move || {
+        let n = name.get_untracked();
+        if n.trim().is_empty() {
+            return;
+        }
+        store.overlay.set(Overlay::None);
+        store.save_workspace(n.trim().to_owned());
+    };
+    view().child(header("Lưu workspace")).child(
+        view()
+            .p_4()
+            .gap_3()
+            .child(
+                ui::field("Tên workspace", name)
+                    .test_id("workspace-name")
+                    .auto_focus(true)
+                    .on_submit(move |_: &str| apply()),
+            )
+            .child(ui::muted("Giữ các tab, note đang mở, pane bên và thanh nào đang hiện. Cùng tên thì ghi đè."))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || store.overlay.set(Overlay::None)))
+                    .child(ui::btn("Lưu", Variant::Primary, Size::Md, apply).disabled(move || name.with(|n| n.trim().is_empty()))),
+            ),
+    )
+}
+
+/// The saved layouts; choosing one switches to it.
+fn workspaces() -> impl IntoElement {
+    let store = store();
+    let items = signal(Vec::<CommandItem>::new());
+    store.spawn(async move {
+        let all = store.workspaces().await;
+        items.set(
+            all.into_iter()
+                .map(|w| {
+                    let n = w.tabs.len();
+                    CommandItem::new(w.name.clone(), format!("{} · {n} tab", w.name))
+                })
+                .collect(),
+        );
+    });
+    command()
+        .items(move || items.get())
+        .placeholder("Chuyển sang workspace…")
+        .auto_focus(true)
+        .accessibility_label("Chọn workspace")
+        .search_class(SEARCH_CLASS)
+        .item_class(ITEM_CLASS)
+        .on_select(move |id: &SharedString| {
+            store.overlay.set(Overlay::None);
+            store.open_workspace(id.to_string());
+        })
+        .on_cancel(move || store.overlay.set(Overlay::None))
+        .empty(ui::muted("Chưa lưu workspace nào. Dùng lệnh “Lưu workspace…”.").p_4())
+        .h(px(320.0))
+}
+
+/// Every command with its shortcut; one at a time takes a new one, which
+/// must not be another command's.
+fn keys() -> impl IntoElement {
+    let store = store();
+    let rev = signal(0_u32);
+    let editing = signal(None::<&'static str>);
+    let draft = signal(String::new());
+    let problem = signal(None::<String>);
+    let shown = move |c: &'static commands::Cmd| {
+        rev.get();
+        commands::shortcut_of(c).unwrap_or_else(|| "—".into())
+    };
+    let save = move |key: Option<String>| {
+        let Some(id) = editing.get_untracked() else { return };
+        if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) {
+            match commands::check_key(id, k) {
+                Err(e) => return problem.set(Some(format!("Không phải tổ hợp phím: {e}"))),
+                Ok(Some(other)) => {
+                    return problem.set(Some(format!(
+                        "Trùng với “{}”. Đổi phím của lệnh đó trước.",
+                        other.label
+                    )));
+                }
+                Ok(None) => {}
+            }
+        }
+        commands::set_key(store, id, key);
+        problem.set(None);
+        editing.set(None);
+        rev.update(|r| *r += 1);
+    };
+    view().child(header("Phím tắt")).child(
+        scroll().max_h(px(520.0)).child(
+            view()
+                .p_2()
+                .children(commands::ALL.iter().map(move |c| {
+                    let id = c.id;
+                    view()
+                        .child(
+                            ui::row(move || editing.get() == Some(id), move || {
+                                editing.set(Some(id));
+                                draft.set(commands::shortcut_of(c).unwrap_or_default());
+                                problem.set(None);
+                            })
+                            .child(ui::row_label(c.label).flex_1())
+                            .child(ui::muted(move || SharedString::from(shown(c)))),
+                        )
+                        .child(when(
+                            move || editing.get() == Some(id),
+                            move || {
+                                view()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2()
+                                    .child(
+                                        ui::field("vd. mod+shift+k", draft)
+                                            .test_id("key-field")
+                                            .auto_focus(true)
+                                            .on_submit(move |_: &str| save(Some(draft.get_untracked().trim().to_owned()))),
+                                    )
+                                    .child(when(
+                                        move || problem.with(Option::is_some),
+                                        move || {
+                                            ui::banner(
+                                                move || SharedString::from(problem.get().unwrap_or_default()),
+                                                true,
+                                            )
+                                        },
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_2()
+                                            .justify_end()
+                                            .child(ui::btn("Mặc định", Variant::Ghost, Size::Sm, move || save(None)))
+                                            .child(ui::btn("Bỏ phím", Variant::Ghost, Size::Sm, move || save(Some(String::new()))))
+                                            .child(ui::btn("Đặt", Variant::Primary, Size::Sm, move || {
+                                                save(Some(draft.get_untracked().trim().to_owned()))
+                                            })),
+                                    )
+                            },
+                        ))
+                })),
+        ),
     )
 }
 
@@ -615,6 +974,20 @@ fn settings() -> impl IntoElement {
                         Box::new(move || s.with(|s| !s.wrap)),
                         Box::new(move || store.set_settings(|s| s.wrap = false)),
                     )),
-            ),
+            )
+            .child(
+                row("Chính tả")
+                    .child(choice(
+                        "Tự sửa khi gõ",
+                        Box::new(move || s.with(|s| s.spellcheck)),
+                        Box::new(move || store.set_settings(|s| s.spellcheck = true)),
+                    ))
+                    .child(choice(
+                        "Tắt",
+                        Box::new(move || s.with(|s| !s.spellcheck)),
+                        Box::new(move || store.set_settings(|s| s.spellcheck = false)),
+                    )),
+            )
+            .child(ui::muted("Dùng bộ sửa chính tả của hệ thống khi soạn trực quan; luôn tắt trong khối code và Markdown nguồn. Có thể vướng bộ gõ tiếng Việt, nên mặc định tắt.")),
     )
 }

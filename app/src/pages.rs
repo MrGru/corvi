@@ -110,7 +110,30 @@ pub fn search() -> impl IntoElement {
             view()
                 .px_6()
                 .gap_1()
-                .child(ui::field("Tìm… (bỏ dấu cũng được: “ke hoach”), \"cụm từ\", -loại, tag:, path:, title:", query).auto_focus(true).test_id("search-field"))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ui::field("Tìm… (bỏ dấu cũng được: “ke hoach”), \"cụm từ\", -loại, tag:, path:, title:, task:, /regex/", query)
+                                .flex_1()
+                                .auto_focus(true)
+                                .test_id("search-field"),
+                        )
+                        .child(
+                            ui::btn(
+                                move || {
+                                    let saved = store.favorites.with(|f| f.contains(&format!("?{}", query.get().trim())));
+                                    SharedString::from(if saved { "★ Đã lưu" } else { "☆ Lưu truy vấn" })
+                                },
+                                Variant::Ghost,
+                                Size::Sm,
+                                move || store.toggle_bookmark(format!("?{}", query.get_untracked().trim())),
+                            )
+                            .disabled(move || query.with(|q| q.trim().is_empty())),
+                        ),
+                )
                 .child(ui::muted(move || {
                     SharedString::from(if busy.get() {
                         "Đang tìm…".to_owned()
@@ -188,7 +211,13 @@ pub fn tasks() -> impl IntoElement {
         ui::btn(label, Variant::Ghost, Size::Sm, move || filter.set(f))
             .test_id(&format!("tasks-{label}"))
             .selected(move || filter.get() == f)
-            .style_with(move |s| if filter.get() == f { s.bg(theme().secondary) } else { s })
+            .style_with(move |s| {
+                if filter.get() == f {
+                    s.bg(theme().secondary)
+                } else {
+                    s
+                }
+            })
     };
     page("Việc cần làm")
         .child(
@@ -203,7 +232,9 @@ pub fn tasks() -> impl IntoElement {
                 .child(choice("Hôm nay", TaskFilter::Today))
                 .child(choice("Tất cả", TaskFilter::All))
                 .child(view().flex_1())
-                .child(ui::muted("Ưu tiên 🔺⏫🔼🔽⏬ · hạn 📅 2027-01-31 · nhắc ⏰ 2027-01-31 09:00")),
+                .child(ui::muted(
+                    "Ưu tiên 🔺⏫🔼🔽⏬ · hạn 📅 2027-01-31 · nhắc ⏰ 2027-01-31 09:00",
+                )),
         )
         .child(
             list(
@@ -215,7 +246,9 @@ pub fn tasks() -> impl IntoElement {
                         task.with(|t| t.as_ref().map(f).unwrap_or_default())
                     };
                     let snooze = move |at: Option<String>| {
-                        let Some(t) = task.get_untracked() else { return };
+                        let Some(t) = task.get_untracked() else {
+                            return;
+                        };
                         store.spawn(async move {
                             if store.snooze(t, at).await {
                                 reload();
@@ -223,10 +256,14 @@ pub fn tasks() -> impl IntoElement {
                         });
                     };
                     let in_minutes = move |m: i64| {
-                        (chrono::Local::now() + chrono::Duration::minutes(m)).format("%Y-%m-%d %H:%M").to_string()
+                        (chrono::Local::now() + chrono::Duration::minutes(m))
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
                     };
                     let tomorrow = move || {
-                        (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d 09:00").to_string()
+                        (chrono::Local::now() + chrono::Duration::days(1))
+                            .format("%Y-%m-%d 09:00")
+                            .to_string()
                     };
                     view()
                         .flex_row()
@@ -257,7 +294,9 @@ pub fn tasks() -> impl IntoElement {
                                 SharedString::from(task.with(|t| {
                                     t.as_ref()
                                         .and_then(|t| t.priority)
-                                        .and_then(|p| corvi_core::md::PRIORITIES.iter().find(|(_, l)| *l == p))
+                                        .and_then(|p| {
+                                            corvi_core::md::PRIORITIES.iter().find(|(_, l)| *l == p)
+                                        })
                                         .map_or("", |(m, _)| m)
                                 }))
                             })
@@ -268,7 +307,9 @@ pub fn tasks() -> impl IntoElement {
                                 .flex_1()
                                 .child(
                                     ui::row_label(move || {
-                                        SharedString::from(crate::actions::clean_task_text(&get(|t| t.text.clone())))
+                                        SharedString::from(crate::actions::clean_task_text(&get(
+                                            |t| t.text.clone(),
+                                        )))
                                     })
                                     .style_with(move |s| {
                                         if done() {
@@ -279,21 +320,39 @@ pub fn tasks() -> impl IntoElement {
                                     }),
                                 )
                                 .child(when(
-                                    move || task.with(|t| t.as_ref().is_some_and(|t| t.due.is_some())),
+                                    move || {
+                                        task.with(|t| t.as_ref().is_some_and(|t| t.due.is_some()))
+                                    },
                                     move || {
                                         let late = move || {
                                             task.with(|t| {
-                                                t.as_ref().is_some_and(|t| !t.done && t.due.as_deref().is_some_and(|d| d < today().as_str()))
+                                                t.as_ref().is_some_and(|t| {
+                                                    !t.done
+                                                        && t.due
+                                                            .as_deref()
+                                                            .is_some_and(|d| d < today().as_str())
+                                                })
                                             })
                                         };
                                         ui::badge(move || {
                                             SharedString::from(format!(
                                                 "📅 {}{}",
-                                                task.with(|t| t.as_ref().and_then(|t| t.due.clone()).unwrap_or_default()),
+                                                task.with(|t| t
+                                                    .as_ref()
+                                                    .and_then(|t| t.due.clone())
+                                                    .unwrap_or_default()),
                                                 if late() { " · quá hạn" } else { "" }
                                             ))
                                         })
-                                        .style_with(move |s| if late() { s.bg(theme().destructive.opacity(0.14)) } else { s })
+                                        .style_with(
+                                            move |s| {
+                                                if late() {
+                                                    s.bg(theme().destructive.opacity(0.14))
+                                                } else {
+                                                    s
+                                                }
+                                            },
+                                        )
                                     },
                                 ))
                                 .child(
@@ -315,17 +374,25 @@ pub fn tasks() -> impl IntoElement {
                                 })
                                 .trigger(
                                     ui::muted(move || {
-                                        SharedString::from(match get(|t| t.remind.clone().unwrap_or_default()) {
-                                            r if r.is_empty() => "⏰ Nhắc…".to_owned(),
-                                            r => format!("⏰ {r}"),
-                                        })
+                                        SharedString::from(
+                                            match get(|t| t.remind.clone().unwrap_or_default()) {
+                                                r if r.is_empty() => "⏰ Nhắc…".to_owned(),
+                                                r => format!("⏰ {r}"),
+                                            },
+                                        )
                                     })
                                     .px_2()
                                     .py_1(),
                                 )
-                                .child(menu_row("Sau 10 phút", move || snooze(Some(in_minutes(10)))))
-                                .child(menu_row("Sau 1 giờ", move || snooze(Some(in_minutes(60)))))
-                                .child(menu_row("Sáng mai 09:00", move || snooze(Some(tomorrow()))))
+                                .child(menu_row("Sau 10 phút", move || {
+                                    snooze(Some(in_minutes(10)))
+                                }))
+                                .child(menu_row("Sau 1 giờ", move || {
+                                    snooze(Some(in_minutes(60)))
+                                }))
+                                .child(menu_row("Sáng mai 09:00", move || {
+                                    snooze(Some(tomorrow()))
+                                }))
                                 .child(menu_row("Bỏ nhắc", move || snooze(None))),
                         )
                 },
@@ -379,7 +446,12 @@ pub fn properties() -> impl IntoElement {
     let last = signal(None::<crate::actions::KeyRename>);
     let busy = signal(false);
     let preview = move || {
-        let (Some(from), to) = (editing.get_untracked(), new_name.get_untracked().trim().to_owned()) else { return };
+        let (Some(from), to) = (
+            editing.get_untracked(),
+            new_name.get_untracked().trim().to_owned(),
+        ) else {
+            return;
+        };
         if !corvi_core::md::is_key(&to) || to == from {
             store.say(format!("“{to}” không dùng được làm tên thuộc tính."), true);
             return;
@@ -390,7 +462,12 @@ pub fn properties() -> impl IntoElement {
         });
     };
     let apply = move || {
-        let (Some(from), to) = (editing.get_untracked(), new_name.get_untracked().trim().to_owned()) else { return };
+        let (Some(from), to) = (
+            editing.get_untracked(),
+            new_name.get_untracked().trim().to_owned(),
+        ) else {
+            return;
+        };
         busy.set(true);
         store.spawn(async move {
             let r = store.rename_key(from, to).await;
@@ -438,7 +515,7 @@ pub fn properties() -> impl IntoElement {
                             reload();
                         });
                     }))
-                    .child(ui::icon_btn("×", "Đóng thông báo", move || last.set(None)))
+                    .child(ui::icon_btn(ui::Icon::Close, "Đóng thông báo", move || last.set(None)))
             },
         ))
         .child(
