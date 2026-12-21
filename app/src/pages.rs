@@ -122,10 +122,11 @@ pub fn search() -> impl IntoElement {
                                 .test_id("search-field"),
                         )
                         .child(
-                            ui::btn(
+                            ui::btn_icon(
+                                ui::Icon::Star,
                                 move || {
                                     let saved = store.favorites.with(|f| f.contains(&format!("?{}", query.get().trim())));
-                                    SharedString::from(if saved { "★ Đã lưu" } else { "☆ Lưu truy vấn" })
+                                    SharedString::from(if saved { "Đã lưu" } else { "Lưu truy vấn" })
                                 },
                                 Variant::Ghost,
                                 Size::Sm,
@@ -290,19 +291,6 @@ pub fn tasks() -> impl IntoElement {
                             });
                         }))
                         .child(
-                            ui::muted(move || {
-                                SharedString::from(task.with(|t| {
-                                    t.as_ref()
-                                        .and_then(|t| t.priority)
-                                        .and_then(|p| {
-                                            corvi_core::md::PRIORITIES.iter().find(|(_, l)| *l == p)
-                                        })
-                                        .map_or("", |(m, _)| m)
-                                }))
-                            })
-                            .w(px(18.0)),
-                        )
-                        .child(
                             ui::row(|| false, move || store.open(get(|t| t.path.clone())))
                                 .flex_1()
                                 .child(
@@ -319,6 +307,29 @@ pub fn tasks() -> impl IntoElement {
                                         }
                                     }),
                                 )
+                                .child({
+                                    let level =
+                                        move || task.with(|t| t.as_ref().and_then(|t| t.priority));
+                                    text(move || {
+                                        SharedString::from(match level() {
+                                            Some(1) => "Khẩn",
+                                            Some(2) => "Cao",
+                                            Some(3) => "Vừa",
+                                            Some(4) => "Thấp",
+                                            Some(5) => "Rất thấp",
+                                            _ => "",
+                                        })
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if level().is_some_and(|l| l <= 2) {
+                                            ui::warning()
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    })
+                                })
                                 .child(when(
                                     move || {
                                         task.with(|t| t.as_ref().is_some_and(|t| t.due.is_some()))
@@ -334,9 +345,9 @@ pub fn tasks() -> impl IntoElement {
                                                 })
                                             })
                                         };
-                                        ui::badge(move || {
+                                        let date = ui::badge(move || {
                                             SharedString::from(format!(
-                                                "📅 {}{}",
+                                                "{}{}",
                                                 task.with(|t| t
                                                     .as_ref()
                                                     .and_then(|t| t.due.clone())
@@ -344,15 +355,20 @@ pub fn tasks() -> impl IntoElement {
                                                 if late() { " · quá hạn" } else { "" }
                                             ))
                                         })
-                                        .style_with(
-                                            move |s| {
-                                                if late() {
-                                                    s.bg(theme().destructive.opacity(0.14))
-                                                } else {
-                                                    s
-                                                }
-                                            },
-                                        )
+                                        .style_with(move |s| {
+                                            if late() {
+                                                s.bg(theme().destructive.opacity(0.14))
+                                            } else {
+                                                s
+                                            }
+                                        });
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(move || theme().muted_foreground)
+                                            .child(ui::icon(ui::Icon::Calendar).size(px(14.0)))
+                                            .child(date)
                                     },
                                 ))
                                 .child(
@@ -373,16 +389,23 @@ pub fn tasks() -> impl IntoElement {
                                         .shadow_md()
                                 })
                                 .trigger(
-                                    ui::muted(move || {
-                                        SharedString::from(
-                                            match get(|t| t.remind.clone().unwrap_or_default()) {
-                                                r if r.is_empty() => "⏰ Nhắc…".to_owned(),
-                                                r => format!("⏰ {r}"),
-                                            },
-                                        )
-                                    })
-                                    .px_2()
-                                    .py_1(),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py_1()
+                                        .text_color(move || theme().muted_foreground)
+                                        .child(ui::icon(ui::Icon::Clock).size(px(14.0)))
+                                        .child(ui::muted(move || {
+                                            SharedString::from(
+                                                match get(|t| t.remind.clone().unwrap_or_default())
+                                                {
+                                                    r if r.is_empty() => "Nhắc…".to_owned(),
+                                                    r => r,
+                                                },
+                                            )
+                                        })),
                                 )
                                 .child(menu_row("Sau 10 phút", move || {
                                     snooze(Some(in_minutes(10)))

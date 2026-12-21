@@ -52,10 +52,34 @@ const fn cmd(
 pub const ALL: &[Cmd] = &[
     cmd("new-note", "Note mới", "Ghi chú", Some("mod+n"), false),
     cmd("new-subpage", "Tạo trang con", "Ghi chú", None, true),
-    cmd("bookmark-block", "Đánh dấu khối ở con trỏ", "Điều hướng", None, true),
-    cmd("bookmark-folder", "Đánh dấu / bỏ thư mục của note này", "Điều hướng", None, true),
-    cmd("home", "Về trang chủ", "Điều hướng", Some("mod+shift+h"), false),
-    cmd("set-home", "Đặt note này làm trang chủ", "Điều hướng", None, true),
+    cmd(
+        "bookmark-block",
+        "Đánh dấu khối ở con trỏ",
+        "Điều hướng",
+        None,
+        true,
+    ),
+    cmd(
+        "bookmark-folder",
+        "Đánh dấu / bỏ thư mục của note này",
+        "Điều hướng",
+        None,
+        true,
+    ),
+    cmd(
+        "home",
+        "Về trang chủ",
+        "Điều hướng",
+        Some("mod+shift+h"),
+        false,
+    ),
+    cmd(
+        "set-home",
+        "Đặt note này làm trang chủ",
+        "Điều hướng",
+        None,
+        true,
+    ),
     cmd(
         "today",
         "Mở note hôm nay",
@@ -271,14 +295,22 @@ pub fn run(store: Store, id: &str) {
         }
         "new-subpage" => {
             // Subpages of `X.md` live in the folder `X/` beside it.
-            if let Some(stem) = store.open_path().and_then(|p| p.strip_suffix(".md").map(str::to_owned)) {
-                let n = chrono::Local::now().format("Trang %Y-%m-%d %H%M%S").to_string();
+            if let Some(stem) = store
+                .open_path()
+                .and_then(|p| p.strip_suffix(".md").map(str::to_owned))
+            {
+                let n = chrono::Local::now()
+                    .format("Trang %Y-%m-%d %H%M%S")
+                    .to_string();
                 store.create_note(stem, n);
             }
         }
         "home" => match store.home() {
             Some(p) => store.open(p),
-            None => store.say("Chưa đặt trang chủ. Mở một note rồi chọn “Đặt note này làm trang chủ”.", false),
+            None => store.say(
+                "Chưa đặt trang chủ. Mở một note rồi chọn “Đặt note này làm trang chủ”.",
+                false,
+            ),
         },
         "bookmark-block" => store.bookmark_block(),
         "bookmark-folder" => store.bookmark_folder(),
@@ -326,7 +358,11 @@ pub fn run(store: Store, id: &str) {
             }
         }
         "fold" => {
-            if let Some(n) = store.rich.get().and_then(|s| crate::rich::heading_at_caret(&s)) {
+            if let Some(n) = store
+                .rich
+                .get()
+                .and_then(|s| crate::rich::heading_at_caret(&s))
+            {
                 store.toggle_fold(n);
             } else if let Some(api) = store.editor.api::<nsh_base::EditorApi>() {
                 // The source editor folds at its caret itself.
@@ -436,15 +472,19 @@ pub fn run(store: Store, id: &str) {
         "open-vault" => spawn_pick(store, "Chọn thư mục kho", |store, dir| {
             store.open_vault(dir)
         }),
-        "open-vault-window" => spawn_pick(store, "Chọn thư mục kho để mở cạnh kho này", |store, dir| {
-            if store.vault_root.get_untracked().as_deref() == Some(dir.as_path()) {
-                store.say("Kho này đang mở trong cửa sổ này.", false);
-            } else if is_desktop() {
-                crate::open_vault_window(dir);
-            } else {
-                store.open_vault(dir);
-            }
-        }),
+        "open-vault-window" => spawn_pick(
+            store,
+            "Chọn thư mục kho để mở cạnh kho này",
+            |store, dir| {
+                if store.vault_root.get_untracked().as_deref() == Some(dir.as_path()) {
+                    store.say("Kho này đang mở trong cửa sổ này.", false);
+                } else if is_desktop() {
+                    crate::open_vault_window(dir);
+                } else {
+                    store.open_vault(dir);
+                }
+            },
+        ),
         other => log::warn!("unknown command {other}"),
     }
 }
@@ -567,10 +607,8 @@ pub fn set_key(store: Store, id: &str, key: Option<String>) {
         Some(k) => all.insert(id.to_owned(), k),
         None => all.remove(id),
     };
-    let _ = nsh_core::storage::Storage::set_item(
-        KEYS,
-        serde_json::to_string(&all).unwrap_or_default(),
-    );
+    let _ =
+        nsh_core::storage::Storage::set_item(KEYS, serde_json::to_string(&all).unwrap_or_default());
     install_menu(store);
 }
 
@@ -586,7 +624,8 @@ mod tests {
         let mut seen = Vec::new();
         for c in ALL {
             if let Some(k) = c.shortcut {
-                let s = Shortcut::parse(k, false).unwrap_or_else(|e| panic!("{}: {k}: {}", c.id, e.0));
+                let s =
+                    Shortcut::parse(k, false).unwrap_or_else(|e| panic!("{}: {k}: {}", c.id, e.0));
                 assert!(!seen.contains(&s), "{} reuses {k}", c.id);
                 seen.push(s);
             }

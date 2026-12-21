@@ -268,7 +268,10 @@ impl Store {
         };
         let text = self.current_text();
         with_engine(engine, move |e| {
-            let Some(h) = md::parse(&text, "").headings.into_iter().find(|h| h.line == line)
+            let Some(h) = md::parse(&text, "")
+                .headings
+                .into_iter()
+                .find(|h| h.line == line)
             else {
                 return Vec::new();
             };
@@ -294,29 +297,36 @@ impl Store {
             };
             this.flush().await;
             let text = this.current_text();
-            let r = with_engine(engine, move |e| -> Result<(String, String, usize), String> {
-                let (_, body, heading) =
-                    md::cut_section(&text, line, "").ok_or("không thấy tiêu đề")?;
-                let folder = from.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
-                let rel = e
-                    .vault
-                    .create_note(&folder, &name, &body)
-                    .map_err(|e| e.to_string())?;
-                let stem = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".md");
-                let (rest, _, _) = md::cut_section(&text, line, &format!("[[{stem}]]"))
-                    .ok_or("không thấy tiêu đề")?;
-                let plan = e
-                    .index
-                    .anchor_plan(&e.vault, &from, &heading, &rel)
-                    .map_err(|e| e.to_string())?;
-                let mut changed = 0;
-                for (p, t) in plan.iter().filter(|(p, _)| *p != from) {
-                    let rev = e.vault.read(p).map(|d| d.rev).map_err(|e| e.to_string())?;
-                    e.vault.save(p, t, Some(rev)).map_err(|e| e.to_string())?;
-                    changed += 1;
-                }
-                Ok((rest, rel, changed))
-            })
+            let r = with_engine(
+                engine,
+                move |e| -> Result<(String, String, usize), String> {
+                    let (_, body, heading) =
+                        md::cut_section(&text, line, "").ok_or("không thấy tiêu đề")?;
+                    let folder = from.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
+                    let rel = e
+                        .vault
+                        .create_note(&folder, &name, &body)
+                        .map_err(|e| e.to_string())?;
+                    let stem = rel
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&rel)
+                        .trim_end_matches(".md");
+                    let (rest, _, _) = md::cut_section(&text, line, &format!("[[{stem}]]"))
+                        .ok_or("không thấy tiêu đề")?;
+                    let plan = e
+                        .index
+                        .anchor_plan(&e.vault, &from, &heading, &rel)
+                        .map_err(|e| e.to_string())?;
+                    let mut changed = 0;
+                    for (p, t) in plan.iter().filter(|(p, _)| *p != from) {
+                        let rev = e.vault.read(p).map(|d| d.rev).map_err(|e| e.to_string())?;
+                        e.vault.save(p, t, Some(rev)).map_err(|e| e.to_string())?;
+                        changed += 1;
+                    }
+                    Ok((rest, rel, changed))
+                },
+            )
             .await;
             match r {
                 Ok((rest, rel, changed)) => {

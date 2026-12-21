@@ -280,7 +280,10 @@ impl Counts {
 fn preview_of(text: &str) -> String {
     let body = md::split_frontmatter(text).1;
     let mut out = String::new();
-    for l in body.lines().skip_while(|l| l.trim().is_empty() || l.starts_with("# ")) {
+    for l in body
+        .lines()
+        .skip_while(|l| l.trim().is_empty() || l.starts_with("# "))
+    {
         if out.chars().count() > 400 {
             out.push('…');
             break;
@@ -383,23 +386,38 @@ impl Store {
 
     /// The vault's saved layouts (`.notes/workspaces.json`).
     pub async fn workspaces(&self) -> Vec<Workspace> {
-        let Some(engine) = self.engine() else { return Vec::new() };
+        let Some(engine) = self.engine() else {
+            return Vec::new();
+        };
         with_engine(engine, |e| {
-            std::fs::read_to_string(e.vault.root().join(corvi_core::vault::META).join(WORKSPACES))
-                .ok()
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_default()
+            std::fs::read_to_string(
+                e.vault
+                    .root()
+                    .join(corvi_core::vault::META)
+                    .join(WORKSPACES),
+            )
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
         })
         .await
     }
 
     async fn write_workspaces(&self, all: Vec<Workspace>) -> Result<(), String> {
-        let Some(engine) = self.engine() else { return Ok(()) };
+        let Some(engine) = self.engine() else {
+            return Ok(());
+        };
         with_engine(engine, move |e| {
-            let file = e.vault.root().join(corvi_core::vault::META).join(WORKSPACES);
+            let file = e
+                .vault
+                .root()
+                .join(corvi_core::vault::META)
+                .join(WORKSPACES);
             corvi_core::vault::write_atomic(
                 &file,
-                serde_json::to_string_pretty(&all).unwrap_or_default().as_bytes(),
+                serde_json::to_string_pretty(&all)
+                    .unwrap_or_default()
+                    .as_bytes(),
             )
             .map_err(|e| e.to_string())
         })
@@ -438,9 +456,18 @@ impl Store {
             };
             // On disk now, not as the index last saw it.
             let Some(engine) = this.engine() else { return };
-            let wanted: Vec<String> = ws.tabs.iter().chain(&ws.side).chain(&ws.open).cloned().collect();
+            let wanted: Vec<String> = ws
+                .tabs
+                .iter()
+                .chain(&ws.side)
+                .chain(&ws.open)
+                .cloned()
+                .collect();
             let here: Vec<String> = with_engine(engine, move |e| {
-                wanted.into_iter().filter(|p| e.vault.root().join(p).is_file()).collect()
+                wanted
+                    .into_iter()
+                    .filter(|p| e.vault.root().join(p).is_file())
+                    .collect()
             })
             .await;
             let exists = |p: &String| here.contains(p);
@@ -452,7 +479,11 @@ impl Store {
             this.side.set(ws.side.filter(|p| exists(p)));
             this.main.set(Main::Note);
             this.tabs.set(tabs.clone());
-            match ws.open.filter(|p| exists(p)).or_else(|| tabs.first().cloned()) {
+            match ws
+                .open
+                .filter(|p| exists(p))
+                .or_else(|| tabs.first().cloned())
+            {
                 Some(p) => this.open(p),
                 None => this.say("Các note của workspace này không còn.", false),
             }
@@ -1266,7 +1297,9 @@ impl Store {
     /// Whether the open note's `nth` heading is folded.
     pub fn is_folded(&self, nth: usize) -> bool {
         self.fold_rev.get();
-        let Some(path) = self.open_path() else { return false };
+        let Some(path) = self.open_path() else {
+            return false;
+        };
         let keys = self.fold_keys(&path);
         let mut seen = Vec::new();
         md::parse(&self.current_text(), "")
@@ -1307,8 +1340,10 @@ impl Store {
 
     /// The vault's home page, if it is still there.
     pub fn home(&self) -> Option<String> {
-        nsh_core::storage::Storage::get_item(&self.home_key())
-            .filter(|p| self.notes.with_untracked(|n| n.iter().any(|r| r.path == *p)))
+        nsh_core::storage::Storage::get_item(&self.home_key()).filter(|p| {
+            self.notes
+                .with_untracked(|n| n.iter().any(|r| r.path == *p))
+        })
     }
 
     pub fn set_home(&self, path: Option<String>) {
@@ -1417,7 +1452,10 @@ impl Store {
 
     /// Bookmarks (or un-bookmarks) the open note's folder as `folder/`.
     pub fn bookmark_folder(&self) {
-        match self.open_path().and_then(|p| p.rsplit_once('/').map(|(f, _)| format!("{f}/"))) {
+        match self
+            .open_path()
+            .and_then(|p| p.rsplit_once('/').map(|(f, _)| format!("{f}/")))
+        {
             Some(folder) => self.toggle_bookmark(folder),
             None => self.say("Note này nằm ở gốc kho, không trong thư mục nào.", false),
         }
@@ -1650,7 +1688,8 @@ impl Store {
                 Ok(links) if this.insert_at_caret(&links.join("\n")) => {}
                 Ok(links) => {
                     // Reading mode: append to the text instead.
-                    let text = format!("{}\n{}\n", this.current_text().trim_end(), links.join("\n"));
+                    let text =
+                        format!("{}\n{}\n", this.current_text().trim_end(), links.join("\n"));
                     this.edited(&text);
                     this.flush().await;
                     if let Some(p) = this.open_path() {

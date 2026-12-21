@@ -335,7 +335,7 @@ fn measure_c_vault(size: &str) -> Result<Value, String> {
     drop_index(&vault);
     let t = Instant::now();
     let mut app = start_app(&vault)?;
-    app.wait_for_within("text:GHI CHÚ", LONG)?;
+    app.wait_for_within("text:KHÔNG GIAN LÀM VIỆC", LONG)?;
     let list_ms = t.elapsed().as_secs_f64() * 1000.0;
 
     // Typing while the index is being built (plan M0 step 4).
@@ -426,7 +426,7 @@ fn measure_c_vault(size: &str) -> Result<Value, String> {
 
     // The note tree: scroll it; count the views made.
     let made = creates(&mut app);
-    let (per_frame, frames) = scroll_frames(&mut app, "text:GHI CHÚ", 300)?;
+    let (per_frame, frames) = scroll_frames(&mut app, "text:KHÔNG GIAN LÀM VIỆC", 300)?;
     let slow = per_frame.iter().filter(|&&f| f > 16.7).count();
     out["tree_scroll"] = json!({
         "rows": manifest["notes"],

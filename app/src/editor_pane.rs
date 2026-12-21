@@ -98,7 +98,10 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
                     .find(|o| o.level <= h.level)
                     .map_or(last, |o| o.line.saturating_sub(1));
                 let key = rich::heading_key(&h.text, &mut seen);
-                (nsh_base::EditorFoldRange::new(h.line as u32, end.max(h.line) as u32), key)
+                (
+                    nsh_base::EditorFoldRange::new(h.line as u32, end.max(h.line) as u32),
+                    key,
+                )
             })
             .filter(|(r, _)| r.end_line > r.start_line)
             .collect()
@@ -124,7 +127,9 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
     editor()
         .default_value(Some(SharedString::from(initial)))
         .language("md")
-        .fold_ranges(move || Some(text_now.with(|t| sections(t).into_iter().map(|(r, _)| r).collect())))
+        .fold_ranges(move || {
+            Some(text_now.with(|t| sections(t).into_iter().map(|(r, _)| r).collect()))
+        })
         .on_fold_change(move |folds: &Vec<nsh_base::EditorFoldRange>| {
             let keys = store.text_with(|t| {
                 sections(t)
@@ -312,11 +317,14 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             })
         })
         .self_center();
-    view()
-        .flex_1()
-        .w_full()
-        .child(table_bar(&table))
-        .child(view().flex_1().w_full().child(editor).child(slash).child(links))
+    view().flex_1().w_full().child(table_bar(&table)).child(
+        view()
+            .flex_1()
+            .w_full()
+            .child(editor)
+            .child(slash)
+            .child(links),
+    )
 }
 
 /// A grip beside the block the caret is in: dragged, the block (a list
@@ -334,7 +342,10 @@ fn block_grip(session: &nsh_base::rich_editor::view::EditorSession) -> impl Into
         }
     });
     let on_tr = place.clone();
-    let sub = session.on(SessionEventKind::Transaction, std::sync::Arc::new(move |_| on_tr()));
+    let sub = session.on(
+        SessionEventKind::Transaction,
+        std::sync::Arc::new(move |_| on_tr()),
+    );
     // Once laid out, before the first edit or caret move.
     spawn(async move {
         timer(std::time::Duration::from_millis(60)).await;
@@ -596,14 +607,25 @@ fn link_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
     effect(move || {
         if let Some(row) = chosen.get() {
             chosen.set(None);
-            let stem = row.path.rsplit('/').next().unwrap_or(&row.path).trim_end_matches(".md");
+            let stem = row
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&row.path)
+                .trim_end_matches(".md");
             // The file's name is enough unless another note has it too.
             let twins = store.notes.with_untracked(|n| {
                 n.iter()
-                    .filter(|r| r.path.rsplit('/').next().map(|f| f.trim_end_matches(".md")) == Some(stem))
+                    .filter(|r| {
+                        r.path.rsplit('/').next().map(|f| f.trim_end_matches(".md")) == Some(stem)
+                    })
                     .count()
             });
-            let target = if twins > 1 { row.path.trim_end_matches(".md") } else { stem };
+            let target = if twins > 1 {
+                row.path.trim_end_matches(".md")
+            } else {
+                stem
+            };
             rich::apply_link(&run, target, &row.title);
         }
     });
@@ -632,11 +654,21 @@ fn link_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
                     ui::row(selected, move || chosen.set(Some(row.get())))
                         .mx_1()
                         .role(AccessibilityRole::Menuitem)
-                        .accessibility_label(move || Some(SharedString::from(row.with(|r| r.title.clone()))))
-                        .child(ui::row_label(move || SharedString::from(row.with(|r| r.title.clone()))).flex_1())
+                        .accessibility_label(move || {
+                            Some(SharedString::from(row.with(|r| r.title.clone())))
+                        })
+                        .child(
+                            ui::row_label(move || {
+                                SharedString::from(row.with(|r| r.title.clone()))
+                            })
+                            .flex_1(),
+                        )
                         .child(ui::muted(move || {
                             SharedString::from(row.with(|r| {
-                                r.path.rsplit_once('/').map(|(f, _)| f.to_owned()).unwrap_or_default()
+                                r.path
+                                    .rsplit_once('/')
+                                    .map(|(f, _)| f.to_owned())
+                                    .unwrap_or_default()
                             }))
                         }))
                 },
@@ -649,7 +681,11 @@ fn link_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
 fn unquote_embed(expanded: &str) -> String {
     let lines: Vec<&str> = expanded
         .lines()
-        .map(|l| l.strip_prefix("> ").or_else(|| l.strip_prefix('>')).unwrap_or(l))
+        .map(|l| {
+            l.strip_prefix("> ")
+                .or_else(|| l.strip_prefix('>'))
+                .unwrap_or(l)
+        })
         .collect();
     let skip = usize::from(lines.first().is_some_and(|l| l.starts_with("**")));
     lines[skip..].join("\n").trim().to_owned()
@@ -880,17 +916,26 @@ pub fn side_pane() -> View {
         .role(AccessibilityRole::Toolbar)
         .label("Pane bên")
         .child(ui::row_label(move || SharedString::from(title())).flex_1())
-        .child(ui::icon_btn("⇄", "Đổi chỗ với pane chính", move || {
-            let (Some(side), Some(main)) = (store.side.get_untracked(), store.open_path()) else {
-                return;
-            };
-            store.side.set(Some(main));
-            store.open(side);
-        }))
+        .child(ui::icon_btn(
+            "⇄",
+            "Đổi chỗ với pane chính",
+            move || {
+                let (Some(side), Some(main)) = (store.side.get_untracked(), store.open_path())
+                else {
+                    return;
+                };
+                store.side.set(Some(main));
+                store.open(side);
+            },
+        ))
         .child(ui::icon_btn("⇅", "Chia ngang / dọc", move || {
             store.side_below.update(|b| *b = !*b)
         }))
-        .child(ui::icon_btn(ui::Icon::Close, "Đóng pane bên", move || store.side.set(None)));
+        .child(ui::icon_btn(
+            ui::Icon::Close,
+            "Đóng pane bên",
+            move || store.side.set(None),
+        ));
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -1020,7 +1065,11 @@ fn note_bar() -> impl IntoElement {
         move || store.loaded.with(Option::is_some),
         move || {
             let editing = move || !store.reading.get();
+            // Below this the mode labels would crowd out the breadcrumb.
+            let bar_w = signal(1000.0_f32);
+            let wide = move || bar_w.get() >= 640.0;
             view()
+                .on_layout(move |b: &Bounds<Points>| bar_w.set(b.size.width.0))
                 .flex_row()
                 .items_center()
                 .gap_1()
@@ -1048,15 +1097,21 @@ fn note_bar() -> impl IntoElement {
                 .child(ui::star(starred, "Yêu thích", move || {
                     store.toggle_favorite()
                 }))
-                .child(ui::icon_btn(ui::Icon::Search, "Tìm trong note", move || {
-                    store.finding.update(|f| *f = !*f)
-                }))
+                .child(ui::icon_btn(
+                    ui::Icon::Search,
+                    "Tìm trong note",
+                    move || store.finding.update(|f| *f = !*f),
+                ))
                 .child(when(
                     move || store.locked(),
                     move || {
-                        ui::btn("🔒 Mở khoá", Variant::Ghost, Size::Sm, move || {
-                            store.toggle_lock()
-                        })
+                        ui::btn_icon(
+                            ui::Icon::Lock,
+                            "Mở khoá",
+                            Variant::Ghost,
+                            Size::Sm,
+                            move || store.toggle_lock(),
+                        )
                         .accessibility_label("Trang đang khoá, chỉ đọc. Bấm để mở khoá")
                     },
                 ))
@@ -1069,6 +1124,7 @@ fn note_bar() -> impl IntoElement {
                             .child(ui::segment(
                                 ui::Icon::Edit,
                                 "Trực quan",
+                                wide,
                                 move || editing() && !store.source.get(),
                                 move || {
                                     store.reading.set(false);
@@ -1078,6 +1134,7 @@ fn note_bar() -> impl IntoElement {
                             .child(ui::segment(
                                 ui::Icon::Code,
                                 "Markdown",
+                                wide,
                                 move || editing() && store.source.get(),
                                 move || {
                                     store.reading.set(false);
@@ -1087,6 +1144,7 @@ fn note_bar() -> impl IntoElement {
                             .child(ui::segment(
                                 ui::Icon::Book,
                                 "Đọc",
+                                wide,
                                 move || store.reading.get(),
                                 move || store.reading.set(true),
                             ))
@@ -1173,9 +1231,11 @@ fn find_bar() -> impl IntoElement {
                     },
                 ))
                 .child(view().flex_1())
-                .child(ui::icon_btn(ui::Icon::Close, "Đóng thanh tìm", move || {
-                    store.finding.set(false)
-                }))
+                .child(ui::icon_btn(
+                    ui::Icon::Close,
+                    "Đóng thanh tìm",
+                    move || store.finding.set(false),
+                ))
         },
     )
 }
@@ -1252,15 +1312,19 @@ fn tabs() -> impl IntoElement {
                                     )
                                     .child(
                                         when(pinned, move || {
-                                            ui::icon_btn(ui::Icon::Pin, "Bỏ ghim tab", move || {
-                                                store.toggle_pin(path())
-                                            })
+                                            ui::icon_btn(
+                                                ui::Icon::Pin,
+                                                "Bỏ ghim tab",
+                                                move || store.toggle_pin(path()),
+                                            )
                                         })
                                         .otherwise(
                                             move || {
-                                                ui::icon_btn(ui::Icon::Close, "Đóng tab", move || {
-                                                    store.close_tab(&path())
-                                                })
+                                                ui::icon_btn(
+                                                    ui::Icon::Close,
+                                                    "Đóng tab",
+                                                    move || store.close_tab(&path()),
+                                                )
                                             },
                                         ),
                                     )
@@ -1403,9 +1467,11 @@ fn status_line() -> impl IntoElement {
                         )
                     },
                 ))
-                .child(ui::icon_btn(ui::Icon::History, "Lịch sử phiên bản", move || {
-                    store.overlay.set(Overlay::History)
-                }))
+                .child(ui::icon_btn(
+                    ui::Icon::History,
+                    "Lịch sử phiên bản",
+                    move || store.overlay.set(Overlay::History),
+                ))
                 .child(ui::icon_btn(ui::Icon::Edit, "Đổi tên", move || {
                     store.overlay.set(Overlay::Rename)
                 }))
@@ -1423,7 +1489,7 @@ const NOTE_ID: &str = "note_id";
 
 /// How the inspector names a property: the common keys in Vietnamese, the
 /// rest as written. The file keeps its own key.
-fn prop_label(key: &str) -> &str {
+pub(crate) fn prop_label(key: &str) -> &str {
     match key {
         "status" => "Trạng thái",
         "due" => "Hạn",
@@ -1538,11 +1604,7 @@ fn properties() -> impl IntoElement {
             },
         ))
         .child(when(
-            move || {
-                i.with(|i| {
-                    i.props.iter().all(|(k, _)| k == NOTE_ID) && i.yaml_error.is_none()
-                })
-            },
+            move || i.with(|i| i.props.iter().all(|(k, _)| k == NOTE_ID) && i.yaml_error.is_none()),
             || ui::muted("Không có.").px_2(),
         ))
         .child(each(
@@ -1575,14 +1637,14 @@ fn properties() -> impl IntoElement {
                         view()
                             .flex_row()
                             .gap_2()
-                            .child(ui::muted("tạo lúc").w(px(84.0)))
+                            .child(ui::muted("Tạo lúc").w(px(84.0)))
                             .child(ui::muted(move || SharedString::from(t(|t| t.0.clone())))),
                     )
                     .child(
                         view()
                             .flex_row()
                             .gap_2()
-                            .child(ui::muted("sửa lúc").w(px(84.0)))
+                            .child(ui::muted("Sửa lúc").w(px(84.0)))
                             .child(ui::muted(move || SharedString::from(t(|t| t.1.clone())))),
                     )
             },
@@ -1774,10 +1836,19 @@ fn prop_row(
                             .border_color(move || theme().border)
                             .shadow_md()
                     })
-                    .trigger(ui::muted("▾").w(px(20.0)).text_center().label(format!(
-                        "Chọn giá trị đã dùng cho {}",
-                        pick.with(|p| p.0.clone())
-                    )))
+                    .trigger(
+                        view()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .items_center()
+                            .justify_center()
+                            .text_color(move || theme().muted_foreground)
+                            .label(format!(
+                                "Chọn giá trị đã dùng cho {}",
+                                pick.with(|p| p.0.clone())
+                            ))
+                            .child(ui::icon(ui::Icon::Down).size(px(14.0))),
+                    )
                     .child(each(
                         choices,
                         |c| c.clone(),
@@ -1830,9 +1901,11 @@ fn prop_row(
             move || !locked(),
             move || {
                 let k = k.clone();
-                ui::icon_btn(ui::Icon::Close, format!("Xóa thuộc tính {k}"), move || {
-                    edit_prop(store, FileEdit::Remove(k.clone()))
-                })
+                ui::icon_btn(
+                    ui::Icon::Close,
+                    format!("Xóa thuộc tính {k}"),
+                    move || edit_prop(store, FileEdit::Remove(k.clone())),
+                )
             },
         ))
 }
@@ -1859,9 +1932,11 @@ pub fn inspector() -> View {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .role(AccessibilityRole::Header),
                         )
-                        .child(ui::icon_btn(ui::Icon::Close, "Ẩn bảng chi tiết", move || {
-                            store.inspector_open.set(false)
-                        })),
+                        .child(ui::icon_btn(
+                            ui::Icon::Close,
+                            "Ẩn bảng chi tiết",
+                            move || store.inspector_open.set(false),
+                        )),
                 )
                 .child(ui::section("THUỘC TÍNH").pt_2())
                 .child(properties())
@@ -1881,9 +1956,16 @@ pub fn inspector() -> View {
                                 h.with(|h| h.text.clone())
                             )
                         };
+                        let folded = move || {
+                            let line = h.with(|h| h.line);
+                            i.with(|i| i.outline.iter().position(|o| o.line == line))
+                                .is_some_and(|n| store.is_folded(n))
+                        };
+                        let starred = move || store.favorites.with(|f| f.contains(&item()));
                         view()
                             .flex_row()
                             .items_center()
+                            .group()
                             .child(
                                 ui::row(
                                     || false,
@@ -1913,31 +1995,41 @@ pub fn inspector() -> View {
                                 }))
                                 .flex_1(),
                             )
-                            .child(ui::fold(
-                                move || {
-                                    let line = h.with(|h| h.line);
-                                    i.with(|i| i.outline.iter().position(|o| o.line == line))
-                                        .is_some_and(|n| store.is_folded(n))
-                                },
-                                "Gập mục",
-                                move || {
-                                    let line = h.with(|h| h.line);
-                                    if let Some(n) =
-                                        i.with(|i| i.outline.iter().position(|o| o.line == line))
-                                    {
-                                        store.toggle_fold(n);
-                                    }
-                                },
-                            ))
-                            .child(ui::icon_btn(ui::Icon::External, "Tách mục thành note", move || {
-                                store.extract_line.set(Some(h.with(|h| h.line)));
-                                store.overlay.set(Overlay::Extract);
-                            }))
-                            .child(ui::star(
-                                move || store.favorites.with(|f| f.contains(&item())),
-                                "Đánh dấu tiêu đề",
-                                move || store.toggle_bookmark(item()),
-                            ))
+                            // Row tools stay quiet until the row is hovered or reached by
+                            // keyboard; a folded or starred heading keeps them shown.
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .opacity(
+                                        move || if folded() || starred() { 1.0_f32 } else { 0.0 },
+                                    )
+                                    .group_hover(|s| s.opacity(1.0))
+                                    .focus_within(|s| s.opacity(1.0))
+                                    .transition_opacity()
+                                    .duration(ui::motion::INSTANT)
+                                    .child(ui::fold(folded, "Gập mục", move || {
+                                        let line = h.with(|h| h.line);
+                                        if let Some(n) = i
+                                            .with(|i| i.outline.iter().position(|o| o.line == line))
+                                        {
+                                            store.toggle_fold(n);
+                                        }
+                                    }))
+                                    .child(ui::icon_btn(
+                                        ui::Icon::External,
+                                        "Tách mục thành note",
+                                        move || {
+                                            store.extract_line.set(Some(h.with(|h| h.line)));
+                                            store.overlay.set(Overlay::Extract);
+                                        },
+                                    ))
+                                    .child(ui::star(
+                                        starred,
+                                        "Đánh dấu tiêu đề",
+                                        move || store.toggle_bookmark(item()),
+                                    )),
+                            )
                     },
                 ))
                 .child(ui::section(move || {
@@ -2105,7 +2197,7 @@ fn local_graph() -> impl IntoElement {
         .child(
             view()
                 .flex_row()
-                .items_center()
+                .items_end()
                 .child(ui::section("ĐỒ THỊ CỤC BỘ").flex_1())
                 .child(
                     ui::btn(
@@ -2186,7 +2278,10 @@ fn local_graph() -> impl IntoElement {
                             };
                             ui::row(|| false, move || store.open(n.with(|(_, n)| n.0.clone())))
                                 .absolute()
-                                .left(move || px((spot().0 - 45.0).max(0.0)))
+                                // Kept inside the box: a label near an edge slides in.
+                                .left(move || {
+                                    px((spot().0 - 45.0).clamp(0.0, (width.get() - 92.0).max(0.0)))
+                                })
                                 .top(move || px(spot().1 + 4.0))
                                 .w(px(90.0))
                                 .h(px(20.0))
@@ -2195,6 +2290,7 @@ fn local_graph() -> impl IntoElement {
                                 .child(
                                     text(move || SharedString::from(n.with(|(_, n)| n.1.clone())))
                                         .text_xs()
+                                        .max_w(px(82.0))
                                         .number_of_lines(1)
                                         .text_color(move || theme().foreground),
                                 )

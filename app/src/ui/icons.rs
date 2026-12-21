@@ -24,6 +24,7 @@ icons! {
     Check = "check",
     Chevron = "chevron",
     ChevronLeft = "chevron-left",
+    Clock = "clock",
     Close = "close",
     Code = "code",
     Command = "command",
@@ -40,6 +41,7 @@ icons! {
     Inbox = "inbox",
     Kanban = "kanban",
     Link = "link",
+    Lock = "lock",
     List = "list",
     More = "more",
     Panel = "panel",
@@ -68,9 +70,23 @@ mod tests {
     #[test]
     fn every_icon_draws_in_current_color() {
         use super::Icon::*;
-        for i in [Book, Calendar, Chevron, ChevronLeft, Command, Copy, External, History, Pin, Trash] {
+        for i in [
+            Book,
+            Calendar,
+            Chevron,
+            ChevronLeft,
+            Command,
+            Copy,
+            External,
+            History,
+            Pin,
+            Trash,
+        ] {
             let m = i.markup();
-            assert!(m.starts_with("<svg") && m.contains("stroke=\"currentColor\""), "{i:?}");
+            assert!(
+                m.starts_with("<svg") && m.contains("stroke=\"currentColor\""),
+                "{i:?}"
+            );
         }
     }
 }

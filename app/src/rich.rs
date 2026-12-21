@@ -17,8 +17,8 @@ use nsh_base::rich_editor::{
     formats::{DocFormat, MarkdownFormat},
     model::{AttrSpec, Fragment, Node, Schema, Slice},
     state::{
-        ADD_TO_HISTORY, Decoration, DecorationSet, EditorState, PluginState, EditorStateConfig, PluginKey, PluginSpec, TextSelection,
-        Transaction,
+        ADD_TO_HISTORY, Decoration, DecorationSet, EditorState, EditorStateConfig, PluginKey,
+        PluginSpec, PluginState, TextSelection, Transaction,
     },
     tables::{commands::insert_table, is_in_table, selected_rect},
     view::{EditorSession, NodeViews},
@@ -502,7 +502,10 @@ impl PluginSpec for Folds {
                 if hide_until.is_none() && folded.contains(key) {
                     hide_until = Some(level);
                     let mut a = std::collections::BTreeMap::new();
-                    a.insert("class".into(), json!("border-b border-dashed border-border pb-1"));
+                    a.insert(
+                        "class".into(),
+                        json!("border-b border-dashed border-border pb-1"),
+                    );
                     decos.push(Decoration::node(at, end, a));
                     return;
                 }
@@ -619,7 +622,11 @@ fn safe_uri(uri: &str) -> bool {
 /// Pastes `text` as it is: a paragraph per line, nothing read as Markdown
 /// or HTML.
 pub fn paste_plain(session: &EditorSession, text: &str) {
-    let esc = |l: &str| l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let esc = |l: &str| {
+        l.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
     let html: String = text.lines().map(|l| format!("<p>{}</p>", esc(l))).collect();
     session.paste_html(&html);
 }
@@ -720,9 +727,7 @@ pub fn move_blocks(session: &EditorSession, up: bool) -> bool {
     let (Ok(a), Ok(b)) = (doc.resolve(sel.from()), doc.resolve(sel.to())) else {
         return false;
     };
-    let is_list = |n: &Node| {
-        matches!(n.ty().name(), "bulletList" | "orderedList" | "taskList")
-    };
+    let is_list = |n: &Node| matches!(n.ty().name(), "bulletList" | "orderedList" | "taskList");
     let mut d = a.shared_depth(sel.to());
     while d > 0 && !is_list(a.node(d)) {
         d -= 1;
@@ -804,7 +809,10 @@ mod tests {
         );
         let out = body_of(&s);
         assert!(out.contains("**toàn**"), "{out}");
-        assert!(!out.contains("alert") && !out.contains("javascript"), "{out}");
+        assert!(
+            !out.contains("alert") && !out.contains("javascript"),
+            "{out}"
+        );
         assert!(out.contains("[y](https://a.vn)"), "{out}");
         let s = session("", |_, _| {});
         paste_plain(&s, "**không đậm**\n<b>thẻ</b>");
@@ -815,7 +823,10 @@ mod tests {
 
     #[test]
     fn a_folded_heading_hides_its_section_up_to_the_next_one_as_high() {
-        let s = session("# A\n\na\n\n## B\n\nb\n\n### B1\n\nb1\n\n## C\n\nc\n", |_, _| {});
+        let s = session(
+            "# A\n\na\n\n## B\n\nb\n\n### B1\n\nb1\n\n## C\n\nc\n",
+            |_, _| {},
+        );
         assert_eq!(toggle_fold(&s, 1), ["b"]);
         let state = s.state();
         let plugin = state
@@ -854,7 +865,10 @@ mod tests {
         let q = menu_query(&s.state(), WIKI).map(|q| q.0);
         assert_eq!(q.as_deref(), Some("ke h"));
         apply_link(&s, "Kế hoạch Corvi", "Kế hoạch Corvi");
-        assert!(body_of(&s).contains("Xem[[Kế hoạch Corvi]]") || body_of(&s).contains("Xem [[Kế hoạch Corvi]]"));
+        assert!(
+            body_of(&s).contains("Xem[[Kế hoạch Corvi]]")
+                || body_of(&s).contains("Xem [[Kế hoạch Corvi]]")
+        );
     }
 
     #[test]
@@ -862,7 +876,11 @@ mod tests {
         use nsh_base::rich_editor::extensions::history::undo;
         // Lines without the blank ones: what moved where.
         let lines = |s: &EditorSession| {
-            body_of(s).lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("|")
+            body_of(s)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("|")
         };
         let s = session("# T\n\nmột\n\nhai\n\n- a\n  - a1\n- b\n", |_, _| {});
         go_to_text(&s, "hai");
@@ -885,7 +903,12 @@ mod tests {
         assert!(move_blocks(&s, false));
         assert_eq!(lines(&s), "z|x|y");
         let st = s.state();
-        assert!(undo(&st, Some(&mut |tr| { s.dispatch(tr).unwrap(); })));
+        assert!(undo(
+            &st,
+            Some(&mut |tr| {
+                s.dispatch(tr).unwrap();
+            })
+        ));
         assert_eq!(lines(&s), "x|y|z");
     }
 

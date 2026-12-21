@@ -86,8 +86,10 @@ pub fn overlays() -> impl IntoElement {
 }
 
 const ITEM_CLASS: &str = "flex-row items-center px-3 py-2 mx-2 rounded-md text-sm text-popover-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground hover:bg-accent";
-const GROUP_CLASS: &str = "px-4 pt-3 pb-1 text-xs font-semibold tracking-wide text-muted-foreground";
-const SEARCH_CLASS: &str = "h-11 mx-3 mt-3 mb-1 px-3 rounded-lg border border-ring text-base text-foreground";
+const GROUP_CLASS: &str =
+    "px-4 pt-3 pb-1 text-xs font-semibold tracking-wide text-muted-foreground";
+const SEARCH_CLASS: &str =
+    "h-11 mx-3 mt-3 mb-1 px-3 rounded-lg border border-ring text-base text-foreground";
 
 /// Notes by title, accents optional; Enter on no match creates the note.
 fn switcher() -> impl IntoElement {
@@ -155,7 +157,7 @@ fn switcher() -> impl IntoElement {
         })
         .on_cancel(move || store.overlay.set(Overlay::None))
         .empty(ui::muted("Không có note nào khớp.").p_4())
-        .h(px(380.0));
+        .max_h(px(380.0));
     with_hints(list)
 }
 
@@ -211,7 +213,7 @@ fn palette() -> impl IntoElement {
         .on_select(move |id: &SharedString| commands::run(store, id))
         .on_cancel(move || store.overlay.set(Overlay::None))
         .empty(ui::muted("Không có lệnh nào khớp.").p_4())
-        .h(px(380.0));
+        .max_h(px(380.0));
     with_hints(list)
 }
 
@@ -609,10 +611,13 @@ fn extract() -> impl IntoElement {
                         .children(heads.into_iter().map(move |h| {
                             let (l, text) = (h.line, h.text.clone());
                             let pad = (h.level.saturating_sub(1)) as f32 * 12.0;
-                            ui::row(move || line.get() == Some(l), move || {
-                                line.set(Some(l));
-                                name.set(text.clone());
-                            })
+                            ui::row(
+                                move || line.get() == Some(l),
+                                move || {
+                                    line.set(Some(l));
+                                    name.set(text.clone());
+                                },
+                            )
                             .role(AccessibilityRole::Radio)
                             .child(view().w(px(pad)))
                             .child(ui::row_label(h.text.clone()))
@@ -636,11 +641,9 @@ fn extract() -> impl IntoElement {
                         .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || {
                             store.overlay.set(Overlay::None)
                         }))
-                        .child(
-                            ui::btn("Tách", Variant::Primary, Size::Md, apply).disabled(move || {
-                                line.get().is_none() || name.with(|n| n.trim().is_empty())
-                            }),
-                        ),
+                        .child(ui::btn("Tách", Variant::Primary, Size::Md, apply).disabled(
+                            move || line.get().is_none() || name.with(|n| n.trim().is_empty()),
+                        )),
                 ),
         ),
     )
@@ -733,14 +736,21 @@ fn save_workspace() -> impl IntoElement {
                     .auto_focus(true)
                     .on_submit(move |_: &str| apply()),
             )
-            .child(ui::muted("Giữ các tab, note đang mở, pane bên và thanh nào đang hiện. Cùng tên thì ghi đè."))
+            .child(ui::muted(
+                "Giữ các tab, note đang mở, pane bên và thanh nào đang hiện. Cùng tên thì ghi đè.",
+            ))
             .child(
                 view()
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || store.overlay.set(Overlay::None)))
-                    .child(ui::btn("Lưu", Variant::Primary, Size::Md, apply).disabled(move || name.with(|n| n.trim().is_empty()))),
+                    .child(ui::btn("Hủy", Variant::Ghost, Size::Md, move || {
+                        store.overlay.set(Overlay::None)
+                    }))
+                    .child(
+                        ui::btn("Lưu", Variant::Primary, Size::Md, apply)
+                            .disabled(move || name.with(|n| n.trim().is_empty())),
+                    ),
             ),
     )
 }
@@ -789,7 +799,9 @@ fn keys() -> impl IntoElement {
         commands::shortcut_of(c).unwrap_or_else(|| "—".into())
     };
     let save = move |key: Option<String>| {
-        let Some(id) = editing.get_untracked() else { return };
+        let Some(id) = editing.get_untracked() else {
+            return;
+        };
         if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) {
             match commands::check_key(id, k) {
                 Err(e) => return problem.set(Some(format!("Không phải tổ hợp phím: {e}"))),
@@ -807,19 +819,23 @@ fn keys() -> impl IntoElement {
         editing.set(None);
         rev.update(|r| *r += 1);
     };
-    view().child(header("Phím tắt")).child(
-        scroll().max_h(px(520.0)).child(
-            view()
-                .p_2()
-                .children(commands::ALL.iter().map(move |c| {
+    view()
+        .child(header("Phím tắt"))
+        .child(
+            scroll()
+                .max_h(px(520.0))
+                .child(view().p_2().children(commands::ALL.iter().map(move |c| {
                     let id = c.id;
                     view()
                         .child(
-                            ui::row(move || editing.get() == Some(id), move || {
-                                editing.set(Some(id));
-                                draft.set(commands::shortcut_of(c).unwrap_or_default());
-                                problem.set(None);
-                            })
+                            ui::row(
+                                move || editing.get() == Some(id),
+                                move || {
+                                    editing.set(Some(id));
+                                    draft.set(commands::shortcut_of(c).unwrap_or_default());
+                                    problem.set(None);
+                                },
+                            )
                             .child(ui::row_label(c.label).flex_1())
                             .child(ui::muted(move || SharedString::from(shown(c)))),
                         )
@@ -834,13 +850,19 @@ fn keys() -> impl IntoElement {
                                         ui::field("vd. mod+shift+k", draft)
                                             .test_id("key-field")
                                             .auto_focus(true)
-                                            .on_submit(move |_: &str| save(Some(draft.get_untracked().trim().to_owned()))),
+                                            .on_submit(move |_: &str| {
+                                                save(Some(draft.get_untracked().trim().to_owned()))
+                                            }),
                                     )
                                     .child(when(
                                         move || problem.with(Option::is_some),
                                         move || {
                                             ui::banner(
-                                                move || SharedString::from(problem.get().unwrap_or_default()),
+                                                move || {
+                                                    SharedString::from(
+                                                        problem.get().unwrap_or_default(),
+                                                    )
+                                                },
                                                 true,
                                             )
                                         },
@@ -850,17 +872,33 @@ fn keys() -> impl IntoElement {
                                             .flex_row()
                                             .gap_2()
                                             .justify_end()
-                                            .child(ui::btn("Mặc định", Variant::Ghost, Size::Sm, move || save(None)))
-                                            .child(ui::btn("Bỏ phím", Variant::Ghost, Size::Sm, move || save(Some(String::new()))))
-                                            .child(ui::btn("Đặt", Variant::Primary, Size::Sm, move || {
-                                                save(Some(draft.get_untracked().trim().to_owned()))
-                                            })),
+                                            .child(ui::btn(
+                                                "Mặc định",
+                                                Variant::Ghost,
+                                                Size::Sm,
+                                                move || save(None),
+                                            ))
+                                            .child(ui::btn(
+                                                "Bỏ phím",
+                                                Variant::Ghost,
+                                                Size::Sm,
+                                                move || save(Some(String::new())),
+                                            ))
+                                            .child(ui::btn(
+                                                "Đặt",
+                                                Variant::Primary,
+                                                Size::Sm,
+                                                move || {
+                                                    save(Some(
+                                                        draft.get_untracked().trim().to_owned(),
+                                                    ))
+                                                },
+                                            )),
                                     )
                             },
                         ))
-                })),
-        ),
-    )
+                }))),
+        )
 }
 
 /// The vault's templates; the chosen one goes in at the caret.

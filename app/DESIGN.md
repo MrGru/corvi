@@ -20,7 +20,7 @@ soft lavender-on-night in dark mode.
   `Corvi-Redesign/tokens.json` (muted text darkened to `#6C6C77` for AA on the sidebar).
   App roles beyond the base set: `success` (saved), `warning` (unsaved, favourite star),
   `mark` / `mark-foreground` (search hits), `*-surface` / `*-foreground` pairs for status
-  pills (not used yet). Selected navigation uses `sidebar-accent`. No raw colors in feature code.
+  pills (`ui::status_pill`: kanban columns). Selected navigation uses `sidebar-accent`. No raw colors in feature code.
 - Radius `0.375rem` (6); popups `rounded_lg`; rows use the theme radius.
 - Icons: `ui::Icon` / `ui::icon` — 18 pt outline SVGs in `assets/icons/`, stroke 1.65,
   `currentColor`, so they take the text color of their control. No emoji as control icons.
@@ -52,6 +52,9 @@ controls directly; palettes and menus get their classes from one place
 | Note toolbar | Trực quan / Markdown / Đọc segment | selected fill + `shadow_sm` via `transition_colors` | `INSTANT` |
 | Collection | view tab selected | 2 pt primary underline, `transition_colors` | `INSTANT` |
 | All icon buttons | tooltip | native hover card delay | — |
+| Note toolbar | toolbar narrower than 640 pt: mode labels drop, icons stay (label as tooltip) | instant swap on layout | — |
+| Inspector outline | row tools (fold, extract, star) fade in on row hover or keyboard focus; stay shown when folded or starred | `group_hover` / `focus_within` opacity, `transition_opacity` | `INSTANT` |
+| Kanban | status columns as tinted pills (Cần làm / Đang làm / Xong); the file keeps the raw value | static | — |
 | Overlays (switcher, palette, capture, history, trash, rename, templates, settings) | open | `bind_motion` entering: opacity 0→1, scale 0.97→1 | `FAST`, ease-out; fade preset with reduced motion |
 | Overlays | close | removed with the dialog layer (native dismissal) | — |
 | Notice bar | appears | `bind_motion` entering: opacity, translate Y 12→0 | `BASE`; fade with reduced motion |

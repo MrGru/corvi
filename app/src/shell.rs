@@ -72,15 +72,27 @@ fn wide_layout() -> impl IntoElement {
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .style_with(move |s| if store.side_below.get() { s } else { s.flex_row() })
+                .style_with(move |s| {
+                    if store.side_below.get() {
+                        s
+                    } else {
+                        s.flex_row()
+                    }
+                })
                 .child(view().flex_1().min_w(px(0.0)).child(main_area()))
                 .child(when(
-                    move || store.side.with(Option::is_some) && store.main.with(|m| *m == Main::Note),
+                    move || {
+                        store.side.with(Option::is_some) && store.main.with(|m| *m == Main::Note)
+                    },
                     move || {
                         editor_pane::side_pane()
                             .border_color(move || theme().border)
                             .style_with(move |s| {
-                                if store.side_below.get() { s.border_t_1() } else { s.border_l_1() }
+                                if store.side_below.get() {
+                                    s.border_t_1()
+                                } else {
+                                    s.border_l_1()
+                                }
                             })
                     },
                 )),
@@ -168,7 +180,9 @@ fn tree_rows(
     let mut open: Vec<&str> = Vec::new();
     for n in paths {
         if n.path.strip_suffix(".md").is_some_and(|stem| {
-            notes.iter().any(|o| o.path.starts_with(&format!("{stem}/")))
+            notes
+                .iter()
+                .any(|o| o.path.starts_with(&format!("{stem}/")))
         }) {
             // Shown as its folder's row.
             continue;
@@ -235,7 +249,9 @@ pub fn sidebar() -> View {
     // the note pane does.
     let on_note = move |path: &str| {
         store.main.with(|m| *m == Main::Note)
-            && store.loaded.with(|l| l.as_ref().is_some_and(|l| l.path == path))
+            && store
+                .loaded
+                .with(|l| l.as_ref().is_some_and(|l| l.path == path))
     };
     let nav = |glyph: ui::Icon, label: &'static str, keys: Option<&'static str>, main: Main| {
         let m2 = stored(main.clone());
@@ -260,10 +276,25 @@ pub fn sidebar() -> View {
         .px_2()
         .pb_2()
         .child(workspace_switcher())
-        .child(nav(ui::Icon::Search, "Tìm kiếm", Some("mod+shift+f"), Main::Search))
+        .child(nav(
+            ui::Icon::Search,
+            "Tìm kiếm",
+            Some("mod+shift+f"),
+            Main::Search,
+        ))
         .child(action(ui::Icon::Plus, "Ghi chú mới", "mod+n", "new-note"))
-        .child(action(ui::Icon::Calendar, "Hôm nay", "mod+shift+d", "today"))
-        .child(action(ui::Icon::Inbox, "Ghi nhanh", "mod+shift+i", "capture"))
+        .child(action(
+            ui::Icon::Calendar,
+            "Hôm nay",
+            "mod+shift+d",
+            "today",
+        ))
+        .child(action(
+            ui::Icon::Inbox,
+            "Ghi nhanh",
+            "mod+shift+i",
+            "capture",
+        ))
         .child(action(ui::Icon::File, "Mở nhanh", "mod+o", "switcher"))
         .child(nav(ui::Icon::Check, "Việc cần làm", None, Main::Tasks))
         .child(when(
@@ -343,85 +374,103 @@ pub fn sidebar() -> View {
             },
         ));
 
-    let tree = list(
-        move || rows.with(Vec::len),
-        move |at| {
-            let row = computed(move || rows.with(|r| r.get(at.index()).cloned()));
-            let get = move |f: fn(&TreeRow) -> String| {
-                row.with(|r| r.as_ref().map(f).unwrap_or_default())
-            };
-            let is_folder = move || row.with(|r| r.as_ref().is_some_and(|r| r.folder));
-            let open = move || {
-                is_folder() && !store.collapsed.with(|c| c.contains(&get(|r| r.key.clone())))
-            };
-            let selected = move || !is_folder() && on_note(&get(|r| r.key.clone()));
-            let tint = move || {
-                if selected() {
-                    theme().sidebar_accent_foreground
-                } else {
-                    theme().muted_foreground
-                }
-            };
-            note_preview(ui::row(selected, move || {
-                let key = get(|r| r.key.clone());
-                if is_folder() {
-                    store.collapsed.update(|c| {
-                        if !c.remove(&key) {
-                            c.insert(key);
-                        }
-                    });
-                } else {
-                    store.open(key);
-                }
-            })
-            .mx_2()
-            .gap_1p5()
-            .accessibility_label(move || Some(SharedString::from(get(|r| r.label.clone()))))
-            .child(
-                view().w(move || px(row.with(|r| r.as_ref().map_or(0, |r| r.depth)) as f32 * 14.0)),
-            )
-            .child(
-                view()
-                    .w(px(14.0))
-                    .items_center()
-                    .text_color(move || theme().muted_foreground)
-                    .child(when(is_folder, move || {
-                        dynamic(move || {
-                            ui::icon(if open() { ui::Icon::Down } else { ui::Icon::Chevron })
-                                .size(px(14.0))
-                        })
-                    })),
-            )
-            .child(view().text_color(tint).child(dynamic(move || {
-                ui::icon(if is_folder() { ui::Icon::Folder } else { ui::Icon::File })
-                    .size(px(16.0))
-            })))
-            .child(
-                ui::row_label(move || get(|r| r.label.clone())).style_with(move |s| {
-                    if is_folder() || selected() {
-                        s.font_weight(FontWeight::MEDIUM)
+    let tree =
+        list(
+            move || rows.with(Vec::len),
+            move |at| {
+                let row = computed(move || rows.with(|r| r.get(at.index()).cloned()));
+                let get = move |f: fn(&TreeRow) -> String| {
+                    row.with(|r| r.as_ref().map(f).unwrap_or_default())
+                };
+                let is_folder = move || row.with(|r| r.as_ref().is_some_and(|r| r.folder));
+                let open = move || {
+                    is_folder()
+                        && !store
+                            .collapsed
+                            .with(|c| c.contains(&get(|r| r.key.clone())))
+                };
+                let selected = move || !is_folder() && on_note(&get(|r| r.key.clone()));
+                let tint = move || {
+                    if selected() {
+                        theme().sidebar_accent_foreground
                     } else {
-                        s
+                        theme().muted_foreground
                     }
-                }),
-            ), move || (!is_folder()).then(|| get(|r| r.key.clone())))
-        },
-    )
-    .keys(move || rows.with(|r| r.iter().map(|r| r.key.clone()).collect::<Vec<_>>()))
-    .estimated_item_size(px(32.0))
-    .header(header)
-    .footer(tools())
-    .empty(ui::muted("Kho chưa có note nào.").p_4())
-    .flex_1();
+                };
+                note_preview(
+                    ui::row(selected, move || {
+                        let key = get(|r| r.key.clone());
+                        if is_folder() {
+                            store.collapsed.update(|c| {
+                                if !c.remove(&key) {
+                                    c.insert(key);
+                                }
+                            });
+                        } else {
+                            store.open(key);
+                        }
+                    })
+                    .mx_2()
+                    .gap_1p5()
+                    .accessibility_label(move || Some(SharedString::from(get(|r| r.label.clone()))))
+                    .child(view().w(move || {
+                        px(row.with(|r| r.as_ref().map_or(0, |r| r.depth)) as f32 * 14.0)
+                    }))
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .items_center()
+                            .text_color(move || theme().muted_foreground)
+                            .child(when(is_folder, move || {
+                                dynamic(move || {
+                                    ui::icon(if open() {
+                                        ui::Icon::Down
+                                    } else {
+                                        ui::Icon::Chevron
+                                    })
+                                    .size(px(14.0))
+                                })
+                            })),
+                    )
+                    .child(view().text_color(tint).child(dynamic(move || {
+                        ui::icon(if is_folder() {
+                            ui::Icon::Folder
+                        } else {
+                            ui::Icon::File
+                        })
+                        .size(px(16.0))
+                    })))
+                    .child(
+                        ui::row_label(move || get(|r| r.label.clone())).style_with(move |s| {
+                            if is_folder() || selected() {
+                                s.font_weight(FontWeight::MEDIUM)
+                            } else {
+                                s
+                            }
+                        }),
+                    ),
+                    move || (!is_folder()).then(|| get(|r| r.key.clone())),
+                )
+            },
+        )
+        .keys(move || rows.with(|r| r.iter().map(|r| r.key.clone()).collect::<Vec<_>>()))
+        .estimated_item_size(px(32.0))
+        .header(header)
+        .footer(tools())
+        .empty(ui::muted("Kho chưa có note nào.").p_4())
+        .flex_1();
 
     let footer = view()
         .px_2()
         .py_2()
         .border_t_1()
         .border_color(move || theme().sidebar_border)
-        .child(ui::nav_row(ui::Icon::Settings, "Cài đặt", || false, move || {
-            commands::run(store, "settings")
-        }))
+        .child(ui::nav_row(
+            ui::Icon::Settings,
+            "Cài đặt",
+            || false,
+            move || commands::run(store, "settings"),
+        ))
         .child(when(
             move || store.indexing.get().is_some(),
             move || {
@@ -506,14 +555,19 @@ fn workspace_switcher() -> impl IntoElement {
                         ),
                 )
                 .child(item(|| "Mở kho khác…".into(), run("open-vault")))
-                .child(item(|| "Mở kho trong cửa sổ mới…".into(), run("open-vault-window")))
+                .child(item(
+                    || "Mở kho trong cửa sổ mới…".into(),
+                    run("open-vault-window"),
+                ))
                 .child(item(|| "Chuyển workspace…".into(), run("workspaces")))
                 .child(item(|| "Lưu workspace…".into(), run("save-workspace")))
                 .child(item(|| "Đóng kho".into(), run("close-vault"))),
         )
-        .child(ui::icon_btn(ui::Icon::Command, "Bảng lệnh", move || {
-            store.overlay.set(Overlay::Palette)
-        }))
+        .child(ui::icon_btn(
+            ui::Icon::Command,
+            "Bảng lệnh",
+            move || store.overlay.set(Overlay::Palette),
+        ))
 }
 
 /// Below the notes: the vault's tools and its tags, folded by default.
@@ -543,23 +597,28 @@ fn tools() -> impl IntoElement {
             move || {
                 view()
                     .child(
-                        ui::nav_row(ui::Icon::Tag, "Thẻ", || false, move || {
-                            tags_open.update(|o| *o = !*o)
-                        })
+                        ui::nav_row(
+                            ui::Icon::Tag,
+                            "Thẻ",
+                            || false,
+                            move || tags_open.update(|o| *o = !*o),
+                        )
                         .expanded(move || tags_open.get())
                         .child(ui::muted(move || {
                             SharedString::from(store.tags.with(Vec::len).to_string())
                         }))
-                        .child(view().text_color(move || theme().muted_foreground).child(
-                            dynamic(move || {
-                                ui::icon(if tags_open.get() {
-                                    ui::Icon::Down
-                                } else {
-                                    ui::Icon::Chevron
-                                })
-                                .size(px(14.0))
-                            }),
-                        )),
+                        .child(
+                            view()
+                                .text_color(move || theme().muted_foreground)
+                                .child(dynamic(move || {
+                                    ui::icon(if tags_open.get() {
+                                        ui::Icon::Down
+                                    } else {
+                                        ui::Icon::Chevron
+                                    })
+                                    .size(px(14.0))
+                                })),
+                        ),
                     )
                     .child(when(move || tags_open.get(), tags))
             },
@@ -589,7 +648,9 @@ fn tags() -> impl IntoElement {
             )
             .accessibility_label(label.clone())
             .child(ui::row_label(label))
-            .child(ui::muted(move || SharedString::from(t.with(|(_, n)| n.to_string()))))
+            .child(ui::muted(move || {
+                SharedString::from(t.with(|(_, n)| n.to_string()))
+            }))
         },
     ))
 }
@@ -642,9 +703,11 @@ pub fn notice_bar() -> impl IntoElement {
                             .flex_1()
                             .text_sm(),
                         )
-                        .child(ui::icon_btn(ui::Icon::Close, "Đóng thông báo", move || {
-                            store.notice.set(None)
-                        })),
+                        .child(ui::icon_btn(
+                            ui::Icon::Close,
+                            "Đóng thông báo",
+                            move || store.notice.set(None),
+                        )),
                 )
         },
     )
@@ -664,7 +727,10 @@ mod tests {
         };
         let notes = vec![n("A.md", Some("📘")), n("A/b.md", None), n("C/d.md", None)];
         let rows = tree_rows(&notes, &Default::default());
-        let got: Vec<_> = rows.iter().map(|r| (r.key.as_str(), r.depth, r.folder, r.label.as_str())).collect();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.key.as_str(), r.depth, r.folder, r.label.as_str()))
+            .collect();
         assert_eq!(
             got,
             vec![
@@ -705,25 +771,31 @@ pub fn note_preview<E: IntoElement + 'static>(
     path: impl Fn() -> Option<String> + Copy + 'static,
 ) -> impl IntoElement {
     let store = store();
-    ui::hover_preview(trigger, move || path().is_some(), move || {
-        let shown = signal(None::<(String, String)>);
-        if let Some(p) = path() {
-            store.spawn(async move { shown.set(store.preview(p).await) });
-        }
-        view()
-            .gap_1()
-            .child(ui::row_label(move || {
-                SharedString::from(shown.with(|s| s.as_ref().map(|s| s.0.clone()).unwrap_or_default()))
-            }))
-            .child(
-                ui::muted(move || {
-                    SharedString::from(shown.with(|s| match s {
-                        None => "…".to_owned(),
-                        Some((_, b)) if b.is_empty() => "(note trống)".to_owned(),
-                        Some((_, b)) => b.clone(),
-                    }))
-                })
-                .number_of_lines(10),
-            )
-    })
+    ui::hover_preview(
+        trigger,
+        move || path().is_some(),
+        move || {
+            let shown = signal(None::<(String, String)>);
+            if let Some(p) = path() {
+                store.spawn(async move { shown.set(store.preview(p).await) });
+            }
+            view()
+                .gap_1()
+                .child(ui::row_label(move || {
+                    SharedString::from(
+                        shown.with(|s| s.as_ref().map(|s| s.0.clone()).unwrap_or_default()),
+                    )
+                }))
+                .child(
+                    ui::muted(move || {
+                        SharedString::from(shown.with(|s| match s {
+                            None => "…".to_owned(),
+                            Some((_, b)) if b.is_empty() => "(note trống)".to_owned(),
+                            Some((_, b)) => b.clone(),
+                        }))
+                    })
+                    .number_of_lines(10),
+                )
+        },
+    )
 }

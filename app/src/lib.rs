@@ -50,7 +50,10 @@ pub fn App() -> impl IntoElement {
     }
     store.watch_reminders();
     store.watch_links();
-    app_window().id("main").title("Corvi").content(move || content(store))
+    app_window()
+        .id("main")
+        .title("Corvi")
+        .content(move || content(store))
 }
 
 /// A window's page: the vault's shell, or the welcome page without one.
@@ -79,12 +82,17 @@ pub(crate) fn open_vault_window(root: std::path::PathBuf) {
         "vault-{:016x}",
         corvi_core::text::fnv64(root.to_string_lossy().as_bytes())
     );
-    open_window(app_window().id(id).title(format!("Corvi — {name}")).content(move || {
-        let store = Store::new();
-        provide_context(store);
-        store.open_vault(root.clone());
-        content(store)
-    }));
+    open_window(
+        app_window()
+            .id(id)
+            .title(format!("Corvi — {name}"))
+            .content(move || {
+                let store = Store::new();
+                provide_context(store);
+                store.open_vault(root.clone());
+                content(store)
+            }),
+    );
 }
 
 /// Shows the note `path` in a window of its own, beside the main one: the

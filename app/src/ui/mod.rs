@@ -212,18 +212,16 @@ pub fn tip(label: impl IntoReactive<SharedString>) -> View {
         .py_1()
         .rounded(move || theme().radius)
         .bg(move || theme().foreground)
-        .child(
-            text(label)
-                .text_xs()
-                .text_color(move || theme().background),
-        )
+        .child(text(label).text_xs().text_color(move || theme().background))
 }
 
 /// One option of a segmented control ([`segmented`]): icon and label, a
 /// raised fill while selected.
+/// `wide` false shows the icon alone, with the label as its tooltip.
 pub fn segment(
     glyph: Icon,
     label: &'static str,
+    wide: impl Fn() -> bool + Copy + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
@@ -231,6 +229,7 @@ pub fn segment(
         .on_press(on_press)
         .selected(selected)
         .accessibility_label(label)
+        .tooltip(tip(label))
         .flex_row()
         .items_center()
         .gap_1p5()
@@ -252,7 +251,9 @@ pub fn segment(
         .hover(|s| s.text_color(move || theme().foreground))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon(glyph).size(px(16.0)))
-        .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
+        .child(when(wide, move || {
+            text(label).text_sm().font_weight(FontWeight::MEDIUM)
+        }))
 }
 
 /// A tab of a page's tab row: icon and label, underlined in the accent
@@ -344,7 +345,13 @@ pub fn star(
     label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    toggle_glyph(on, label, on_press, (Icon::Star.into(), Icon::Star.into()), warning)
+    toggle_glyph(
+        on,
+        label,
+        on_press,
+        (Icon::Star.into(), Icon::Star.into()),
+        warning,
+    )
 }
 
 /// A section's fold: ▸ while folded, ▾ while open.
@@ -353,7 +360,13 @@ pub fn fold(
     label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    toggle_glyph(folded, label, on_press, (Icon::Chevron.into(), Icon::Down.into()), || theme().muted_foreground)
+    toggle_glyph(
+        folded,
+        label,
+        on_press,
+        (Icon::Chevron.into(), Icon::Down.into()),
+        || theme().muted_foreground,
+    )
 }
 
 fn toggle_glyph(
@@ -531,6 +544,46 @@ pub fn badge(label: impl IntoReactive<SharedString>) -> View {
                 .text_xs()
                 .tabular_nums()
                 .text_color(move || theme().secondary_foreground),
+        )
+}
+
+/// How a status value reads and which tone it takes; unknown values stay as typed.
+pub fn status_word(raw: &str) -> (String, &'static str) {
+    let k = raw.trim().to_lowercase();
+    let (label, tone) = match k.as_str() {
+        "" => ("(trống)", "accent"),
+        "todo" | "to do" | "open" | "cần làm" => ("Cần làm", "accent"),
+        "doing" | "in progress" | "in-progress" | "wip" | "đang làm" => ("Đang làm", "warning"),
+        "review" | "đang xem" => ("Đang xem", "warning"),
+        "blocked" | "bị chặn" => ("Bị chặn", "warning"),
+        "done" | "xong" | "completed" | "closed" => ("Xong", "success"),
+        _ => return (raw.trim().to_owned(), "accent"),
+    };
+    (label.to_owned(), tone)
+}
+
+/// A status value as a tinted pill (accent, warning or success).
+pub fn status_pill(raw: impl Fn() -> String + Clone + 'static) -> View {
+    let tone = {
+        let raw = raw.clone();
+        move || status_word(&raw()).1
+    };
+    let role = move |tone: &str, part: &str, fallback: AdaptiveColor| {
+        theme().color(&format!("{tone}-{part}")).unwrap_or(fallback)
+    };
+    let t2 = tone.clone();
+    view()
+        .flex_row()
+        .self_start()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .bg(move || role(tone(), "surface", theme().secondary))
+        .child(
+            text(move || SharedString::from(status_word(&raw()).0))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || role(t2(), "surface-foreground", theme().secondary_foreground)),
         )
 }
 
