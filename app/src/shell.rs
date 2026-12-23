@@ -11,6 +11,7 @@ use crate::{
     commands, editor_pane, overlays, pages,
     store::{Main, Overlay, store},
     ui::{self, Size, Variant},
+    updates::Stage,
 };
 
 pub fn shell() -> impl IntoElement {
@@ -356,30 +357,57 @@ pub fn sidebar() -> View {
         .border_t_1()
         .border_color(move || theme().sidebar_border)
         .child(vault_menu())
+        .child(when(
+            move || store.updates.stage().is_some(),
+            move || {
+                let label = move || SharedString::from(store.updates.label());
+                ui::icon_btn(ui::Icon::Update, "", move || store.updates.press(store))
+                    .test_id("update")
+                    .accessibility_label(move || Some(label()))
+                    .tooltip(ui::tip(label))
+                    // New here: in the primary color, unlike its neighbours.
+                    .text_color(move || theme().primary)
+                    .disabled(move || matches!(store.updates.stage(), Some(Stage::Downloading(_))))
+            },
+        ))
         .child(ui::icon_btn(
             ui::Icon::Settings,
             tr("Cài đặt"),
             move || commands::run(store, "settings"),
-        ))
-        .child(
+        ));
+    // Over the footer, not in it: the footer never moves.
+    let downloading = when(
+        move || matches!(store.updates.stage(), Some(Stage::Downloading(_))),
+        move || {
+            ui::muted(move || store.updates.label())
+                .number_of_lines(1)
+                .tabular_nums()
+                .px_4()
+                .py_1()
+        },
+    );
+    let indexing = when(
+        move || store.indexing.with(Option::is_some),
+        move || {
             ui::muted(move || match store.indexing.get() {
                 Some((d, t)) if t > 0 => tf!("Đang lập chỉ mục {d}/{t}…", d = d, t = t),
-                Some(_) => tr("Đang lập chỉ mục…").to_owned(),
-                None => String::new(),
+                _ => tr("Đang lập chỉ mục…").to_owned(),
             })
-            .flex_1()
-            .min_w(px(0.0))
             .number_of_lines(1)
-            .text_right()
-            .px_1()
-            .accessibility_live_region(|| nsh_core::LiveRegion::Polite),
-        );
+            .tabular_nums()
+            .px_4()
+            .py_1()
+            .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+        },
+    );
 
     view()
         .bg(move || theme().sidebar)
         .text_color(move || theme().sidebar_foreground)
         .child(top)
         .child(tree)
+        .child(indexing)
+        .child(downloading)
         .child(footer)
 }
 
@@ -621,10 +649,33 @@ fn vault_menu() -> impl IntoElement {
     let store = store();
     let run = move |id: &'static str| move || commands::run(store, id);
     let off = || false;
+    let name = move || SharedString::from(store.vault_name.get().unwrap_or_default());
     popup(nsh_base::menu())
-        .trigger(ui::icon_btn(ui::Icon::Vault, tr("Kho và workspace"), || {}))
+        .trigger(
+            ui::row(off, || {})
+                .test_id("vault-selector")
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(28.0))
+                .tooltip(ui::tip(name))
+                .accessibility_label(move || {
+                    Some(format!("{}: {}", tr("Kho và workspace"), name()).into())
+                })
+                .child(
+                    image(crate::pages::LOGO)
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .accessible(false),
+                )
+                .child(ui::row_label(name).font_weight(FontWeight::MEDIUM))
+                .child(
+                    ui::icon(ui::Icon::Down)
+                        .size(px(16.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
         .child(
-            text(move || SharedString::from(store.vault_name.get().unwrap_or_default()))
+            text(name)
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1)

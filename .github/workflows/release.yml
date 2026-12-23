@@ -37,15 +37,19 @@ jobs:
       - name: Set the version from the tag
         run: |
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-          VERSION="${GITHUB_REF_NAME#v}" perl -pi -e 's/^version = ".*"/version = "$ENV{VERSION}"/' Cargo.toml
+          export VERSION="${GITHUB_REF_NAME#v}"
+          perl -pi -e 's/^version = ".*"/version = "$ENV{VERSION}"/' Cargo.toml
+          perl -pi -e 's/"version": ".*?"/"version": "$ENV{VERSION}"/' app/nsh.json
           cargo update --workspace
 
+      # macOS: signed ad hoc. NSH makes the archive the app updates from only of a signed app.
       - name: Package
         working-directory: app
         run: >-
           nsh package --target ${{ matrix.target }}
           --app-version "$VERSION" --build "$GITHUB_RUN_NUMBER"
           ${{ matrix.target == 'linux' && '--format deb' || '' }}
+          ${{ matrix.target == 'macos' && '--sign -' || '' }}
 
       - name: Collect the downloads
         working-directory: app/.nsh/out
@@ -55,12 +59,15 @@ jobs:
           case "${{ matrix.target }}" in
             windows)
               cp Corvi-setup.exe "$dist-windows-x64-setup.exe"
-              cp Corvi.zip "$dist-windows-x64.zip" ;;
+              cp Corvi.zip "$dist-windows-x64.zip"
+              cp "Corvi-$VERSION-windows-x86_64.zip" "$GITHUB_WORKSPACE/dist" ;;
             macos)
-              ditto -c -k --keepParent Corvi.app "$dist-macos-arm64.zip" ;;
+              ditto -c -k --keepParent Corvi.app "$dist-macos-arm64.zip"
+              cp "Corvi-$VERSION-macos-aarch64.tar.gz" "$GITHUB_WORKSPACE/dist" ;;
             linux)
               cp ./*.deb "$dist-linux-x64.deb"
-              cp Corvi.tar.gz "$dist-linux-x64.tar.gz" ;;
+              cp Corvi.tar.gz "$dist-linux-x64.tar.gz"
+              cp "Corvi-$VERSION-linux-x86_64.tar.gz" "$GITHUB_WORKSPACE/dist" ;;
           esac
 
       - uses: actions/upload-artifact@v7
@@ -75,10 +82,27 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: v0.9.0
+
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+
+      # latest.json: what installed apps read to find this version.
+      - name: Write the update manifest
+        run: |
+          export VERSION="${GITHUB_REF_NAME#v}"
+          perl -pi -e 's/"version": ".*?"/"version": "$ENV{VERSION}"/' app/nsh.json
+          nsh update-manifest --entry app --out dist \
+            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
+            "dist/Corvi-$VERSION-windows-x86_64.zip" \
+            "dist/Corvi-$VERSION-macos-aarch64.tar.gz" \
+            "dist/Corvi-$VERSION-linux-x86_64.tar.gz"
 
       - name: Publish the GitHub Release
         env:

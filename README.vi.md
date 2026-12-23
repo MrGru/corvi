@@ -1,11 +1,29 @@
-# Corvi
+<p align="center">
+  <img src="app/assets/corvi@2x.png" width="96" alt="Corvi">
+</p>
 
-[English](README.md) · **Tiếng Việt**
+<h1 align="center">Corvi</h1>
 
-Ứng dụng ghi chú Markdown local-first, viết bằng Rust trên [Native Shell](https://nsh.dev) (NSH 0.9). Mỗi note là
-một tệp `.md` trong thư mục bạn chọn. Chỉ mục SQLite chỉ là cache: xóa đi thì Corvi tự dựng lại.
+<p align="center">
+  <strong>Nghĩ tự do. Viết tức thì. Ghi chú là của bạn.</strong>
+</p>
 
-Giao diện của app hiện là tiếng Việt.
+<p align="center">
+  Ứng dụng ghi chú local-first, nhanh và nhẹ,<br>
+  viết bằng Rust và <a href="https://nsh.dev">NSH</a>.
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>Tiếng Việt</strong>
+</p>
+
+<p align="center">
+  <img src="docs/preview.png" width="900" alt="Corvi">
+</p>
+
+Mỗi note là một tệp `.md` trong thư mục bạn chọn. Chỉ mục SQLite chỉ là cache: xóa đi thì Corvi tự dựng lại.
+
+Giao diện của app có tiếng Việt và tiếng Anh.
 
 ## Tính năng
 
@@ -14,6 +32,7 @@ Giao diện của app hiện là tiếng Việt.
 - Tìm toàn văn, gõ không dấu vẫn ra
 - Lưu các cách xem note: bảng, danh sách, Kanban, lịch và thư viện
 - Ghi tệp nguyên tử, lịch sử phiên bản, thùng rác, bản nháp và sao lưu có kiểm tra
+- Tự cập nhật: có bản mới là hiện nút
 - Nhập từ CSV, HTML, Markdown, PDF và bản xuất Notion; xuất ra HTML và CSV
 
 ## Tải về
@@ -39,6 +58,12 @@ Trên Debian và Ubuntu, `apt` cài luôn các thư viện Corvi cần:
 ```bash
 sudo apt install ./Corvi-<phiên bản>-linux-x64.deb
 ```
+
+### Cập nhật
+
+Corvi kiểm tra bản mới khi mở app và mỗi 6 giờ. Khi có, một nút hiện ở cuối thanh bên: bấm để tải, bấm lần nữa để
+khởi động lại vào bản mới (hoặc bản mới tự cài khi bạn thoát app). Bản `.deb`, và bản nằm trong thư mục bạn không có
+quyền ghi, sẽ mở trang tải về.
 
 ## Tệp của bạn
 
@@ -107,7 +132,11 @@ Số đo hiệu năng và những gì đã thử trên từng nền tảng có t
 ## Phát hành
 
 Đẩy một tag phiên bản. [GitHub Actions](.github/workflows/release.yml) build app Windows, macOS và Linux với đúng
-phiên bản đó rồi đăng thành GitHub Release. Tag có hậu tố, ví dụ `v1.1.0-beta.1`, sẽ thành bản pre-release.
+phiên bản đó rồi đăng thành GitHub Release. Tag có hậu tố, ví dụ `v1.1.0-beta.1`, sẽ thành bản pre-release
+và không được báo cho app đã cài.
+
+Release còn kèm `latest.json` và mỗi hệ điều hành một gói (`-macos-aarch64.tar.gz`, `-windows-x86_64.zip`,
+`-linux-x86_64.tar.gz`): app đã cài cập nhật từ đó, nên đừng xóa.
 
 ```bash
 git tag v1.0.1

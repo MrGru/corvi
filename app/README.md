@@ -13,6 +13,7 @@ The NSH app (Rust mode): `nsh.json` names the root, `App` in `src/lib.rs`.
 | `src/views_ui.rs` | Saved views: table, list, gallery, Kanban, calendar |
 | `src/overlays.rs` | Search, switcher, palette, new folder, move, history (diff), trash, rename, templates, settings |
 | `src/ui/` | The styled controls every screen is built from, and the color themes (`themes.json`) |
+| `src/updates.rs` | Looks for a newer Corvi, downloads it, restarts into it |
 | `src/lang/` | The interface's languages: Vietnamese in the source, English in `en.json` |
 | `DESIGN.md` | Tokens, targets and the motion inventory |
 

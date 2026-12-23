@@ -18,7 +18,7 @@ soft lavender-on-night in dark mode.
 
 - Colors: `theme.json` only (light/dark), warm neutrals with one violet
   primary; `scrim` is the dimming under every dialog (`ui::scrim`).
-  App roles beyond the base set: `success` (saved), `warning` (unsaved, favourite star),
+  App roles beyond the base set: `success` (saved), `pending` (the unsaved dot), `warning` (favourite star),
   `mark` / `mark-foreground` (search hits), `*-surface` / `*-foreground` pairs for status
   pills (`ui::status_pill`: kanban columns). Selected navigation uses `sidebar-accent`. No raw colors in feature code.
 - Themes: `themes.json` lists the color themes (Corvi, Giấy, Bắc cực, Rừng, Hoa hồng), each
@@ -42,7 +42,7 @@ soft lavender-on-night in dark mode.
 `btn` / `btn_icon` (Primary, Secondary, Ghost, Outline × Sm, Md), `icon_btn` (icon or
 text glyph, with tooltip), `tab`, `nav_row`, `inline_field`, `tip`, `check`, `field`,
 `cell_field`, `row`, `row_label`, `muted`, `section`, `title`, `badge`, `kbd`,
-`popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`. Features never style `nsh_base`
+`dot`, `popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`. Features never style `nsh_base`
 controls directly; palettes and menus get their classes from one place
 (`overlays.rs` `ITEM_CLASS`, `views_ui.rs` `item`).
 
@@ -68,12 +68,19 @@ controls directly; palettes and menus get their classes from one place
 | Overlays | close | removed with the dialog layer (native dismissal) | — |
 | Notice bar | appears | `bind_motion` entering: opacity, translate Y 12→0 | `BASE`; fade with reduced motion |
 | Notice bar | leaves | timeout removes it (4 s, 8 s for errors) | — |
-| Status line | Saved ↔ Unsaved ↔ Error | text swap, colour on error; polite live region | instant |
+| Status line | Saved (green) ↔ Unsaved / Saving (yellow) ↔ Error, Conflict (red) | `ui::dot` colour swap, no pulse; the words are its tooltip and spoken name, polite live region | instant |
+| Status line | word count changes | digits swap in a fixed width (tabular figures, right-aligned): nothing beside it moves | instant |
+| Sidebar footer | vault selector (icon, folder name, chevron) opens its menu | `nsh_base::menu` popup; row hover wash | platform / `INSTANT` |
+| Sidebar footer | update button, hidden until `Store::updates` found a version; a press downloads it, the next one restarts into it | inserted left of Settings, in `primary`; the selector gives the room | instant |
+| Sidebar footer | update downloading | its percent on a line above the footer (tabular figures), the button disabled meanwhile | instant |
+| Sidebar footer | indexing progress | its own line above the footer, which stays put | instant |
 | Note pane | note switch / reading ↔ editing | instant swap: the text is the content, a fade would delay reading | — |
 | Note pane | WYSIWYG ↔ Markdown source (⌘⇧M, or find) | instant swap, same reason | — |
 | Tab bar | pin / unpin (pin ↔ close, tab moves to the pinned group at the front) | glyph swap + keyed re-order, instant: the tab's place is the feedback | — |
 | Tab bar | tab dragged | `pan_values` + `bind_translate_x` follow the pointer 1:1, lifted fill + `shadow_md`; on drop the tabs re-order | direct manipulation |
-| Tab bar | another note opens | strip scrolls its tab into view | instant |
+| Tab bar | tab hover / selected: full-height, square, a hairline between tabs; the open one takes the page's background and covers the bar's bottom line. Only colors change, never the box | `transition_colors` | `INSTANT` |
+| Tab bar | another note opens, its tab moves or grows, the strip narrows | strip scrolls just enough to show the tab; one in sight does not move | instant |
+| Tab bar | tabs hide past an edge (no scrollbar) | that edge fades over `TAB_FADE` (44 pt), `mask_linear` | instant |
 | Tab bar | title follows the first line typed | text swap | instant |
 | Tab bar | close refused on a pinned tab | notice bar (above) | as notice bar |
 | Note pane | file dropped / pasted into a note | link inserted at the caret (notice only on failure); no drop-zone animation | — |

@@ -40,6 +40,10 @@ pub fn success() -> AdaptiveColor {
 pub fn warning() -> AdaptiveColor {
     theme().color("warning").unwrap_or(theme().chart_4)
 }
+/// Not saved yet: a yellow for marks, where `warning` is dark enough for text.
+pub fn pending() -> AdaptiveColor {
+    theme().color("pending").unwrap_or(theme().chart_4)
+}
 pub fn mark() -> AdaptiveColor {
     theme().color("mark").unwrap_or(theme().accent)
 }
@@ -250,6 +254,25 @@ pub fn tip(label: impl IntoReactive<SharedString>) -> View {
         .rounded(move || theme().radius)
         .bg(move || theme().foreground)
         .child(text(label).text_xs().text_color(move || theme().background))
+}
+
+/// A state as a small colored dot; what it means is its tooltip and its
+/// spoken name.
+pub fn dot(
+    color: impl Fn() -> AdaptiveColor + 'static,
+    label: impl Fn() -> SharedString + Copy + 'static,
+) -> View {
+    view()
+        .size(px(20.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .accessible(true)
+        .role(AccessibilityRole::Image)
+        .label(label)
+        .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+        .tooltip(tip(label))
+        .child(view().size(px(8.0)).rounded_full().bg(color))
 }
 
 /// A tab of a page's tab row: icon and label, underlined in the accent

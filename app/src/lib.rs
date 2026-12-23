@@ -14,6 +14,7 @@ pub mod sample;
 mod shell;
 mod store;
 mod ui;
+mod updates;
 mod views_ui;
 
 use crate::lang::tr;
@@ -63,14 +64,12 @@ pub fn App() -> impl IntoElement {
     }
     store.watch_reminders();
     store.watch_links();
+    store.updates.watch(store);
     // Quitting waits for the last words typed.
     use nsh_core::element::desktop::{on_quit_request, quit};
     on_quit_request(move || {
         store.spawn(async move {
-            for s in commands::open_stores(store) {
-                s.leave().await;
-                s.save_session();
-            }
+            commands::leave_all(store).await;
             quit();
         });
     });

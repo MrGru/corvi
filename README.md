@@ -1,11 +1,29 @@
-# Corvi
+<p align="center">
+  <img src="app/assets/corvi@2x.png" width="96" alt="Corvi">
+</p>
 
-**English** · [Tiếng Việt](README.vi.md)
+<h1 align="center">Corvi</h1>
 
-Local-first Markdown notes, written in Rust on [Native Shell](https://nsh.dev) (NSH 0.9). Every note is a
-plain `.md` file in a folder you choose. The SQLite index is only a cache: delete it and Corvi rebuilds it.
+<p align="center">
+  <strong>Think freely. Write instantly. Own your notes.</strong>
+</p>
 
-The app's interface is currently in Vietnamese.
+<p align="center">
+  A fast, lightweight, local-first note-taking app<br>
+  built with Rust and <a href="https://nsh.dev">NSH</a>.
+</p>
+
+<p align="center">
+  <strong>English</strong> · <a href="README.vi.md">Tiếng Việt</a>
+</p>
+
+<p align="center">
+  <img src="docs/preview.png" width="900" alt="Corvi">
+</p>
+
+Every note is a plain `.md` file in a folder you choose. The SQLite index is only a cache: delete it and Corvi rebuilds it.
+
+The app's interface is in Vietnamese and English.
 
 ## Features
 
@@ -14,6 +32,7 @@ The app's interface is currently in Vietnamese.
 - Full-text search that ignores Vietnamese diacritics
 - Saved views of your notes: table, list, Kanban, calendar and gallery
 - Atomic writes, version history, trash, drafts and verified backups
+- Updates itself: a button appears when a new version is out
 - Import from CSV, HTML, Markdown, PDF and Notion exports; export to HTML and CSV
 
 ## Download
@@ -39,6 +58,12 @@ On Debian and Ubuntu, `apt` installs the libraries Corvi needs with it:
 ```bash
 sudo apt install ./Corvi-<version>-linux-x64.deb
 ```
+
+### Updates
+
+Corvi looks for a new version when it starts and every 6 hours. When there is one, a button appears at the bottom
+of the sidebar: press it to download, then again to restart into the new version (or it installs when you quit).
+The `.deb`, and any copy in a folder you cannot write to, opens the download page instead.
 
 ## Your files
 
@@ -109,7 +134,10 @@ Performance numbers and what has been tested on each platform are in the
 
 Push a version tag. [GitHub Actions](.github/workflows/release.yml) builds the Windows, macOS and Linux
 apps with that version and publishes them as a GitHub Release. A tag with a suffix, such as `v1.1.0-beta.1`,
-becomes a pre-release.
+becomes a pre-release, which installed apps are not offered.
+
+The release also carries `latest.json` and one archive per platform (`-macos-aarch64.tar.gz`,
+`-windows-x86_64.zip`, `-linux-x86_64.tar.gz`): installed apps update from them, so keep them there.
 
 ```bash
 git tag v1.0.1

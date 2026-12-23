@@ -1457,27 +1457,98 @@ fn find_bar() -> impl IntoElement {
     )
 }
 
+/// How far the strip of tabs fades at an edge that hides more of them.
+const TAB_FADE: f32 = 44.0;
+
+/// Where to scroll a strip `width` wide, now at `now`, to show the tab at
+/// `(x, w)` clear of the faded edges. None: it shows already.
+fn tab_reveal((x, w): (f32, f32), now: f32, width: f32) -> Option<f32> {
+    let to = if x - TAB_FADE < now || w + 2.0 * TAB_FADE > width {
+        x - TAB_FADE
+    } else if x + w + TAB_FADE > now + width {
+        x + w + TAB_FADE - width
+    } else {
+        return None;
+    };
+    Some(to.max(0.0))
+}
+
 /// The top row: Back, Forward, the open notes and `+`. Always there, over
 /// every page.
 pub fn tabs() -> impl IntoElement {
     let store = store();
-    // Each tab's place in the strip, for dropping a dragged one.
-    let places = stored(BTreeMap::<String, (f32, f32)>::new());
+    // Each tab's place in the strip: to drop a dragged one, to show the open one.
+    let places = signal(BTreeMap::<String, (f32, f32)>::new());
     let strip = element_ref();
-    let width = stored(0.0_f32);
-    // The open note's tab stays in sight.
+    let width = signal(0.0_f32);
+    let content = signal(0.0_f32);
+    let offset = signal(0.0_f32);
+    // The open note's tab stays in sight: when another opens, when it moves
+    // or grows, when the strip narrows. Not while the person scrolls.
+    let open = computed(move || {
+        let p = store.open_path()?;
+        places.with(|m| m.get(&p).copied())
+    });
     effect(move || {
-        let Some(p) = store.open_path() else { return };
-        store.tabs.with(|_| ());
+        let (Some(_), _) = (open.get(), width.get()) else {
+            return;
+        };
         spawn(async move {
+            // The new width of the content is in place by then.
             timer(std::time::Duration::from_millis(30)).await;
-            if let Some((x, w)) = places.with(|m| m.get(&p).copied()) {
-                let to = (x + w / 2.0 - width.get() / 2.0).max(0.0);
+            let Some(at) = open.get_untracked() else {
+                return;
+            };
+            if let Some(to) = tab_reveal(at, offset.get_untracked(), width.get_untracked()) {
                 strip.scroll_to(Point::new(px(to), px(0.0)), false);
             }
         });
     });
-    ui::top_bar(
+    // Whether tabs hide past the left and the right edge.
+    let hides = computed(move || {
+        let room = (content.get() - width.get()).max(0.0);
+        let at = offset.get().min(room);
+        (at > 1.0, at < room - 1.0)
+    });
+    // The mask is on a view around the strip: it stays while the tabs
+    // scroll under it.
+    let fading = view()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .mask_linear(deg(90.0), move || {
+            let (left, right) = hides.get();
+            if !left && !right {
+                return Vec::new();
+            }
+            let edge = |hides| if hides { transparent_black() } else { black() };
+            let w = width.get();
+            vec![
+                ColorStop::from((edge(left), px(0.0))),
+                ColorStop::from((black(), px(TAB_FADE))),
+                ColorStop::from((black(), px(w - TAB_FADE))),
+                ColorStop::from((edge(right), px(w))),
+            ]
+        })
+        .child(
+            scroll()
+                .horizontal()
+                .scrollbar(false)
+                .element_ref(&strip)
+                .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+                .on_scroll(move |e: &ScrollEvent| offset.set(e.offset.x.0))
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .on_layout(move |b: &Bounds<Points>| content.set(b.size.width.0))
+                        .child(each(
+                            move || store.tabs.get(),
+                            |p| p.clone(),
+                            move |p, _| tab(p.get_untracked(), places),
+                        )),
+                ),
+        );
+    let bar = ui::top_bar(
         view()
             .flex_1()
             .min_w(px(0.0))
@@ -1503,30 +1574,43 @@ pub fn tabs() -> impl IntoElement {
                     .disabled(move || !store.can_forward.get()),
             )
             .child(
-                scroll()
-                    .horizontal()
-                    .element_ref(&strip)
-                    .on_layout(move |b: &Bounds<Points>| {
-                        width.replace(b.size.width.0);
-                    })
+                view()
+                    .flex_row()
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
-                    .child(view().flex_row().items_center().gap_0p5().child(each(
-                        move || store.tabs.get(),
-                        |p| p.clone(),
-                        move |p, _| tab(p.get_untracked(), places),
-                    ))),
+                    .h(px(ui::TOP_BAR))
+                    .ml_1p5()
+                    .border_l_1()
+                    .border_color(move || theme().border)
+                    .child(fading),
             )
-            .child(ui::icon_btn(
-                ui::Icon::Plus,
-                tr("Note mới (tab)"),
-                move || commands::run(store, "new-note"),
-            )),
-    )
+            .child(
+                ui::icon_btn(ui::Icon::Plus, tr("Note mới (tab)"), move || {
+                    commands::run(store, "new-note")
+                })
+                .flex_shrink_0()
+                .ml_1(),
+            ),
+    );
+    // The line under the bar is behind the tabs: the open note's covers it
+    // and runs into the page below.
+    view()
+        .bg(move || theme().sidebar)
+        .child(
+            view()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .h(px(1.0))
+                .bg(move || theme().border),
+        )
+        .child(bar)
 }
 
-/// The tab of the note `path`: pressed, it opens; dragged, it moves.
-fn tab(path: String, places: Stored<BTreeMap<String, (f32, f32)>>) -> impl IntoElement {
+/// The tab of the note `path`: pressed, it opens; dragged, it moves. Every
+/// state has the same box: only colors change.
+fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoElement {
     let store = store();
     // The row's own state is gone when it is cleaned up, and a last layout
     // can still come: those two keep the path themselves.
@@ -1544,7 +1628,7 @@ fn tab(path: String, places: Stored<BTreeMap<String, (f32, f32)>>) -> impl IntoE
     let x = animated_value(0.0);
     let dragged = signal(false);
     cleanup(move || {
-        places.with(|m| {
+        places.update(|m| {
             m.remove(&gone);
         })
     });
@@ -1553,21 +1637,37 @@ fn tab(path: String, places: Stored<BTreeMap<String, (f32, f32)>>) -> impl IntoE
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .h(px(28.0))
-        .pr_0p5()
-        .rounded(move || theme().radius)
+        .h(px(ui::TOP_BAR))
+        .min_w(px(112.0))
+        .max_w(px(224.0))
+        .pr_1p5()
+        .border_r_1()
+        .border_b_1()
+        .border_r_color(move || theme().border)
         .on_layout(move |b: &Bounds<Points>| {
-            places.with(|m| m.insert(placed.clone(), (b.origin.x.0, b.size.width.0)));
+            let at = (b.origin.x.0, b.size.width.0);
+            places.update(|m| {
+                m.insert(placed.clone(), at);
+            });
         })
-        .hover(|s| s.bg(move || theme().accent))
+        // The open one does not answer the pointer: it is where one is.
+        .hover(|s| {
+            s.bg(move || {
+                if active() {
+                    theme().background
+                } else {
+                    theme().accent
+                }
+            })
+        })
         .transition_colors()
         .duration(ui::motion::INSTANT)
         .z_index(move || if dragged.get() { 10 } else { 0 })
         .style_with(move |s| {
             let s = if active() {
-                s.bg(theme().sidebar_accent)
+                s.bg(theme().background).border_b_color(theme().background)
             } else {
-                s
+                s.border_b_color(theme().border)
             };
             if dragged.get() {
                 s.bg(theme().popover).shadow_md()
@@ -1586,7 +1686,7 @@ fn tab(path: String, places: Stored<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                 return;
             }
             let me = path();
-            let to = places.with(|m| {
+            let to = places.with_untracked(|m| {
                 let (at, w) = m.get(&me).copied().unwrap_or_default();
                 let middle = at + w / 2.0 + e.translation.x.0;
                 m.iter()
@@ -1602,16 +1702,25 @@ fn tab(path: String, places: Stored<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                 .flex_row()
                 .items_center()
                 .h_full()
-                .max_w(px(200.0))
-                .pl_2p5()
-                .pr_1()
-                .rounded(move || theme().radius)
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .pl_3()
+                .pr_1p5()
+                .active(|s| s.opacity(0.7))
+                // Inside: the strip clips what is around a tab.
+                .focus_visible(|s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(-2.0))
+                        .outline_color(move || theme().ring)
+                })
                 .tooltip(ui::tip(move || SharedString::from(path())))
                 .accessibility_label(move || Some(title()))
                 .child(
                     text(title)
                         .number_of_lines(1)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .text_sm()
                         .text_color(move || {
                             if active() {
@@ -1639,6 +1748,23 @@ fn tab(path: String, places: Stored<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                 .focus_visible(|s| s.opacity(1.0))
             }),
         )
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::tab_reveal;
+
+    #[test]
+    fn a_tab_is_revealed_only_when_it_is_cut() {
+        // In sight: the strip stays where it is.
+        assert_eq!(tab_reveal((200.0, 100.0), 100.0, 400.0), None);
+        // Past the right edge, past the left one, the first tab.
+        assert_eq!(tab_reveal((600.0, 100.0), 0.0, 400.0), Some(344.0));
+        assert_eq!(tab_reveal((200.0, 100.0), 300.0, 400.0), Some(156.0));
+        assert_eq!(tab_reveal((0.0, 100.0), 300.0, 400.0), Some(0.0));
+        // A strip narrower than the tab shows where it starts.
+        assert_eq!(tab_reveal((200.0, 100.0), 0.0, 90.0), Some(156.0));
+    }
 }
 
 fn banners() -> impl IntoElement {
@@ -1708,7 +1834,9 @@ fn banners() -> impl IntoElement {
         ))
 }
 
-/// Under the note: its words, and whether it is saved.
+/// Under the note: its words, and whether it is saved. Nothing here moves:
+/// the count has its own width, the state is a dot, and "try again" comes in
+/// on the free side.
 fn status_line() -> impl IntoElement {
     let store = store();
     let state = move || match store.save_state.get() {
@@ -1717,6 +1845,11 @@ fn status_line() -> impl IntoElement {
         SaveState::Saving => tr("Đang lưu…").into(),
         SaveState::Conflict(_) => tr("Xung đột: chưa ghi").into(),
         SaveState::Error(e) => SharedString::from(tf!("Lỗi lưu: {e}", e = e)),
+    };
+    let color = move || match store.save_state.get() {
+        SaveState::Saved => ui::success(),
+        SaveState::Dirty | SaveState::Saving => ui::pending(),
+        SaveState::Conflict(_) | SaveState::Error(_) => theme().destructive,
     };
     let failed = move || matches!(store.save_state.get(), SaveState::Error(_));
     when(
@@ -1727,31 +1860,26 @@ fn status_line() -> impl IntoElement {
                 .items_center()
                 .justify_end()
                 .gap_2()
-                .min_h(px(24.0))
+                // As tall as the sidebar's footer, whose line it continues.
+                .h(px(40.0))
                 .px_4()
-                .child(ui::muted(move || {
-                    SharedString::from(tf!("{a} từ", a = store.words.get().words))
-                }))
-                .child(
-                    ui::muted(state)
-                        .number_of_lines(1)
-                        .text_color(move || {
-                            if matches!(
-                                store.save_state.get(),
-                                SaveState::Error(_) | SaveState::Conflict(_)
-                            ) {
-                                theme().destructive
-                            } else {
-                                theme().muted_foreground
-                            }
-                        })
-                        .accessibility_live_region(|| nsh_core::LiveRegion::Polite),
-                )
                 .child(when(failed, move || {
                     ui::btn(tr("Thử lại"), Variant::Outline, Size::Sm, move || {
                         store.spawn(async move { store.flush().await });
                     })
                 }))
+                .child(
+                    ui::muted(move || {
+                        SharedString::from(tf!("{a} từ", a = store.words.get().words))
+                    })
+                    .test_id("word-count")
+                    // Room for six digits.
+                    .min_w(px(96.0))
+                    .number_of_lines(1)
+                    .text_right()
+                    .tabular_nums(),
+                )
+                .child(ui::dot(color, state).test_id("save-state"))
         },
     )
 }

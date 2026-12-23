@@ -105,7 +105,7 @@ fn typing_saves_to_the_file() -> Result<(), String> {
     app.press("text:Chào mừng đến Corvi")?;
     app.wait_for_within("id:note-editor", LONG)?;
     app.type_text("id:note-editor", "Ghi thêm một dòng")?;
-    app.wait_for_within("text:Đã lưu", LONG)?;
+    app.wait_for_within("label:Đã lưu", LONG)?;
     // The debounce is 300 ms; wait for the write itself.
     app.wait_until("file written", LONG, |_| {
         fs::read_to_string(vault.join("Chào mừng.md"))
@@ -1268,5 +1268,83 @@ fn an_embedded_query_follows_new_notes_while_editing() -> Result<(), String> {
     app.wait_for_within("id:embed-live >> text:Chim cánh cụt", LONG * 3)?;
     // The embed's line is still text in the file.
     file_has(&mut app, vault.join("Bảng tin.md"), "![[query:tag:chim]]")?;
+    Ok(())
+}
+
+/// The footer's selector takes the row, and the status line stays where it
+/// is while the count and the state change.
+#[test]
+fn footer_and_status_line_keep_their_places() -> Result<(), String> {
+    let vault = std::env::temp_dir()
+        .join(format!("corvi-test-{}", uuid_like()))
+        .join("Kho có một cái tên dài hơn thanh bên rất là nhiều chữ");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("Một.md"), "# Một\n").unwrap();
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Một")?;
+    let place = |app: &Headless, s: &str| {
+        let l = app
+            .screen()
+            .layout(s)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{s}"))
+            .bounds;
+        (l.origin.x.0, l.origin.y.0, l.size.width.0, l.size.height.0)
+    };
+    let selector = place(&app, "id:vault-selector");
+    let settings = place(&app, "label:Cài đặt");
+    assert!(
+        selector.2 > 150.0 && selector.0 + selector.2 <= settings.0,
+        "{selector:?} {settings:?}"
+    );
+    assert!(settings.0 + settings.2 <= 240.0, "{settings:?}");
+    app.wait_for_within("label:Đã lưu", LONG)?;
+    let before = (place(&app, "id:word-count"), place(&app, "id:save-state"));
+    app.type_text("id:note-editor", &"chữ ".repeat(120))?;
+    app.wait_for_within("text:/^12\\d từ$/", LONG)?;
+    assert_eq!(
+        before,
+        (place(&app, "id:word-count"), place(&app, "id:save-state"))
+    );
+    app.press("id:vault-selector")?;
+    app.wait_for_within("text:Đóng kho", LONG)?;
+    Ok(())
+}
+
+/// More tabs than fit: the open note's is always in sight, and Back and `+`
+/// stay where they are.
+#[test]
+fn many_tabs_keep_the_open_one_and_the_buttons_in_sight() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let mut app = start(Some(&vault), true);
+    app.wait_for_within("id:note-editor", LONG)?;
+    let at = |s: &nsh_testing::Screen, what: &str| s.layout(what).unwrap().unwrap().bounds;
+    let bar = "role:toolbar[Các note đang mở]";
+    let (back, plus) = (format!("{bar} >> label:Lùi"), "label:Note mới (tab)");
+    let first = format!("{bar} >> label:Chào mừng đến Corvi");
+    app.wait_for_within(&first, LONG)?;
+    let start = at(&app.screen(), &back);
+    for n in 2..=14 {
+        app.press_key("Meta+N")?;
+        app.wait_until("another tab", LONG, |s| {
+            s.count("label:Đóng tab").unwrap_or(0) == n
+        })?;
+    }
+    let seen = move |s: &nsh_testing::Screen, tab: &str| {
+        let (tab, back, plus) = (at(s, tab), at(s, &back), at(s, plus));
+        back == start
+            && plus.origin.x.0 + plus.size.width.0 <= 1280.0
+            && tab.origin.x.0 >= back.origin.x.0 + back.size.width.0
+            && tab.origin.x.0 + tab.size.width.0 <= plus.origin.x.0
+    };
+    let last = format!("{bar} >> label:Đóng tab >> nth=13");
+    let see = seen.clone();
+    app.wait_until("the last tab in sight", LONG, move |s| see(s, &last))?;
+    assert!(
+        !seen(&app.screen(), &first),
+        "the tabs fit: nothing to test"
+    );
+    app.press("text:Chào mừng đến Corvi >> nth=0")?;
+    app.wait_until("the first tab in sight", LONG, move |s| seen(s, &first))?;
     Ok(())
 }

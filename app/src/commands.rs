@@ -36,6 +36,14 @@ pub fn open_stores(main: Store) -> Vec<Store> {
     all
 }
 
+/// Before the app goes: every window's last words are saved.
+pub async fn leave_all(main: Store) {
+    for s in open_stores(main) {
+        s.leave().await;
+        s.save_session();
+    }
+}
+
 /// Makes `store` the one the menu bar acts on.
 pub fn set_active(store: Store) {
     ACTIVE.with(|a| a.set(Some(store)));

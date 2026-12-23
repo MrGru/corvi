@@ -14,7 +14,7 @@ use crate::{
     ui::{self, Size, Variant},
 };
 
-const LOGO: ImageAsset = asset!("corvi@2x.png");
+pub(crate) const LOGO: ImageAsset = asset!("corvi@2x.png");
 
 /// Where a new vault goes when the user does not pick a folder.
 fn default_home() -> PathBuf {

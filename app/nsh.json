@@ -9,6 +9,7 @@
   "theme": "theme.json",
   "locales": ["en", "vi"],
   "icon": "icon.png",
+  "updater": { "github": "MrGru/corvi" },
   "schemes": [
     "corvi"
   ]

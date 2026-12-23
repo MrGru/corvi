@@ -64,7 +64,7 @@ icons! {
     Text = "text",
     Tick = "tick",
     Trash = "trash",
-    Vault = "vault",
+    Update = "update",
     Warning = "warning",
 }
 
@@ -92,6 +92,7 @@ mod tests {
             History,
             Pin,
             Trash,
+            Update,
         ] {
             let m = i.markup();
             assert!(

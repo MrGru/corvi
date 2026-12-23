@@ -19,6 +19,8 @@ use corvi_core::{
 };
 use nsh_core::prelude::*;
 
+use crate::updates::Updates;
+
 pub struct Engine {
     pub vault: Vault,
     pub index: Index,
@@ -222,6 +224,9 @@ pub struct Store {
     pub tags: Signal<Vec<(String, usize)>>,
     pub views: Signal<Vec<(String, Result<ViewDef, String>)>>,
     pub indexing: Signal<Option<(usize, usize)>>,
+    /// The newer version of Corvi there is, if any: shows the update button
+    /// in the sidebar's footer. Shared by every window's store.
+    pub updates: Updates,
     pub loaded: Signal<Option<Loaded>>,
     pub tabs: Signal<Vec<String>>,
     /// Tabs kept first and not closed by Close Tab (kept per vault).
@@ -397,7 +402,10 @@ impl Store {
     /// A store for another vault, living as long as this one: a window that
     /// closes must not cancel its last save.
     pub fn another(&self) -> Self {
-        self.owner.run(Store::new)
+        Store {
+            updates: self.updates,
+            ..self.owner.run(Store::new)
+        }
     }
 
     pub fn new() -> Self {
@@ -415,6 +423,7 @@ impl Store {
             tags: signal(Vec::new()),
             views: signal(Vec::new()),
             indexing: signal(None),
+            updates: Updates::new(),
             loaded: signal(None),
             tabs: signal(Vec::new()),
             pinned: signal(Vec::new()),
