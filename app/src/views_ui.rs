@@ -3,6 +3,7 @@
 //! every change to the view itself (filters, columns, limits) is saved in
 //! its own file (`update_view`).
 
+use crate::lang::tr;
 use std::collections::BTreeSet;
 
 use chrono::{Datelike, Duration as Days, NaiveDate};
@@ -22,7 +23,7 @@ use crate::{
 const LAYOUTS: [(Layout, &str); 5] = [
     (Layout::Table, "Bảng"),
     (Layout::List, "Danh sách"),
-    (Layout::Gallery, "Thẻ"),
+    (Layout::Gallery, "Thư viện"),
     (Layout::Kanban, "Kanban"),
     (Layout::Calendar, "Lịch"),
 ];
@@ -48,15 +49,23 @@ fn update_view(file: &str, f: impl FnOnce(&mut ViewDef)) {
     store.save_view(file.to_owned(), d);
 }
 
+/// The look of every menu's popup, a menu button's or a context menu's.
+macro_rules! popup_look {
+    ($menu:expr) => {
+        $menu.popup_style(|s| {
+            s.p_1()
+                .rounded_lg()
+                .bg(move || nsh_base::theme().popover)
+                .border_1()
+                .border_color(move || nsh_base::theme().border)
+                .shadow_md()
+        })
+    };
+}
+pub(crate) use popup_look;
+
 pub(crate) fn popup(m: nsh_base::MenuElement) -> nsh_base::MenuElement {
-    m.offset(px(4.0)).popup_style(|s| {
-        s.p_1()
-            .rounded_lg()
-            .bg(move || theme().popover)
-            .border_1()
-            .border_color(move || theme().border)
-            .shadow_md()
-    })
+    popup_look!(m.offset(px(4.0)))
 }
 
 /// The icon of a view's layout.
@@ -109,9 +118,10 @@ pub fn view_page(file: String) -> impl IntoElement {
                 let file = f.get();
                 ui::banner(
                     move || {
-                        SharedString::from(format!(
-                            "Tệp view {file} không đọc được, Corvi không sửa nó: {}",
-                            error().unwrap_or_default()
+                        SharedString::from(tf!(
+                            "Tệp view {file} không đọc được, Corvi không sửa nó: {a}",
+                            file = file,
+                            a = error().unwrap_or_default()
                         ))
                     },
                     true,
@@ -156,7 +166,7 @@ fn header(
     let place = move || {
         SharedString::from(
             ok().and_then(|d| d.folder.or(d.tag.map(|t| format!("#{t}"))))
-                .unwrap_or_else(|| "Toàn kho".into())
+                .unwrap_or_else(|| tr("Toàn kho").into())
                 .to_uppercase(),
         )
     };
@@ -196,7 +206,7 @@ fn header(
                 )
                 .child(
                     ui::muted(move || {
-                        SharedString::from(format!("{} ghi chú", records.with(Vec::len)))
+                        SharedString::from(tf!("{a} ghi chú", a = records.with(Vec::len)))
                     })
                     .pb_1(),
                 ),
@@ -219,7 +229,7 @@ fn header(
                             label,
                             move || file.with(|cur| f2.with(|f2| cur == f2)),
                             move || {
-                                store.main.set(crate::store::Main::View(f.clone()));
+                                store.show_page(crate::store::Main::View(f.clone()));
                             },
                         )
                         .mb(px(-1.0))
@@ -340,9 +350,9 @@ fn toolbar(
                             });
                         let label = format!(
                             "{}{} {}{}",
-                            if starts_group { "hoặc · " } else { "" },
+                            if starts_group { tr("hoặc · ") } else { "" },
                             f.key,
-                            views::op_label(f.op),
+                            tr(views::op_label(f.op)),
                             if views::needs_value(f.op) {
                                 format!(" {}", f.value)
                             } else {
@@ -351,7 +361,7 @@ fn toolbar(
                         );
                         chip(
                             Box::new(move || label.clone()),
-                            format!("Bỏ lọc {}", f.key),
+                            tf!("Bỏ lọc {a}", a = f.key),
                             Box::new(move || {
                                 update_view(&file.get(), |d| {
                                     if i < d.filters.len() {
@@ -366,7 +376,7 @@ fn toolbar(
                 .child(
                     ui::btn_icon(
                         ui::Icon::Filter,
-                        "Lọc",
+                        tr("Lọc"),
                         Variant::Outline,
                         Size::Sm,
                         move || {
@@ -379,12 +389,12 @@ fn toolbar(
                 .child(when(
                     move || def.with(|d| !d.filters.is_empty()),
                     move || {
-                        ui::btn("Hoặc", Variant::Ghost, Size::Sm, move || {
+                        ui::btn(tr("Hoặc"), Variant::Ghost, Size::Sm, move || {
                             or_group.set(true);
                             adding.set(true);
                         })
                         .selected(move || adding.get() && or_group.get())
-                        .accessibility_label("Thêm nhóm điều kiện HOẶC")
+                        .accessibility_label(tr("Thêm nhóm điều kiện HOẶC"))
                     },
                 ))
                 .child(each(
@@ -395,7 +405,7 @@ fn toolbar(
                         let label = format!("{} {}", if s.desc { "↓" } else { "↑" }, s.key);
                         chip(
                             Box::new(move || label.clone()),
-                            format!("Bỏ sắp xếp {}", s.key),
+                            tf!("Bỏ sắp xếp {a}", a = s.key),
                             Box::new(move || {
                                 update_view(&file.get(), |d| {
                                     if i < d.sort.len() {
@@ -414,8 +424,8 @@ fn toolbar(
                     },
                 ))
                 .child(key_menu(
-                    "Sắp xếp",
-                    "Thêm cột sắp xếp",
+                    tr("Sắp xếp"),
+                    tr("Thêm cột sắp xếp"),
                     |file, k| {
                         let k = k.to_owned();
                         update_view(file, |d| {
@@ -436,12 +446,12 @@ fn toolbar(
                             .trigger(
                                 ui::btn_icon(
                                     ui::Icon::List,
-                                    "Cột",
+                                    tr("Cột"),
                                     Variant::Ghost,
                                     Size::Sm,
                                     || {},
                                 )
-                                .accessibility_label("Chọn cột hiện"),
+                                .accessibility_label(tr("Chọn cột hiện")),
                             )
                             .child(each(
                                 move || keys.get(),
@@ -480,10 +490,11 @@ fn toolbar(
                             .trigger(ui::btn_icon(
                                 ui::Icon::Gallery,
                                 move || {
-                                    SharedString::from(format!(
-                                        "Ảnh bìa: {}",
-                                        def.with(|d| d.cover.clone())
-                                            .unwrap_or_else(|| "không".into())
+                                    SharedString::from(tf!(
+                                        "Ảnh bìa: {a}",
+                                        a = def
+                                            .with(|d| d.cover.clone())
+                                            .unwrap_or_else(|| tr("không").into())
                                     ))
                                 },
                                 Variant::Ghost,
@@ -491,7 +502,7 @@ fn toolbar(
                                 || {},
                             ))
                             .child(item(
-                                || "Không có ảnh bìa".to_owned(),
+                                || tr("Không có ảnh bìa").to_owned(),
                                 move || update_view(&file.get(), |d| d.cover = None),
                             ))
                             .child(each(
@@ -516,12 +527,12 @@ fn toolbar(
                         Size::Sm,
                         move || store.export_csv(def.get_untracked()),
                     )
-                    .accessibility_label("Xuất CSV"),
+                    .accessibility_label(tr("Xuất CSV")),
                 )
                 .child(
                     ui::btn_icon(
                         ui::Icon::Plus,
-                        "Note mới",
+                        tr("Note mới"),
                         Variant::Primary,
                         Size::Sm,
                         move || naming.update(|n| *n = !*n),
@@ -537,7 +548,7 @@ fn toolbar(
                     .items_center()
                     .gap_2()
                     .child(
-                        ui::field("Tên note mới", new_title)
+                        ui::field(tr("Tên note mới"), new_title)
                             .test_id("view-new-title")
                             .auto_focus(true)
                             .flex_1()
@@ -546,14 +557,14 @@ fn toolbar(
                     .child(ui::muted(move || {
                         let props = def.with(|d| d.new_record_props());
                         SharedString::from(if props.is_empty() {
-                            "Tạo trong thư mục của view.".to_owned()
+                            tr("Tạo trong thư mục của view.").to_owned()
                         } else {
                             let p: Vec<String> =
                                 props.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-                            format!("Tạo với {} để hiện trong view.", p.join(", "))
+                            tf!("Tạo với {a} để hiện trong view.", a = p.join(", "))
                         })
                     }))
-                    .child(ui::btn("Tạo", Variant::Primary, Size::Sm, create))
+                    .child(ui::btn(tr("Tạo"), Variant::Primary, Size::Sm, create))
             },
         ))
         .child(when(
@@ -564,7 +575,7 @@ fn toolbar(
                     .items_center()
                     .gap_2()
                     .child(
-                        ui::field("Thuộc tính", fkey)
+                        ui::field(tr("Thuộc tính"), fkey)
                             .test_id("filter-key")
                             .auto_focus(true)
                             .w(px(160.0)),
@@ -572,26 +583,31 @@ fn toolbar(
                     .child(
                         popup(menu())
                             .trigger(ui::btn(
-                                move || SharedString::from(views::op_label(fop.get()).to_string()),
+                                move || {
+                                    SharedString::from(tr(views::op_label(fop.get())).to_string())
+                                },
                                 Variant::Outline,
                                 Size::Sm,
                                 || {},
                             ))
                             .children(views::OPS.map(|op| {
-                                item(move || views::op_label(op).to_owned(), move || fop.set(op))
+                                item(
+                                    move || tr(views::op_label(op)).to_owned(),
+                                    move || fop.set(op),
+                                )
                             })),
                     )
                     .child(when(
                         move || views::needs_value(fop.get()),
                         move || {
-                            ui::field("Giá trị", fval)
+                            ui::field(tr("Giá trị"), fval)
                                 .test_id("filter-value")
                                 .w(px(160.0))
                                 .on_submit(move |_: &str| add_filter())
                         },
                     ))
                     .child(ui::btn(
-                        "Thêm bộ lọc",
+                        tr("Thêm bộ lọc"),
                         Variant::Primary,
                         Size::Sm,
                         add_filter,
@@ -606,23 +622,24 @@ fn display_menu(file: Stored<String>, def: Memo<ViewDef>) -> impl IntoElement {
         .trigger(
             ui::btn_icon(
                 ui::Icon::Settings,
-                "Hiển thị",
+                tr("Hiển thị"),
                 Variant::Outline,
                 Size::Sm,
                 || {},
             )
-            .accessibility_label("Bố cục của view"),
+            .accessibility_label(tr("Bố cục của view")),
         )
         .children(LAYOUTS.map(|(l, label)| {
             item(
                 move || {
                     format!(
-                        "{} {label}",
+                        "{} {}",
                         if def.with(|d| d.layout == l) {
                             "✓"
                         } else {
                             "  "
-                        }
+                        },
+                        tr(label)
                     )
                 },
                 move || update_view(&file.get(), |d| d.layout = l),
@@ -681,10 +698,11 @@ fn commit_cell(records: Signal<Vec<Record>>, path: String, key: String, typed: S
     }
     let Some(value) = md::parse_input(&kind, &typed) else {
         store.say(
-            format!(
-                "“{key}” cần {}: “{}” không hợp lệ.",
-                crate::editor_pane::kind_name(&kind),
-                typed.trim()
+            tf!(
+                "“{key}” cần {a}: “{b}” không hợp lệ.",
+                key = key,
+                a = crate::editor_pane::kind_name(&kind),
+                b = typed.trim()
             ),
             true,
         );
@@ -771,7 +789,7 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
             .trigger(
                 ui::row(|| false, || {})
                     .w(px(width))
-                    .accessibility_label(format!("Cột {c}"))
+                    .accessibility_label(tf!("Cột {c}", c = c))
                     .gap_1()
                     .text_color(move || theme().muted_foreground)
                     .child(
@@ -783,7 +801,7 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                     .child(ui::icon(ui::Icon::Down).size(px(14.0))),
             )
             .child(item(
-                || "Sắp xếp tăng".to_owned(),
+                || tr("Sắp xếp tăng").to_owned(),
                 move || {
                     update_view(&file.get(), |d| {
                         d.sort = vec![Sort {
@@ -794,7 +812,7 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                 },
             ))
             .child(item(
-                || "Sắp xếp giảm".to_owned(),
+                || tr("Sắp xếp giảm").to_owned(),
                 move || {
                     update_view(&file.get(), |d| {
                         d.sort = vec![Sort {
@@ -804,22 +822,22 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                     })
                 },
             ))
-            .child(item(|| "Sang trái".to_owned(), move || mv(-1)))
-            .child(item(|| "Sang phải".to_owned(), move || mv(1)))
-            .child(item(|| "Rộng hơn".to_owned(), move || resize(40.0)))
-            .child(item(|| "Hẹp hơn".to_owned(), move || resize(-40.0)))
+            .child(item(|| tr("Sang trái").to_owned(), move || mv(-1)))
+            .child(item(|| tr("Sang phải").to_owned(), move || mv(1)))
+            .child(item(|| tr("Rộng hơn").to_owned(), move || resize(40.0)))
+            .child(item(|| tr("Hẹp hơn").to_owned(), move || resize(-40.0)))
             .child(item(
                 move || {
                     if pinned > i {
-                        "Bỏ ghim cột".to_owned()
+                        tr("Bỏ ghim cột").to_owned()
                     } else {
-                        "Ghim tới cột này".to_owned()
+                        tr("Ghim tới cột này").to_owned()
                     }
                 },
                 move || pin_to(if pinned > i { 0 } else { i + 2 }),
             ))
             .child(item(
-                || "Ẩn cột".to_owned(),
+                || tr("Ẩn cột").to_owned(),
                 move || update_view(&file.get(), |d| d.columns.retain(|c| *c != key.get())),
             ))
             .into_element()
@@ -827,7 +845,7 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
     let head = head
         .child(
             group(None)
-                .child(ui::check(all, "Chọn mọi hàng", move || {
+                .child(ui::check(all, tr("Chọn mọi hàng"), move || {
                     if all() {
                         selected.set(BTreeSet::new());
                     } else {
@@ -840,10 +858,10 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                         .trigger(
                             ui::row(|| false, || {})
                                 .w(px(title_w))
-                                .accessibility_label("Cột Tên")
+                                .accessibility_label(tr("Cột Tên"))
                                 .gap_1()
                                 .text_color(move || theme().muted_foreground)
-                                .child(ui::muted("TÊN"))
+                                .child(ui::muted(tr("TÊN")))
                                 .child(
                                     ui::icon(if pin_on {
                                         ui::Icon::Pin
@@ -856,9 +874,9 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                         .child(item(
                             move || {
                                 if pin_on {
-                                    "Bỏ ghim cột".to_owned()
+                                    tr("Bỏ ghim cột").to_owned()
                                 } else {
-                                    "Ghim cột Tên".to_owned()
+                                    tr("Ghim cột Tên").to_owned()
                                 }
                             },
                             move || pin_to(if pin_on { 0 } else { 1 }),
@@ -883,9 +901,9 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
             let cols = cols.clone();
             ui::muted(move || {
                 SharedString::from(match records.with(|r| views::totals(&cols, r))[i] {
-                    views::Total::Sum(n) => format!("Tổng {}", md::Value::Number(n).display()),
+                    views::Total::Sum(n) => tf!("Tổng {a}", a = md::Value::Number(n).display()),
                     views::Total::Filled(0) => String::new(),
-                    views::Total::Filled(n) => format!("{n} có giá trị"),
+                    views::Total::Filled(n) => tf!("{n} có giá trị", n = n),
                 })
             })
             .w(px(widths.with(|w| w[i])))
@@ -903,7 +921,7 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
             .child(
                 group(None)
                     .child(view().w(px(28.0)))
-                    .child(ui::muted("TỔNG").w(px(title_w)).px_2())
+                    .child(ui::muted(tr("TỔNG")).w(px(title_w)).px_2())
                     .children((0..pinned).map(total)),
             )
             .children((pinned..n).map(total2))
@@ -911,7 +929,10 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
     let bulk = move || {
         let key = bulk_key.get_untracked().trim().to_owned();
         if !md::is_key(&key) {
-            store.say(format!("“{key}” không dùng được làm tên thuộc tính."), true);
+            store.say(
+                tf!("“{key}” không dùng được làm tên thuộc tính.", key = key),
+                true,
+            );
             return;
         }
         let paths: Vec<String> = selected.get_untracked().into_iter().collect();
@@ -926,10 +947,11 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                 });
                 let Some(value) = md::parse_input(kind.as_deref().unwrap_or("null"), &typed) else {
                     store.say(
-                        format!(
-                            "“{key}” cần {}: “{}” không hợp lệ.",
-                            crate::editor_pane::kind_name(kind.as_deref().unwrap_or("text")),
-                            typed.trim()
+                        tf!(
+                            "“{key}” cần {a}: “{b}” không hợp lệ.",
+                            key = key,
+                            a = crate::editor_pane::kind_name(kind.as_deref().unwrap_or("text")),
+                            b = typed.trim()
                         ),
                         true,
                     );
@@ -948,7 +970,10 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                     });
                 }
             }
-            store.say(format!("Đã đặt “{key}” cho {done} note."), false);
+            store.say(
+                tf!("Đã đặt “{key}” cho {done} note.", key = key, done = done),
+                false,
+            );
             selected.set(BTreeSet::new());
         });
     };
@@ -970,29 +995,34 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                     .bg(move || theme().accent)
                     .child(
                         text(move || {
-                            SharedString::from(format!("{} đã chọn", selected.with(BTreeSet::len)))
+                            SharedString::from(tf!("{a} đã chọn", a = selected.with(BTreeSet::len)))
                         })
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM),
                     )
                     .child(
-                        ui::field("Thuộc tính", bulk_key)
+                        ui::field(tr("Thuộc tính"), bulk_key)
                             .test_id("bulk-key")
                             .w(px(140.0)),
                     )
                     .child(
-                        ui::field("Giá trị (trống = null)", bulk_value)
+                        ui::field(tr("Giá trị (trống = null)"), bulk_value)
                             .test_id("bulk-value")
                             .w(px(180.0))
                             .on_submit(move |_: &str| bulk()),
                     )
                     .child(
-                        ui::btn("Đặt cho các note đã chọn", Variant::Primary, Size::Sm, bulk)
-                            .disabled(move || store.read_only.get()),
+                        ui::btn(
+                            tr("Đặt cho các note đã chọn"),
+                            Variant::Primary,
+                            Size::Sm,
+                            bulk,
+                        )
+                        .disabled(move || store.read_only.get()),
                     )
                     .child(view().flex_1())
                     .child(ui::btn(
-                        "Bỏ chọn",
+                        tr("Bỏ chọn"),
                         Variant::Ghost,
                         Size::Sm,
                         move || selected.set(BTreeSet::new()),
@@ -1091,14 +1121,18 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                                         })
                                         .child(
                                             group(Some(Box::new(on)))
-                                                .child(ui::check(on, "Chọn hàng", move || {
-                                                    let p = path();
-                                                    selected.update(|s| {
-                                                        if !s.remove(&p) {
-                                                            s.insert(p);
-                                                        }
-                                                    })
-                                                }))
+                                                .child(ui::check(
+                                                    on,
+                                                    tr("Chọn hàng"),
+                                                    move || {
+                                                        let p = path();
+                                                        selected.update(|s| {
+                                                            if !s.remove(&p) {
+                                                                s.insert(p);
+                                                            }
+                                                        })
+                                                    },
+                                                ))
                                                 .child(
                                                     ui::row(|| false, move || store.open(path()))
                                                         .w(px(title_w))
@@ -1130,7 +1164,7 @@ fn table(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoE
                                     .with(|r| r.iter().map(|r| r.path.clone()).collect::<Vec<_>>())
                             })
                             .estimated_item_size(px(36.0))
-                            .empty(ui::empty("Không có note nào khớp view này."))
+                            .empty(ui::empty(tr("Không có note nào khớp view này.")))
                             .flex_1(),
                         )
                         .child(foot),
@@ -1238,7 +1272,7 @@ fn cards(def: ViewDef, records: Signal<Vec<Record>>) -> impl IntoElement {
         56.0
     }))
     .content_padding(px(12.0))
-    .empty(ui::empty("Không có note nào khớp view này."))
+    .empty(ui::empty(tr("Không có note nào khớp view này.")))
     .flex_1();
     if gallery {
         l.columns(if window().width.0 >= 900.0 { 3 } else { 2 })
@@ -1290,7 +1324,7 @@ fn kanban(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl Into
                         if is_status {
                             ui::status_word(n).0
                         } else if n.is_empty() {
-                            "(trống)".to_owned()
+                            tr("(trống)").to_owned()
                         } else {
                             n.clone()
                         }
@@ -1355,28 +1389,31 @@ fn kanban(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl Into
                             )
                             .child(
                                 popup(menu())
-                                    .trigger(ui::muted("⋯").px_1().label("Giới hạn cột"))
+                                    .trigger(ui::muted("⋯").px_1().label(tr("Giới hạn cột")))
                                     .child(item(
-                                        || "Giới hạn 3 thẻ".to_owned(),
+                                        || tr("Giới hạn 3 thẻ").to_owned(),
                                         move || set_limit(Some(3)),
                                     ))
                                     .child(item(
-                                        || "Giới hạn 5 thẻ".to_owned(),
+                                        || tr("Giới hạn 5 thẻ").to_owned(),
                                         move || set_limit(Some(5)),
                                     ))
                                     .child(item(
-                                        || "Giới hạn 10 thẻ".to_owned(),
+                                        || tr("Giới hạn 10 thẻ").to_owned(),
                                         move || set_limit(Some(10)),
                                     ))
                                     .child(item(
-                                        || "Bỏ giới hạn".to_owned(),
+                                        || tr("Bỏ giới hạn").to_owned(),
                                         move || set_limit(None),
                                     )),
                             ),
                     )
                     .child(when(over, move || {
                         ui::muted(move || {
-                            SharedString::from(format!("Quá giới hạn {} thẻ", limit().unwrap_or(0)))
+                            SharedString::from(tf!(
+                                "Quá giới hạn {a} thẻ",
+                                a = limit().unwrap_or(0)
+                            ))
                         })
                         .px_1()
                         .text_color(move || theme().destructive)
@@ -1486,8 +1523,8 @@ fn kanban(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl Into
                                                 .gap_1()
                                                 .py_1()
                                                 .text_color(move || theme().muted_foreground)
-                                                .label("Chuyển sang…")
-                                                .child(ui::muted("Chuyển sang…"))
+                                                .label(tr("Chuyển sang…"))
+                                                .child(ui::muted(tr("Chuyển sang…")))
                                                 .child(ui::icon(ui::Icon::Down).size(px(14.0))),
                                         )
                                         .child(each(
@@ -1501,7 +1538,7 @@ fn kanban(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl Into
                                                             if is_status {
                                                                 ui::status_word(g).0
                                                             } else if g.is_empty() {
-                                                                "(trống)".to_owned()
+                                                                tr("(trống)").to_owned()
                                                             } else {
                                                                 g.clone()
                                                             }
@@ -1579,7 +1616,7 @@ fn calendar(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl In
     let heading = move || {
         let a = anchor.get();
         SharedString::from(match span {
-            Span::Month => a.format("Tháng %m/%Y").to_string(),
+            Span::Month => a.format(tr("Tháng %m/%Y")).to_string(),
             Span::Week => {
                 let start = a - Days::days(a.weekday().num_days_from_monday() as i64);
                 format!(
@@ -1592,9 +1629,9 @@ fn calendar(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl In
         })
     };
     let (prev, next) = match span {
-        Span::Month => ("Tháng trước", "Tháng sau"),
-        Span::Week => ("Tuần trước", "Tuần sau"),
-        Span::Day => ("Hôm trước", "Hôm sau"),
+        Span::Month => (tr("Tháng trước"), tr("Tháng sau")),
+        Span::Week => (tr("Tuần trước"), tr("Tuần sau")),
+        Span::Day => (tr("Hôm trước"), tr("Hôm sau")),
     };
     let (cols, rows) = match span {
         Span::Month => (7.0, 6.0),
@@ -1632,9 +1669,12 @@ fn calendar(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl In
                         .text_center(),
                 )
                 .child(ui::icon_btn(ui::Icon::Chevron, next, move || shift(1)))
-                .child(ui::btn("Hôm nay", Variant::Ghost, Size::Sm, move || {
-                    anchor.set(today)
-                }))
+                .child(ui::btn(
+                    tr("Hôm nay"),
+                    Variant::Ghost,
+                    Size::Sm,
+                    move || anchor.set(today),
+                ))
                 .child(
                     view()
                         .flex_row()
@@ -1642,9 +1682,9 @@ fn calendar(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl In
                         .role(AccessibilityRole::Radiogroup)
                         .children(
                             [
-                                (Span::Month, "Tháng"),
-                                (Span::Week, "Tuần"),
-                                (Span::Day, "Ngày"),
+                                (Span::Month, tr("Tháng")),
+                                (Span::Week, tr("Tuần")),
+                                (Span::Day, tr("Ngày")),
                             ]
                             .map(|(s, label)| {
                                 ui::btn(label, Variant::Ghost, Size::Sm, move || {
@@ -1663,10 +1703,10 @@ fn calendar(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl In
                 )
                 .child(view().flex_1())
                 .child(ui::muted(move || {
-                    SharedString::from(format!(
-                        "{} note chưa có “{}”",
-                        undated.get(),
-                        field.clone()
+                    SharedString::from(tf!(
+                        "{a} note chưa có “{b}”",
+                        a = undated.get(),
+                        b = field.clone()
                     ))
                 })),
         )
@@ -1804,14 +1844,20 @@ fn day_cell(
                                     .text_color(move || theme().foreground),
                             )
                             .child(item(
-                                || "Mở note".to_owned(),
+                                || tr("Mở note").to_owned(),
                                 move || store.open(r.with(|r| r.path.clone())),
                             ))
-                            .child(item(|| "Dời sang hôm sau".to_owned(), move || move_by(1)))
-                            .child(item(|| "Dời về hôm trước".to_owned(), move || move_by(-1)))
-                            .child(item(|| "Dời 1 tuần".to_owned(), move || move_by(7)))
                             .child(item(
-                                || "Bỏ ngày".to_owned(),
+                                || tr("Dời sang hôm sau").to_owned(),
+                                move || move_by(1),
+                            ))
+                            .child(item(
+                                || tr("Dời về hôm trước").to_owned(),
+                                move || move_by(-1),
+                            ))
+                            .child(item(|| tr("Dời 1 tuần").to_owned(), move || move_by(7)))
+                            .child(item(
+                                || tr("Bỏ ngày").to_owned(),
                                 move || {
                                     set_field(
                                         records,
@@ -1825,6 +1871,39 @@ fn day_cell(
                     )
             },
         ))
+}
+
+/// [`item`] with its icon, its keys, and whether it is on (a mode).
+pub(crate) fn icon_item(
+    glyph: ui::Icon,
+    label: impl IntoReactive<SharedString>,
+    keys: Option<String>,
+    on: impl Fn() -> bool + Copy + 'static,
+    on_select: impl Fn() + 'static,
+) -> impl IntoElement {
+    menu_item()
+        .on_select(on_select)
+        .checked(move || on().then_some(true))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(px(30.0))
+        .min_w(px(240.0))
+        .px_2()
+        .rounded_md()
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.bg(move || theme().accent))
+        .child(
+            ui::icon(glyph)
+                .size(px(16.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(text(label).text_sm().flex_1())
+        .child(when(on, || ui::icon(ui::Icon::Tick).size(px(16.0))))
+        .children(
+            keys.filter(|_| is_desktop())
+                .map(|k| ui::kbd(&k).into_element()),
+        )
 }
 
 pub(crate) fn item(

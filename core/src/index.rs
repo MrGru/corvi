@@ -11,7 +11,7 @@ use crate::{
     vault::Vault,
 };
 
-const SCHEMA_VERSION: i64 = 5; // 5: empty checkboxes are no longer tasks
+const SCHEMA_VERSION: i64 = 6; // 6: a given `title`, and unnamed notes' first line
 
 pub type Result<T> = rusqlite::Result<T>;
 

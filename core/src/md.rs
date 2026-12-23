@@ -93,7 +93,7 @@ pub struct Heading {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Note {
     pub frontmatter: Frontmatter,
-    /// The first H1, else `fallback` (the file name).
+    /// What the note is called: see [`parse`].
     pub title: String,
     pub headings: Vec<Heading>,
     pub links: Vec<Link>,
@@ -101,7 +101,80 @@ pub struct Note {
     pub tasks: Vec<Task>,
 }
 
-/// Reads a note. `fallback` is the title when the note has no H1.
+/// The file name of a note nobody has named: `Untitled`, then digits. Its
+/// title follows its first line; the name itself never changes, so links to
+/// it hold while the title does.
+pub const UNTITLED: &str = "Untitled";
+
+/// Whether a file named `stem` is a note nobody has named.
+pub fn is_untitled(stem: &str) -> bool {
+    stem.strip_prefix(UNTITLED).is_some_and(|rest| {
+        rest.is_empty()
+            || (rest.starts_with(' ')
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-')))
+    })
+}
+
+/// The first line of `body` with any text, as a title: Markdown's markers
+/// taken off, at most 80 characters.
+pub fn line_title(body: &str) -> Option<String> {
+    body.lines().find_map(|l| {
+        let mut t = l.trim();
+        // Block markers can stack: `> - [ ] text`.
+        loop {
+            let bare = t.trim_start_matches('#');
+            let next = if bare.len() < t.len() && (bare.is_empty() || bare.starts_with(' ')) {
+                bare
+            } else if let Some(r) = ["> ", "- ", "* ", "+ ", "[ ] ", "[x] ", "[X] "]
+                .iter()
+                .find_map(|m| t.strip_prefix(m))
+            {
+                r
+            } else if starts_numbered(t) {
+                t.split_once(". ").map_or("", |(_, r)| r)
+            } else {
+                break;
+            };
+            t = next.trim_start();
+        }
+        let mut s = plain_links(&unescape(&link_labels(t)));
+        for m in ["**", "__", "~~", "==", "`"] {
+            s = s.replace(m, "");
+        }
+        let s = s.trim().trim_matches(|c| matches!(c, '*' | '_')).trim();
+        // A rule, a fence or a bare marker names nothing.
+        if !s.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        Some(if s.chars().count() > 80 {
+            format!("{}…", s.chars().take(79).collect::<String>().trim_end())
+        } else {
+            s.to_owned()
+        })
+    })
+}
+
+/// `[label](url)` and `![alt](url)` as their label.
+fn link_labels(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(mid) = rest.find("](") {
+        let (Some(open), Some(len)) = (rest[..mid].rfind('['), rest[mid + 2..].find(')')) else {
+            break;
+        };
+        out.push_str(rest[..open].strip_suffix('!').unwrap_or(&rest[..open]));
+        out.push_str(&rest[open + 1..mid]);
+        rest = &rest[mid + 2 + len + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Reads a note. `fallback` is its file name without `.md`. The title is the
+/// frontmatter's `title` (a name the person gave); for a note nobody named,
+/// its first line; else its first H1, else `fallback`.
 pub fn parse(src: &str, fallback: &str) -> Note {
     let frontmatter = frontmatter(src);
     let body_start = frontmatter.range.as_ref().map_or(0, |r| r.end);
@@ -185,7 +258,15 @@ pub fn parse(src: &str, fallback: &str) -> Note {
     }
     note.tags.sort();
     note.tags.dedup();
-    if note.title.is_empty() {
+    let given = match note.frontmatter.get("title") {
+        Some(Value::Raw(_) | Value::List(_)) | None => String::new(),
+        Some(v) => v.display().trim().to_owned(),
+    };
+    if !given.is_empty() {
+        note.title = given;
+    } else if is_untitled(fallback) {
+        note.title = line_title(&src[body_start..]).unwrap_or_else(|| UNTITLED.to_owned());
+    } else if note.title.is_empty() {
         note.title = fallback.to_owned();
     }
     note
@@ -1352,6 +1433,22 @@ pub fn expand_embeds(src: &str, read: &dyn Fn(&str) -> Option<String>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unnamed_note_is_called_by_its_first_line() {
+        let t = |src: &str| parse(src, "Untitled 2027-01-02 030405").title;
+        assert_eq!(t(""), "Untitled");
+        assert_eq!(t("---\nnote_id: \"x\"\n---\n\n  \nMua sữa\nvà bánh\n"), "Mua sữa");
+        assert_eq!(t("Dòng đầu\n# Mục\n"), "Dòng đầu");
+        assert_eq!(t("---\n# \n## Kế **hoạch** quý\n"), "Kế hoạch quý");
+        assert_eq!(t("- [ ] Gọi [An](tel:1) về [[a/b|dự án]]\n"), "Gọi An về dự án");
+        assert_eq!(t("\\#tag và snake\\_case\n"), "#tag và snake_case");
+        assert_eq!(t(&"dài ".repeat(60)).chars().count(), 80);
+        // A name the person gave stays, whatever the first line says.
+        assert_eq!(t("---\ntitle: Tên tôi đặt\n---\nKhác\n"), "Tên tôi đặt");
+        assert_eq!(parse("Dòng đầu\n", "Họp nhóm").title, "Họp nhóm");
+        assert_eq!(parse("chữ\n# Mục\n", "Untitled plan").title, "Mục");
+    }
 
     #[test]
     fn a_section_is_cut_out_with_a_link_in_its_place() {

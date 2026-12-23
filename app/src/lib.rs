@@ -1,6 +1,8 @@
 //! Corvi: local-first Markdown notes on Native Shell. `nsh.json` `"root"`
 //! names [`App`].
 
+#[macro_use]
+mod lang;
 mod actions;
 mod commands;
 mod editor_pane;
@@ -14,7 +16,8 @@ mod store;
 mod ui;
 mod views_ui;
 
-use nsh_base::{Theme, theme};
+use crate::lang::tr;
+use nsh_base::theme;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
@@ -29,12 +32,22 @@ fn native(registry: &mut Registry) {
 /// The root: one window on the desktops, the app's screen elsewhere.
 #[component]
 pub fn App() -> impl IntoElement {
-    // The theme ships in the binary, so `cargo run` and tests draw the same.
-    if let Ok(t) = Theme::from_json(include_str!("../theme.json")) {
-        set_tokens(t.into_tokens());
-    }
     let store = Store::new();
     provide_context(store);
+    // The chosen colors. They ship in the binary, so `cargo run` and tests
+    // draw the same.
+    let chosen = computed(move || store.settings.with(|s| s.theme.clone()));
+    effect(move || {
+        if let Some(t) = ui::themes::of(&chosen.get()) {
+            set_tokens(t.theme.clone().into_tokens());
+        }
+    });
+    // The system's own words (edit menu, dialogs) follow the language too.
+    let language = computed(move || store.settings.with(|s| s.language.clone()));
+    effect(move || {
+        let tag = language.with(|l| nsh_core::platform::Locale::parse(l));
+        nsh_core::i18n::set_locale(tag)
+    });
     // The chosen appearance, on every screen.
     effect(move || {
         set_color_scheme(
@@ -50,14 +63,55 @@ pub fn App() -> impl IntoElement {
     }
     store.watch_reminders();
     store.watch_links();
+    // Quitting waits for the last words typed.
+    use nsh_core::element::desktop::{on_quit_request, quit};
+    on_quit_request(move || {
+        store.spawn(async move {
+            for s in commands::open_stores(store) {
+                s.leave().await;
+                s.save_session();
+            }
+            quit();
+        });
+    });
     app_window()
         .id("main")
         .title("Corvi")
+        .attributes(own_title_bar())
+        .restore_bounds(true)
         .content(move || content(store))
+}
+
+/// The app draws its title bar: the tabs, and the sidebar's head.
+fn own_title_bar() -> nsh_core::desktop::WindowAttributes {
+    use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
+    let mut bar = TitleBarOptions::default();
+    bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(px(ui::TOP_BAR));
+    let mut a = WindowAttributes::default();
+    a.title_bar = Some(bar);
+    a
+}
+
+/// `make`'s element, made afresh when the language changes: labels are read
+/// once. The store keeps the note, its words and the caret meanwhile.
+fn in_language<E: IntoElement + 'static>(
+    store: Store,
+    make: impl Fn() -> E + 'static,
+) -> impl IntoElement {
+    let language = computed(move || store.settings.with(|s| s.language.clone()));
+    view().flex_1().child(dynamic(move || {
+        language.with(|_| ());
+        untracked(|| make().into_element())
+    }))
 }
 
 /// A window's page: the vault's shell, or the welcome page without one.
 fn content(store: Store) -> impl IntoElement {
+    in_language(store, move || page(store))
+}
+
+fn page(store: Store) -> impl IntoElement {
     view()
         .flex_1()
         .bg(move || theme().background)
@@ -72,12 +126,13 @@ fn content(store: Store) -> impl IntoElement {
 
 /// Opens the vault at `root` in a window of its own, with its own tabs,
 /// history and session (desktops). A vault open already comes to the front.
-pub(crate) fn open_vault_window(root: std::path::PathBuf) {
+pub(crate) fn open_vault_window(from: Store, root: std::path::PathBuf) {
     use nsh_core::element::desktop::open_window;
+    let store = from.another();
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Kho".into());
+        .unwrap_or_else(|| tr("Kho").into());
     let id = format!(
         "vault-{:016x}",
         corvi_core::text::fnv64(root.to_string_lossy().as_bytes())
@@ -86,8 +141,8 @@ pub(crate) fn open_vault_window(root: std::path::PathBuf) {
         app_window()
             .id(id)
             .title(format!("Corvi — {name}"))
+            .attributes(own_title_bar())
             .content(move || {
-                let store = Store::new();
                 provide_context(store);
                 store.open_vault(root.clone());
                 content(store)
@@ -99,10 +154,7 @@ pub(crate) fn open_vault_window(root: std::path::PathBuf) {
 /// same pane as the second pane (desktops).
 pub(crate) fn open_note_window(store: Store, path: String) {
     use nsh_core::element::desktop::open_window;
-    let title = store
-        .notes
-        .with_untracked(|n| n.iter().find(|r| r.path == path).map(|r| r.title.clone()))
-        .unwrap_or_else(|| path.clone());
+    let title = untracked(|| store.title_of(&path)).unwrap_or_else(|| path.clone());
     let id = format!("note-{:016x}", corvi_core::text::fnv64(path.as_bytes()));
     if !is_desktop() {
         store.side.set(Some(path));
@@ -115,6 +167,6 @@ pub(crate) fn open_note_window(store: Store, path: String) {
             .flex_1()
             .bg(move || theme().background)
             .text_color(move || theme().foreground)
-            .child(editor_pane::note_view(which))
+            .child(in_language(store, move || editor_pane::note_view(which)))
     }));
 }

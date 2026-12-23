@@ -2,6 +2,7 @@
 //! vault-wide property renames, reminders, imports, exports and `corvi://`
 //! links. Each write goes through the vault's safe save.
 
+use crate::lang::tr;
 use std::{path::PathBuf, time::Duration};
 
 use corvi_core::{
@@ -12,7 +13,7 @@ use corvi_core::{
 };
 use nsh_core::{file_dialog::SaveDialog, notifications::Notification, prelude::*};
 
-use crate::store::{Main, Store, with_engine};
+use crate::store::{Overlay, Store, with_engine};
 
 /// Reminders already shown, by "path:line:YYYY-MM-DD HH:MM" (wall clock,
 /// so a time-zone change does not show one twice). Kept between runs.
@@ -188,7 +189,7 @@ impl Store {
                     this.reindex().await;
                     this.open(rel);
                 }
-                Err(e) => this.say(format!("Không tạo được note: {e}"), true),
+                Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
             }
         });
     }
@@ -227,7 +228,7 @@ impl Store {
                 .await;
             if !ok {
                 this.say(
-                    "Không đổi được khoá: frontmatter của note không đọc được.",
+                    tr("Không đổi được khoá: frontmatter của note không đọc được."),
                     true,
                 );
                 return;
@@ -253,7 +254,13 @@ impl Store {
             .await;
             match r {
                 Ok(()) => this.refresh_inspector(rel).await,
-                Err(e) => this.say(format!("Không tạo được liên kết: {e}"), true),
+                Err(e) => this.say(
+                    tf!(
+                        "Không tạo được liên kết: {e}",
+                        e = crate::lang::tr_message(&e.to_string())
+                    ),
+                    true,
+                ),
             }
         });
     }
@@ -301,7 +308,7 @@ impl Store {
                 engine,
                 move |e| -> Result<(String, String, usize), String> {
                     let (_, body, heading) =
-                        md::cut_section(&text, line, "").ok_or("không thấy tiêu đề")?;
+                        md::cut_section(&text, line, "").ok_or(tr("không thấy tiêu đề"))?;
                     let folder = from.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
                     let rel = e
                         .vault
@@ -313,7 +320,7 @@ impl Store {
                         .unwrap_or(&rel)
                         .trim_end_matches(".md");
                     let (rest, _, _) = md::cut_section(&text, line, &format!("[[{stem}]]"))
-                        .ok_or("không thấy tiêu đề")?;
+                        .ok_or(tr("không thấy tiêu đề"))?;
                     let plan = e
                         .index
                         .anchor_plan(&e.vault, &from, &heading, &rel)
@@ -334,11 +341,15 @@ impl Store {
                     this.flush().await;
                     this.reindex().await;
                     this.say(
-                        format!("Đã tách thành “{rel}”; sửa liên kết trong {changed} note."),
+                        tf!(
+                            "Đã tách thành “{rel}”; sửa liên kết trong {changed} note.",
+                            rel = rel,
+                            changed = changed
+                        ),
                         false,
                     );
                 }
-                Err(e) => this.say(format!("Không tách được: {e}"), true),
+                Err(e) => this.say(tf!("Không tách được: {e}", e = e), true),
             }
         });
     }
@@ -403,11 +414,15 @@ impl Store {
                     this.flush().await;
                     this.reindex().await;
                     this.say(
-                        format!("Đã gộp “{from}” vào đây; sửa liên kết trong {changed} note."),
+                        tf!(
+                            "Đã gộp “{from}” vào đây; sửa liên kết trong {changed} note.",
+                            from = from,
+                            changed = changed
+                        ),
                         false,
                     );
                 }
-                Err(e) => this.say(format!("Không gộp được: {e}"), true),
+                Err(e) => this.say(tf!("Không gộp được: {e}", e = e), true),
             }
         });
     }
@@ -435,7 +450,7 @@ impl Store {
         })
         .await;
         if let Err(e) = &r {
-            self.say(format!("Không dời được nhắc việc: {e}"), true);
+            self.say(tf!("Không dời được nhắc việc: {e}", e = e), true);
         }
         r.is_ok()
     }
@@ -479,9 +494,9 @@ impl Store {
         }
         if on_open && new.len() > 1 {
             self.say(
-                format!(
-                    "{} nhắc việc đã đến giờ khi Corvi đóng. Xem ở Việc cần làm.",
-                    new.len()
+                tf!(
+                    "{a} nhắc việc đã đến giờ khi Corvi đóng. Xem ở Việc cần làm.",
+                    a = new.len()
                 ),
                 false,
             );
@@ -538,9 +553,10 @@ impl Store {
                                 )
                                 .map_err(|e| e.to_string())?;
                                 if !r.untyped.is_empty() {
-                                    notes.push(format!(
-                                        "{name}: cột giữ dạng chữ vì lẫn kiểu: {}",
-                                        r.untyped.join(", ")
+                                    notes.push(tf!(
+                                        "{name}: cột giữ dạng chữ vì lẫn kiểu: {a}",
+                                        name = name,
+                                        a = r.untyped.join(", ")
                                     ));
                                 }
                                 created.extend(r.created);
@@ -601,7 +617,7 @@ impl Store {
             match r {
                 Ok((created, notes)) => {
                     this.reindex().await;
-                    let mut msg = format!("Đã nhập {} note vào thư mục Import.", created.len());
+                    let mut msg = tf!("Đã nhập {a} note vào thư mục Import.", a = created.len());
                     for n in notes {
                         msg.push(' ');
                         msg.push_str(&n);
@@ -611,7 +627,7 @@ impl Store {
                         this.open(one.clone());
                     }
                 }
-                Err(e) => this.say(format!("Không nhập được: {e}"), true),
+                Err(e) => this.say(tf!("Không nhập được: {e}", e = e), true),
             }
         });
     }
@@ -628,41 +644,43 @@ impl Store {
             match r {
                 Ok(r) => {
                     this.reindex().await;
-                    let mut msg = format!(
-                        "Đã nhập {} note, {} tệp và {} view từ Notion.",
-                        r.notes, r.files, r.views
+                    let mut msg = tf!(
+                        "Đã nhập {a} note, {b} tệp và {c} view từ Notion.",
+                        a = r.notes,
+                        b = r.files,
+                        c = r.views
                     );
                     if !r.missing.is_empty() {
-                        msg.push_str(&format!(
-                            " {} liên kết tới trang không có trong bản xuất.",
-                            r.missing.len()
+                        msg.push_str(&tf!(
+                            " {a} liên kết tới trang không có trong bản xuất.",
+                            a = r.missing.len()
                         ));
                     }
                     if !r.broken.is_empty() {
-                        msg.push_str(&format!(" {} liên kết tệp hỏng.", r.broken.len()));
+                        msg.push_str(&tf!(" {a} liên kết tệp hỏng.", a = r.broken.len()));
                     }
                     if !r.rows_without_page.is_empty() {
-                        msg.push_str(&format!(
-                            " {} hàng không có trang, tạo từ CSV.",
-                            r.rows_without_page.len()
+                        msg.push_str(&tf!(
+                            " {a} hàng không có trang, tạo từ CSV.",
+                            a = r.rows_without_page.len()
                         ));
                     }
                     if !r.untyped.is_empty() {
                         let cols: Vec<String> =
                             r.untyped.iter().map(|(d, c)| format!("{d}/{c}")).collect();
-                        msg.push_str(&format!(" Cột giữ dạng chữ: {}.", cols.join(", ")));
+                        msg.push_str(&tf!(" Cột giữ dạng chữ: {a}.", a = cols.join(", ")));
                     }
                     let error = !(r.missing.is_empty() && r.broken.is_empty());
                     this.say(msg, error);
                     if error {
                         // The whole list, where the person can read it later.
-                        let mut report = String::from("# Báo cáo nhập Notion\n\n");
+                        let mut report = String::from(tr("# Báo cáo nhập Notion\n\n"));
                         for (n, t) in r.missing.iter().chain(&r.broken) {
                             report.push_str(&format!("- [[{}]]: {t}\n", n.trim_end_matches(".md")));
                         }
                         if let Some(engine) = this.engine() {
                             let _ = with_engine(engine, move |e| {
-                                let rel = e.vault.unique_path("Notion", "Báo cáo nhập");
+                                let rel = e.vault.unique_path("Notion", tr("Báo cáo nhập"));
                                 e.vault.save(&rel, &report, None)
                             })
                             .await;
@@ -670,7 +688,7 @@ impl Store {
                         }
                     }
                 }
-                Err(e) => this.say(format!("Không nhập được bản xuất Notion: {e}"), true),
+                Err(e) => this.say(tf!("Không nhập được bản xuất Notion: {e}", e = e), true),
             }
         });
     }
@@ -686,11 +704,14 @@ impl Store {
                 ));
         match pick_save_path(dialog).await {
             Ok(Some(path)) => match std::fs::write(&path, bytes) {
-                Ok(()) => self.say(format!("Đã xuất {}", path.display()), false),
-                Err(e) => self.say(format!("Không ghi được {}: {e}", path.display()), true),
+                Ok(()) => self.say(tf!("Đã xuất {a}", a = path.display()), false),
+                Err(e) => self.say(
+                    tf!("Không ghi được {a}: {e}", a = path.display(), e = e),
+                    true,
+                ),
             },
             Ok(None) => {}
-            Err(e) => self.say(format!("Không mở được hộp lưu tệp: {e}"), true),
+            Err(e) => self.say(tf!("Không mở được hộp lưu tệp: {e}", e = e), true),
         }
     }
 
@@ -739,7 +760,14 @@ impl Store {
                 match convert::parse_deep_link(&url) {
                     Ok(link) if link.writes() => this.pending_link.set(Some(link)),
                     Ok(link) => this.follow_link(link),
-                    Err(e) => this.say(format!("Bỏ qua liên kết {url}: {e}"), true),
+                    Err(e) => this.say(
+                        tf!(
+                            "Bỏ qua liên kết {url}: {e}",
+                            url = url,
+                            e = crate::lang::tr_message(&e.to_string())
+                        ),
+                        true,
+                    ),
                 }
             }
         });
@@ -747,7 +775,7 @@ impl Store {
 
     pub fn follow_link(&self, link: DeepLink) {
         if self.engine().is_none() {
-            self.say("Mở một kho trước khi dùng liên kết corvi://.", true);
+            self.say(tr("Mở một kho trước khi dùng liên kết corvi://."), true);
             return;
         }
         match link {
@@ -764,12 +792,15 @@ impl Store {
                 });
                 match found {
                     Some(p) => self.open(p),
-                    None => self.say("Liên kết corvi:// trỏ tới note không có trong kho.", true),
+                    None => self.say(
+                        tr("Liên kết corvi:// trỏ tới note không có trong kho."),
+                        true,
+                    ),
                 }
             }
             DeepLink::Search(q) => {
                 self.search_query.set(q);
-                self.main.set(Main::Search);
+                self.overlay.set(Overlay::Search);
             }
             DeepLink::New {
                 folder,
@@ -786,7 +817,7 @@ impl Store {
                             this.reindex().await;
                             this.open(rel);
                         }
-                        Err(e) => this.say(format!("Không tạo được note: {e}"), true),
+                        Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
                     }
                 });
             }
@@ -810,9 +841,12 @@ impl Store {
                     match r {
                         Ok(_) => {
                             this.reindex().await;
-                            this.say(format!("Đã nối vào {path}"), false);
+                            this.say(tf!("Đã nối vào {path}", path = path), false);
                         }
-                        Err(e) => this.say(format!("Không nối được vào {path}: {e}"), true),
+                        Err(e) => this.say(
+                            tf!("Không nối được vào {path}: {e}", path = path, e = e),
+                            true,
+                        ),
                     }
                 });
             }

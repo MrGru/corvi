@@ -1,6 +1,7 @@
 //! The sample vault: a few linked notes, a project folder with its three
 //! views, and templates. Written only into an empty or new folder.
 
+use crate::lang::tr;
 use std::{fs, io, path::Path};
 
 use corvi_core::{Vault, views};
@@ -8,7 +9,7 @@ use corvi_core::{Vault, views};
 const NOTES: &[(&str, &str)] = &[
     (
         "Chào mừng.md",
-        "---\nnote_id: \"0b8f8a52-6c2e-4b8e-9a50-000000000001\"\ntags: [corvi]\n---\n# Chào mừng đến Corvi\n\nCorvi lưu mỗi ghi chú thành một tệp Markdown trong thư mục này. Không cần tài khoản, không cần mạng.\n\n## Bắt đầu\n- [ ] Mở [[Hôm nay]] bằng nút Hôm nay hoặc ⌘⇧D\n- [ ] Tìm nhanh một note bằng ⌘O, tìm toàn kho bằng ⌘⇧F\n- [ ] Xem [[Kế hoạch Corvi]] ở dạng bảng, Kanban và lịch\n- [x] Gõ thử tiếng Việt: Tôi đang ghi chú tiếng Việt\n\nLiên kết hai chiều: viết `[[Tên note]]`. Bảng bên phải liệt kê các note trỏ tới note này.\n\n#corvi #bắt-đầu\n",
+        "---\nnote_id: \"0b8f8a52-6c2e-4b8e-9a50-000000000001\"\ntags: [corvi]\n---\n# Chào mừng đến Corvi\n\nCorvi lưu mỗi ghi chú thành một tệp Markdown trong thư mục này. Không cần tài khoản, không cần mạng.\n\n## Bắt đầu\n- [ ] Tạo note bằng ⌘N: dòng đầu tiên là tên của note\n- [ ] Tìm nhanh một note bằng ⌘O, tìm toàn kho bằng ⌘⇧F\n- [ ] Xem [[Kế hoạch Corvi]] ở dạng bảng, Kanban và lịch\n- [x] Gõ thử tiếng Việt: Tôi đang ghi chú tiếng Việt\n\nLiên kết hai chiều: viết `[[Tên note]]`. Mở “Chi tiết & thuộc tính” trong menu ⋯ để xem các note trỏ tới note này.\n\n#corvi #bắt-đầu\n",
     ),
     (
         "Ý tưởng/Liên kết ý tưởng.md",
@@ -28,16 +29,18 @@ const NOTES: &[(&str, &str)] = &[
     ),
 ];
 
-const TEMPLATES: &[(&str, &str)] = &[
-    (
-        "Daily.md",
-        "# {{date}}\n\n## Việc cần làm\n- [ ] \n\n## Ghi chép\n\n",
-    ),
-    (
-        "Project.md",
-        "---\nstatus: todo\ndue: \n---\n# {{title}}\n\n## Mục tiêu\n\n## Việc cần làm\n- [ ] \n",
-    ),
-];
+const TEMPLATES: &[(&str, &str)] = &[(
+    "Project.md",
+    "---\nstatus: todo\ndue: \n---\n# {{title}}\n\n## Mục tiêu\n\n## Việc cần làm\n- [ ] \n",
+)];
+
+/// A starter view's name in the language in use.
+fn view_name(name: &str) -> &str {
+    ["Dự án · Bảng", "Dự án · Kanban", "Dự án · Lịch"]
+        .into_iter()
+        .find(|n| *n == name)
+        .map_or(name, |n| tr(n))
+}
 
 pub fn write(root: &Path) -> io::Result<()> {
     fs::create_dir_all(root)?;
@@ -47,21 +50,22 @@ pub fn write(root: &Path) -> io::Result<()> {
     if busy {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "thư mục đã có nội dung; chọn một thư mục trống",
+            tr("thư mục đã có nội dung; chọn một thư mục trống"),
         ));
     }
     let vault = Vault::open(root)?;
     for (path, text) in NOTES {
         vault
-            .save(path, text, None)
+            .save(tr(path), tr(text), None)
             .map_err(|e| io::Error::other(e.to_string()))?;
     }
     let templates = root.join(corvi_core::vault::META).join("templates");
     fs::create_dir_all(&templates)?;
     for (name, text) in TEMPLATES {
-        fs::write(templates.join(name), text)?;
+        fs::write(templates.join(name), tr(text))?;
     }
-    for (file, def) in views::starter_views() {
+    for (file, mut def) in views::starter_views() {
+        def.name = view_name(&def.name).to_owned();
         views::save(&vault, file, &def)?;
     }
     Ok(())

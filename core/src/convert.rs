@@ -996,7 +996,7 @@ pub fn parse_deep_link(url: &str) -> Result<DeepLink, String> {
                 text: q.get("text").cloned().ok_or("thiếu text")?,
             })
         }
-        other => Err(format!("không biết lệnh “{other}”")),
+        other => Err(format!("không biết lệnh: {other}")),
     }
 }
 

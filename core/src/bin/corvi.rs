@@ -8,8 +8,6 @@ use corvi_core::{Index, Vault};
 const USAGE: &str = "corvi — ghi chú từ dòng lệnh
 
   corvi new <kho> <tiêu đề> [nội dung]   tạo note ở gốc kho
-  corvi capture <kho> <nội dung>         ghi nhanh vào Inbox
-  corvi daily <kho>                      tạo/mở note hôm nay, in đường dẫn
   corvi append <kho> <note.md> <nội dung> nối thêm vào cuối note
   corvi search <kho> <truy vấn>          tìm toàn văn (bỏ dấu được)
   corvi backup <kho> <thư mục đích>      sao lưu và kiểm tra lại
@@ -61,17 +59,6 @@ fn run(args: &[String]) -> Result<String, String> {
             let v = open(a(1)?)?;
             writable(&v)?;
             v.create_note("", a(2)?, args.get(3).map_or("", String::as_str))
-                .map_err(|e| e.to_string())
-        }
-        "capture" => {
-            let v = open(a(1)?)?;
-            writable(&v)?;
-            v.capture(&args[2..].join(" ")).map_err(|e| e.to_string())
-        }
-        "daily" => {
-            let v = open(a(1)?)?;
-            writable(&v)?;
-            v.daily(chrono::Local::now().date_naive())
                 .map_err(|e| e.to_string())
         }
         "append" => {

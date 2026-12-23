@@ -31,19 +31,29 @@ fn uuid_like() -> String {
 }
 
 fn start(vault: Option<&PathBuf>, wide: bool) -> Headless {
+    start_with(vault, wide).0
+}
+
+/// The app, and the storage it keeps between runs.
+fn start_with(vault: Option<&PathBuf>, wide: bool) -> (Headless, std::sync::Arc<MemoryStorage>) {
     let storage = vault.map(|v| {
         (
             "corvi.last-vault".to_owned(),
             v.to_string_lossy().into_owned(),
         )
     });
+    let storage = MemoryStorage::new(storage);
+    (relaunch(storage.clone(), wide), storage)
+}
+
+fn relaunch(storage: std::sync::Arc<MemoryStorage>, wide: bool) -> Headless {
     Headless::start(EngineConfig {
         viewport: if wide {
             Size::new(Points(1280.0), Points(800.0))
         } else {
             Size::new(Points(390.0), Points(844.0))
         },
-        storage: Some(MemoryStorage::new(storage)),
+        storage: Some(storage),
         // Wide: a Mac window (menus, tabs, shortcuts); narrow: a phone.
         environment: if wide {
             nsh_engine::Environment {
@@ -122,32 +132,169 @@ fn search_finds_notes_without_accents() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
     app.press("label:Tìm kiếm")?;
-    app.type_text("text:/^Tìm…/", "do bo nhap")?;
-    app.wait_for_within("text:Đo bộ nhập liệu", LONG)?;
+    app.type_text("text:Tìm trong mọi note…", "do bo nhap")?;
+    app.wait_for_within("role:option[Đo bộ nhập liệu]", LONG)?;
+    Ok(())
+}
+
+/// The one Untitled note in `folder`.
+fn untitled(folder: &std::path::Path) -> Option<PathBuf> {
+    fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("Untitled "))
+}
+
+/// ⌘N makes a note at once, at the root, ready to type in; its first line
+/// names it everywhere, its file keeps its name, and a name given by hand
+/// is never overwritten.
+#[test]
+fn a_new_note_takes_its_first_line_as_its_title() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Kế hoạch Corvi")?;
+    // From inside the editor, which has the keyboard.
+    app.type_text("id:note-editor", "x")?;
+    app.press_key("Meta+N")?;
+    app.wait_for_within("text:Untitled", LONG)?;
+    let file = untitled(&vault).expect("made at the root");
+    app.wait_for_within("text:/Viết gì đó, hoặc gõ/", LONG)?;
+    app.type_text("id:note-editor", "Tôi đang gõ tiếng Việt")?;
+    // The tab, the header and the sidebar.
+    app.wait_until("title follows", LONG, |s| {
+        s.count("text:Tôi đang gõ tiếng Việt").unwrap_or(0) >= 3
+    })?;
+    file_has(&mut app, file.clone(), "Tôi đang gõ tiếng Việt")?;
+    assert!(file.exists(), "the file kept its name");
+    more(&mut app, "Đổi tên…")?;
+    app.clear("id:rename-field")?;
+    app.type_text("id:rename-field", "Tên tôi đặt\n")?;
+    let named = vault.join("Tên tôi đặt.md");
+    file_has(&mut app, named.clone(), "title:")?;
+    app.wait_for_within("text:Tên tôi đặt", LONG)?;
+    app.type_text("id:note-editor", " thêm")?;
+    file_has(&mut app, named, "thêm")?;
+    assert!(app.shows("Tên tôi đặt"));
+    // Nothing made folders of its own.
+    assert!(!vault.join("Daily").exists() && !vault.join("Inbox").exists());
+    Ok(())
+}
+
+/// What an input method is still composing survives an autosave of the words
+/// before it, reaches no file, and ends as what is committed, once.
+#[test]
+fn composing_vietnamese_survives_an_autosave() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let mut app = start(Some(&vault), true);
+    app.wait_for_within("id:note-editor", LONG)?;
+    app.press_key("Meta+N")?;
+    app.wait_for_within("text:/Viết gì đó, hoặc gõ/", LONG)?;
+    app.type_text("id:note-editor", "Tôi viết ")?;
+    let file = untitled(&vault).expect("made at the root");
+    for step in ["t", "ti", "tie", "tiê", "tiên", "tiêng", "tiếng"] {
+        app.compose("id:note-editor", step)?;
+    }
+    file_has(&mut app, file.clone(), "Tôi viết")?;
+    assert!(!fs::read_to_string(&file).unwrap().contains("tiếng"));
+    app.type_text("id:note-editor", "tiếng Việt")?;
+    file_has(&mut app, file.clone(), "Tôi viết tiếng Việt")?;
+    assert_eq!(
+        fs::read_to_string(&file).unwrap().matches("tiếng").count(),
+        1
+    );
     Ok(())
 }
 
 #[test]
-fn today_and_capture_write_files() -> Result<(), String> {
+fn a_note_made_in_a_folder_lives_there() -> Result<(), String> {
     let vault = temp_vault(true);
     let mut app = start(Some(&vault), true);
-    app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
-    app.press("label:Hôm nay")?;
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    app.wait_until("daily note", LONG, |_| {
-        vault.join(format!("Daily/{today}.md")).exists()
+    app.wait_for_within("text:Projects", LONG)?;
+    app.press("label:Note mới trong thư mục >> nth=0")?;
+    app.wait_until("made in the folder", LONG, |_| {
+        untitled(&vault.join("Projects")).is_some()
     })?;
-    app.wait_for_within(&format!("text:Daily/{today}.md"), LONG)?;
+    // A folder of the user's own, empty until a note comes.
+    app.press("label:Thư mục mới")?;
+    app.type_text("id:folder-name", "Ý tưởng\n")?;
+    app.wait_for_within("text:Ý tưởng", LONG)?;
+    assert!(vault.join("Ý tưởng").is_dir());
+    Ok(())
+}
 
-    app.press("label:Ghi nhanh")?;
-    app.type_text("text:Ý tưởng, việc cần làm, đường link…", "Gọi lại cho Lan")?;
-    app.press("text:Lưu vào Inbox")?;
-    app.wait_until("inbox note", LONG, |_| {
-        fs::read_dir(vault.join("Inbox")).is_ok_and(|d| {
-            d.flatten()
-                .any(|e| fs::read_to_string(e.path()).is_ok_and(|t| t.contains("Gọi lại cho Lan")))
-        })
+/// Quit and open again: the tabs, their order, the open note, its words
+/// typed just before, and the page's state are back.
+#[test]
+fn a_session_comes_back() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let (mut app, storage) = start_with(Some(&vault), true);
+    // The first note opens by itself in a new vault.
+    app.wait_for_within("id:note-editor", LONG)?;
+    open_note(&mut app, "Sao lưu và phục hồi")?;
+    app.wait_for_within("text:Projects / Sao lưu và phục hồi", LONG)?;
+    open_note(&mut app, "Kế hoạch Corvi")?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
+    app.press_key("Meta+N")?;
+    app.wait_until("made", LONG, |_| untitled(&vault).is_some())?;
+    app.wait_for_within("text:/Viết gì đó, hoặc gõ/", LONG)?;
+    app.type_text("id:note-editor", "Chưa có thư mục")?;
+    file_has(&mut app, untitled(&vault).unwrap(), "Chưa có thư mục")?;
+    app.press("role:toolbar[Các note đang mở] >> label:Kế hoạch Corvi")?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
+    let saved = |s: &MemoryStorage| {
+        s.entries()
+            .into_iter()
+            .find(|(k, _)| k.starts_with("corvi.session."))
+            .map(|(_, v)| serde_json::from_str::<serde_json::Value>(&v).unwrap())
+    };
+    let st = storage.clone();
+    app.wait_until("session kept", LONG, move |_| {
+        saved(&st).is_some_and(|v| v["open"] == "Projects/Kế hoạch Corvi.md")
     })?;
+    let before = saved(&storage).unwrap()["tabs"].clone();
+    assert_eq!(before.as_array().unwrap().len(), 4, "{before}");
+    drop(app);
+
+    let mut app = relaunch(storage.clone(), true);
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
+    app.wait_until("every tab is back", LONG, |s| {
+        s.count("label:Đóng tab").unwrap_or(0) == 4
+    })?;
+    assert_eq!(saved(&storage).unwrap()["tabs"], before);
+    app.wait_for_within("text:Chưa có thư mục", LONG)?;
+    // Closing a tab leaves its note.
+    app.press_key("Meta+W")?;
+    app.wait_until("tab closed", LONG, |s| {
+        s.count("label:Đóng tab").unwrap_or(0) == 3
+    })?;
+    assert!(vault.join("Projects/Kế hoạch Corvi.md").exists());
+    Ok(())
+}
+
+/// A focused editor takes every ⌘+letter: the app's own come first.
+#[test]
+fn shortcuts_work_while_writing() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Kế hoạch Corvi")?;
+    app.type_text("id:note-editor", "x")?;
+    app.press_key("Meta+Shift+F")?;
+    app.wait_for_within("text:Tìm trong mọi note…", LONG)?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("text:Tìm trong mọi note…", LONG)?;
+    app.type_text("id:note-editor", "y")?;
+    app.press_key("Meta+F")?;
+    app.wait_for_within("text:Tìm trong note", LONG)?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("text:Tìm trong note", LONG)?;
+    // Back and forward follow the notes visited.
+    open_note(&mut app, "Sao lưu và phục hồi")?;
+    app.wait_for_within("text:Projects / Sao lưu và phục hồi", LONG)?;
+    app.press("label:Lùi")?;
+    app.wait_for_within("text:/Projects \\/ .*Kế hoạch Corvi/", LONG)?;
+    app.press("label:Tới")?;
+    app.wait_for_within("text:Projects / Sao lưu và phục hồi", LONG)?;
     Ok(())
 }
 
@@ -190,13 +337,13 @@ fn reading_mode_keeps_typed_text_and_favorites_persist() -> Result<(), String> {
     app.press("text:Kế hoạch Corvi")?;
     app.wait_for_within("id:note-editor", LONG)?;
     app.type_text("id:note-editor", "Dòng mới ")?;
-    app.press("label:Đọc")?;
+    more(&mut app, "Đọc")?;
     app.wait_for_gone("id:note-editor", LONG)?;
-    app.press("label:Trực quan")?;
+    more(&mut app, "Trực quan")?;
     app.wait_for_within("text:/Dòng mới/", LONG)?;
-    app.press("label:Yêu thích")?;
-    app.wait_for_within("text:YÊU THÍCH", LONG)?;
-    app.wait_until("favorites file", LONG, |_| {
+    app.press("label:Đánh dấu yêu thích")?;
+    app.wait_for_within("text:Yêu thích", LONG)?;
+    app.wait_until("favorites file", LONG * 3, |_| {
         fs::read_to_string(vault.join(".notes/favorites.json"))
             .is_ok_and(|t| t.contains("Projects/Kế hoạch Corvi.md"))
     })?;
@@ -213,8 +360,8 @@ fn rename_into_a_folder_moves_the_file_and_fixes_links() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Đo bộ nhập liệu", LONG)?;
     app.press("text:Đo bộ nhập liệu")?;
-    app.wait_for_within("text:Projects/Đo bộ nhập liệu.md", LONG)?;
-    app.press("label:Đổi tên")?;
+    app.wait_for_within("text:Projects / Đo bộ nhập liệu", LONG)?;
+    more(&mut app, "Đổi tên…")?;
     app.clear("id:rename-field")?;
     app.type_text("id:rename-field", "Lưu trữ/Đo nhập liệu\n")?;
     app.wait_until("moved", LONG, |_| {
@@ -228,8 +375,18 @@ fn rename_into_a_folder_moves_the_file_and_fixes_links() -> Result<(), String> {
     Ok(())
 }
 
+/// Presses `item` of the note's "⋯" menu.
+fn more(app: &mut Headless, item: &str) -> Result<(), String> {
+    app.press("label:Thêm")?;
+    app.press(&format!("role:menuitem >> text:{item}"))
+}
+
+fn details(app: &mut Headless) -> Result<(), String> {
+    more(app, "Chi tiết & thuộc tính")
+}
+
 fn palette(app: &mut Headless, query: &str, item: &str) -> Result<(), String> {
-    app.press("label:Bảng lệnh")?;
+    app.press_key("Meta+P")?;
     app.type_text("text:Gõ tên lệnh…", query)?;
     app.press(&format!("text:{item}"))?;
     Ok(())
@@ -241,9 +398,9 @@ fn a_pinned_tab_survives_close_tab() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
     app.press("text:Sao lưu và phục hồi")?;
-    app.wait_for_within("text:Projects/Sao lưu và phục hồi.md", LONG)?;
+    app.wait_for_within("text:Projects / Sao lưu và phục hồi", LONG)?;
     app.press("text:Kế hoạch Corvi >> nth=0")?;
-    app.wait_for_within("text:Projects/Kế hoạch Corvi.md", LONG)?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
     palette(&mut app, "ghim", "Ghim / bỏ ghim tab")?;
     app.wait_for_within("label:Bỏ ghim tab", LONG)?;
     palette(&mut app, "dong tab", "Đóng tab")?;
@@ -292,6 +449,8 @@ fn inspector_edits_adds_and_removes_properties() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Kế hoạch Corvi >> nth=0", LONG)?;
     app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.wait_for_within("id:note-editor", LONG)?;
+    details(&mut app)?;
     app.wait_for_within("id:prop-status", LONG)?;
     app.clear("id:prop-status")?;
     app.type_text("id:prop-status", "done\n")?;
@@ -407,8 +566,8 @@ fn a_property_renames_across_the_vault_and_back() -> Result<(), String> {
     let read = |p: &str| fs::read_to_string(vault.join(p)).unwrap_or_default();
     let before = read("Projects/Đo bộ nhập liệu.md");
     let mut app = start(Some(&vault), true);
-    app.wait_for_within("text:Thuộc tính", LONG)?;
-    app.press("label:Thuộc tính")?;
+    app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
+    palette(&mut app, "thuoc tinh trong kho", "Thuộc tính trong kho")?;
     app.wait_for_within("text:due", LONG)?;
     app.press("text:Đổi tên… >> nth=0")?;
     app.wait_for_within("id:prop-rename", LONG)?;
@@ -442,8 +601,8 @@ fn tasks_have_priorities_today_and_reminders() -> Result<(), String> {
     )
     .unwrap();
     let mut app = start(Some(&vault), true);
-    app.wait_for_within("text:Việc cần làm", LONG)?;
-    app.press("label:Việc cần làm")?;
+    app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
+    palette(&mut app, "viec can lam", "Việc cần làm")?;
     app.wait_for_within("text:Gọi An", LONG)?;
     app.wait_for("text:Sau này")?;
     app.wait_for("text:Cao")?;
@@ -468,6 +627,8 @@ fn inspector_offers_used_values_and_file_times() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Sao lưu và phục hồi >> nth=0", LONG)?;
     app.press("text:Sao lưu và phục hồi >> nth=0")?;
+    app.wait_for_within("id:note-editor", LONG)?;
+    details(&mut app)?;
     app.wait_for_within("id:prop-status", LONG)?;
     app.wait_for("text:Tạo lúc")?;
     app.wait_for("text:ĐỒ THỊ CỤC BỘ")?;
@@ -529,7 +690,7 @@ fn corvi_links_open_and_ask_before_writing() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Kế hoạch Corvi >> nth=0", LONG)?;
     app.send_url_scheme("corvi://open?path=Projects/K%E1%BA%BF%20ho%E1%BA%A1ch%20Corvi.md");
-    app.wait_for_within("id:prop-status", LONG)?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
     // A link that writes waits for a yes.
     app.send_url_scheme("corvi://new?title=T%E1%BB%AB%20link&text=xin+ch%C3%A0o");
     app.wait_for_within("text:Cho phép liên kết corvi://?", LONG)?;
@@ -581,13 +742,13 @@ fn calendar_weeks_keep_sunday_on_the_monday_row() -> Result<(), String> {
 fn escape_closes_every_overlay_even_from_a_text_area() -> Result<(), String> {
     let vault = temp_vault(true);
     let mut app = start(Some(&vault), true);
-    for (button, title) in [
-        ("Ghi nhanh", "text:Ghi nhanh vào Inbox"),
-        ("Mở nhanh", "text:Mở note… (gõ không dấu cũng được)"),
-        ("Bảng lệnh", "text:Gõ tên lệnh…"),
+    app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
+    for (keys, title) in [
+        ("Meta+Shift+F", "text:Tìm trong mọi note…"),
+        ("Meta+O", "text:Mở note… (gõ không dấu cũng được)"),
+        ("Meta+P", "text:Gõ tên lệnh…"),
     ] {
-        app.wait_for_within(&format!("label:{button}"), LONG)?;
-        app.press(&format!("label:{button}"))?;
+        app.press_key(keys)?;
         app.wait_for_within(title, LONG)?;
         app.press_char("x")?;
         app.press_key("Escape")?;
@@ -663,6 +824,7 @@ fn an_unlinked_mention_becomes_a_link() -> Result<(), String> {
     let vault = note_vault("Nháp", "Đọc kế hoạch corvi tối nay\n");
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Kế hoạch Corvi")?;
+    details(&mut app)?;
     app.wait_for_within("text:Đọc kế hoạch corvi tối nay", LONG)?;
     app.press("text:Liên kết")?;
     file_has(
@@ -680,8 +842,8 @@ fn search_takes_a_regex_and_tasks() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Tìm kiếm", LONG)?;
     app.press("text:Tìm kiếm")?;
-    app.type_text("id:search-field", "/[A-Z]{2}-\\d{4}/")?;
-    app.wait_for_within("text:AB-1234", LONG)?;
+    app.type_text("text:Tìm trong mọi note…", "/[A-Z]{2}-\\d{4}/")?;
+    app.wait_for_within("text:/AB-1234/", LONG)?;
     app.press_key("Escape")?;
     Ok(())
 }
@@ -699,7 +861,7 @@ fn embeds_show_their_section_and_never_loop() -> Result<(), String> {
     .unwrap();
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Nguồn")?;
-    app.press("text:Đọc")?;
+    more(&mut app, "Đọc")?;
     // The embed shows the section; the note embedding itself stays a link.
     app.wait_for_within("text:nội dung mục hai", LONG)?;
     assert!(!app.shows("Mục ba"), "only the section");
@@ -712,11 +874,13 @@ fn queries_and_headings_can_be_bookmarked() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Tìm kiếm", LONG)?;
     app.press("text:Tìm kiếm")?;
-    app.type_text("id:search-field", "tag:corvi")?;
-    app.press("text:Lưu truy vấn")?;
-    app.wait_for_within("text:Đã lưu", LONG)?;
+    app.type_text("text:Tìm trong mọi note…", "tag:corvi")?;
+    app.press("label:Lưu truy vấn")?;
     file_has(&mut app, vault.join(".notes/favorites.json"), "?tag:corvi")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("text:Tìm trong mọi note…", LONG)?;
     open_note(&mut app, "Đích")?;
+    details(&mut app)?;
     app.wait_for_within("label:Đánh dấu tiêu đề >> nth=1", LONG)?;
     // The inspector refreshes twice as a note opens (load, then the index
     // catching up); a press while it does can miss, so press until it holds.
@@ -738,9 +902,9 @@ fn queries_and_headings_can_be_bookmarked() -> Result<(), String> {
         vault.join(".notes/favorites.json"),
         "Đích.md#Đích",
     )?;
-    // The saved query opens the search page with it.
+    // The saved query opens the search with it.
     app.press("text:tag:corvi")?;
-    app.wait_for_within("text:Đã lưu", LONG)?;
+    app.wait_for_within("role:option[Chào mừng đến Corvi]", LONG)?;
     Ok(())
 }
 
@@ -750,14 +914,13 @@ fn a_locked_page_reads_only_until_unlocked() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Khoá")?;
     palette(&mut app, "khoa trang", "Khoá / mở khoá trang")?;
-    app.wait_for_within("text:Mở khoá", LONG)?;
+    app.wait_for_within("label:Trang đang khoá, chỉ đọc", LONG)?;
     file_has(&mut app, vault.join("Khoá.md"), "locked: true")?;
-    assert!(
-        !app.shows("Đọc") && !app.shows("Sửa"),
-        "no edit toggle while locked"
-    );
+    app.press("label:Thêm")?;
+    app.wait_for_within("text:Mở khoá", LONG)?;
+    assert!(!app.shows("Trực quan"), "no edit toggle while locked");
     app.press("text:Mở khoá")?;
-    app.wait_for_within("text:Đọc", LONG)?;
+    app.wait_for_gone("label:Trang đang khoá, chỉ đọc", LONG)?;
     app.wait_until("unlocked on disk", LONG, |_| {
         fs::read_to_string(vault.join("Khoá.md")).is_ok_and(|t| t == "# Khoá\nnội dung\n")
     })?;
@@ -772,7 +935,7 @@ fn a_note_embeds_a_view_and_a_query() -> Result<(), String> {
     );
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Bảng điều khiển")?;
-    app.press("text:Đọc")?;
+    more(&mut app, "Đọc")?;
     // The view's table and the query's list, each a quoted block.
     app.wait_for_within("text:Tên", LONG)?;
     app.wait_until("query listed", LONG, |s| s.shows("Chào mừng đến Corvi"))?;
@@ -830,6 +993,7 @@ fn a_section_splits_off_and_a_note_merges_back() -> Result<(), String> {
     fs::write(vault.join("Trỏ.md"), "Xem [[Gốc#Chi tiết]].\n").unwrap();
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Gốc")?;
+    details(&mut app)?;
     app.wait_for_within("label:Tách mục thành note >> nth=1", LONG)?;
     app.press("label:Tách mục thành note >> nth=1")?;
     // The preview names the note whose link follows the section.
@@ -867,6 +1031,7 @@ fn a_folded_section_stays_folded_for_that_note() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Gập")?;
     app.wait_for_within("text:chữ bị gập", LONG)?;
+    details(&mut app)?;
     app.wait_for_within("label:Gập mục >> nth=2", LONG)?;
     app.press("label:Gập mục >> nth=2")?;
     let hidden = |s: &nsh_testing::Screen| {
@@ -883,7 +1048,7 @@ fn a_folded_section_stays_folded_for_that_note() -> Result<(), String> {
     app.wait_for_within("text:chữ còn thấy", LONG)?;
     app.wait_until("still hidden", LONG, hidden)?;
     // The Markdown source folds the same section.
-    app.press("text:Markdown")?;
+    more(&mut app, "Markdown")?;
     app.wait_until("source folded", LONG, hidden)?;
     app.wait_for_within("label:Gập mục >> nth=2", LONG)?;
     app.press("label:Gập mục >> nth=2")?;
@@ -974,7 +1139,7 @@ fn a_workspace_comes_back_without_its_lost_notes() -> Result<(), String> {
         "text:Workspace “Viết bài”: bỏ qua 1 note không còn trong kho.",
         LONG,
     )?;
-    app.wait_for_within("text:Projects/Kế hoạch Corvi.md", LONG)?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
     Ok(())
 }
 
@@ -982,7 +1147,7 @@ fn a_workspace_comes_back_without_its_lost_notes() -> Result<(), String> {
 fn a_shortcut_that_is_taken_is_refused() -> Result<(), String> {
     let vault = temp_vault(true);
     let mut app = start(Some(&vault), true);
-    app.wait_for_within("label:Bảng lệnh", LONG)?;
+    app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
     palette(&mut app, "phim tat", "Phím tắt…")?;
     app.press("text:Đóng pane bên")?;
     app.clear("id:key-field")?;
@@ -1011,7 +1176,7 @@ fn a_subpage_nests_under_its_note_which_can_be_home() -> Result<(), String> {
     })?;
     // The subpage is listed (the tree's unit test checks where it nests).
     app.wait_until("trang con trong cây", LONG, |screen| {
-        screen.texts().iter().any(|t| t.starts_with("Trang 20"))
+        screen.texts().iter().any(|t| *t == "Untitled")
     })?;
     open_note(&mut app, "📘 Gốc")?;
     palette(&mut app, "lam trang chu", "Đặt note này làm trang chủ")?;

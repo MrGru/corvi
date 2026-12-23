@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use chrono::{Local, NaiveDate};
+use chrono::Local;
 
 use crate::{md, text};
 
@@ -241,17 +241,60 @@ impl Vault {
         }
     }
 
-    /// Folders under the root, for pickers.
+    /// Folders under the root: those with a note somewhere inside, and the
+    /// empty ones. A folder of attachments only is not a place for notes.
     pub fn folders(&self) -> Vec<String> {
-        let mut out = std::collections::BTreeSet::new();
-        for e in self.list() {
-            let mut p = e.path.as_str();
-            while let Some((dir, _)) = p.rsplit_once('/') {
-                out.insert(dir.to_owned());
-                p = dir;
+        /// (a note inside, any file inside)
+        fn go(v: &Vault, dir: &Path, prefix: &str, out: &mut Vec<String>) -> (bool, bool) {
+            let (mut note, mut file) = (false, false);
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = text::nfc(&e.file_name().to_string_lossy());
+                let Ok(ft) = e.file_type() else { continue };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if !ft.is_dir() {
+                    file = true;
+                    note |= name.ends_with(".md");
+                    continue;
+                }
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if v.exclude.contains(&rel) {
+                    continue;
+                }
+                let at = out.len();
+                let (n, f) = go(v, &e.path(), &rel, out);
+                if n || !f {
+                    out.insert(at, rel);
+                }
+                note |= n;
+                file |= f;
             }
+            (note, file)
         }
-        out.into_iter().collect()
+        let mut out = Vec::new();
+        go(self, &self.root, "", &mut out);
+        out.sort();
+        out
+    }
+
+    /// Makes the folder `rel` (its names cleaned up); returns its path.
+    pub fn create_folder(&self, rel: &str) -> Result<String, SaveError> {
+        if self.read_only {
+            return Err(SaveError::ReadOnly);
+        }
+        let rel = rel
+            .split('/')
+            .filter(|p| !p.trim().is_empty())
+            .map(sanitize_name)
+            .collect::<Vec<_>>()
+            .join("/");
+        fs::create_dir_all(self.abs(&rel)?)?;
+        Ok(rel)
     }
 
     pub fn exists(&self, rel: &str) -> bool {
@@ -323,6 +366,18 @@ impl Vault {
         Ok(rel)
     }
 
+    /// Creates an empty note nobody has named yet in `folder` ("" is the
+    /// root). Its file is named by the time, so a name is never used twice,
+    /// here or on another synced machine; people see its first line instead
+    /// ([`md::parse`]).
+    pub fn create_untitled(&self, folder: &str) -> Result<String, SaveError> {
+        let name = Local::now().format("%Y-%m-%d %H%M%S");
+        let rel = self.unique_path(folder, &format!("{} {name}", md::UNTITLED));
+        let text = format!("---\nnote_id: \"{}\"\n---\n", uuid::Uuid::new_v4());
+        self.save(&rel, &text, None)?;
+        Ok(rel)
+    }
+
     /// `folder/name.md`, or `name 2.md`, `name 3.md`... if taken (compared
     /// case- and Unicode-insensitively, as macOS and Windows would).
     pub fn unique_path(&self, folder: &str, name: &str) -> String {
@@ -334,9 +389,14 @@ impl Vault {
                 format!("{folder}/{n}.md")
             }
         };
+        let here: std::collections::HashSet<String> = fs::read_dir(self.root.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| text::fold(&text::nfc(&e.file_name().to_string_lossy())))
+            .collect();
         let taken = |rel: &str| {
-            let key = text::fold(rel);
-            self.exists(rel) || self.list().iter().any(|e| text::fold(&e.path) == key)
+            self.exists(rel) || here.contains(&text::fold(rel.rsplit('/').next().unwrap_or(rel)))
         };
         let mut rel = join(name);
         let mut n = 2;
@@ -530,27 +590,7 @@ impl Vault {
             .collect()
     }
 
-    // -- daily, inbox, templates -------------------------------------------
-
-    /// The daily note for `date`, created from `.notes/templates/Daily.md` if missing.
-    pub fn daily(&self, date: NaiveDate) -> Result<String, SaveError> {
-        let day = date.format("%Y-%m-%d").to_string();
-        let rel = format!("Daily/{day}.md");
-        if self.exists(&rel) {
-            return Ok(rel);
-        }
-        let template = self.template("Daily").unwrap_or_else(|| {
-            "# {{date}}\n\n## Việc cần làm\n- [ ] \n\n## Ghi chép\n\n".to_owned()
-        });
-        let body = fill_template(&template, &day, &day);
-        let text = format!("---\nnote_id: \"{}\"\n---\n{body}", uuid::Uuid::new_v4());
-        match self.save(&rel, &text, None) {
-            Ok(_) => Ok(rel),
-            // Made by someone else a moment ago: it is still today's note.
-            Err(SaveError::Conflict { .. }) => Ok(rel),
-            Err(e) => Err(e),
-        }
-    }
+    // -- templates --------------------------------------------------------
 
     pub fn template(&self, name: &str) -> Option<String> {
         fs::read_to_string(self.meta("templates").join(format!("{name}.md"))).ok()
@@ -570,29 +610,6 @@ impl Vault {
             .collect();
         out.sort();
         out
-    }
-
-    /// Quick capture: a new note in `Inbox/`, named by the time.
-    pub fn capture(&self, body: &str) -> Result<String, SaveError> {
-        let now = Local::now();
-        let name = now.format("%Y-%m-%d %H%M%S").to_string();
-        let rel = self.unique_path("Inbox", &name);
-        let first = body
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("Ghi nhanh")
-            .trim()
-            .trim_start_matches('#')
-            .trim();
-        let text = format!(
-            "---\nnote_id: \"{}\"\ncreated: {}\n---\n# {}\n\n{}\n",
-            uuid::Uuid::new_v4(),
-            now.format("%Y-%m-%d"),
-            first,
-            body.trim_end()
-        );
-        self.save(&rel, &text, None)?;
-        Ok(rel)
     }
 
     // -- properties and tasks ---------------------------------------------
@@ -1038,17 +1055,22 @@ mod tests {
     }
 
     #[test]
-    fn daily_is_one_file_per_day_and_capture_is_unique() {
-        let (_d, v) = temp_vault("daily");
-        let day = NaiveDate::from_ymd_opt(2027, 1, 12).unwrap();
-        assert_eq!(v.daily(day).unwrap(), "Daily/2027-01-12.md");
-        let rev = v.read("Daily/2027-01-12.md").unwrap().rev;
-        assert_eq!(v.daily(day).unwrap(), "Daily/2027-01-12.md");
-        assert_eq!(v.read("Daily/2027-01-12.md").unwrap().rev, rev);
-        let a = v.capture("Ý tưởng một").unwrap();
-        let b = v.capture("Ý tưởng hai").unwrap();
-        assert_ne!(a, b);
-        assert!(v.read(&b).unwrap().text.contains("# Ý tưởng hai"));
+    fn unnamed_notes_and_empty_folders() {
+        let (d, v) = temp_vault("untitled");
+        let a = v.create_untitled("").unwrap();
+        let b = v.create_untitled("").unwrap();
+        assert!(a != b && !a.contains('/') && a.starts_with("Untitled "), "{a} {b}");
+        for p in [&a, &b] {
+            let title = md::parse("Dòng đầu", p.trim_end_matches(".md")).title;
+            assert_eq!(title, "Dòng đầu", "{p}");
+        }
+        assert_eq!(v.create_folder(" Dự án / Quý: 1 ").unwrap(), "Dự án/Quý 1");
+        assert!(v.create_folder("..").is_ok_and(|f| f == "Không tên"));
+        let c = v.create_untitled("Dự án/Quý 1").unwrap();
+        assert!(c.starts_with("Dự án/Quý 1/Untitled "));
+        fs::create_dir_all(d.join("attachments/ảnh")).unwrap();
+        fs::write(d.join("attachments/ảnh/i.png"), [0u8]).unwrap();
+        assert_eq!(v.folders(), ["Dự án", "Dự án/Quý 1", "Không tên"]);
     }
 
     #[test]

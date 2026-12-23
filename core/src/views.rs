@@ -142,11 +142,18 @@ impl ViewDef {
 
 /// A view's records as a Markdown table (title as a link, then its
 /// columns), at most `limit` rows: what `![[view:Name]]` shows in a note.
-pub fn as_markdown(def: &ViewDef, records: &[Record], limit: usize) -> String {
+/// `title` heads the first column and `more` says how many rows are left out.
+pub fn as_markdown(
+    def: &ViewDef,
+    records: &[Record],
+    limit: usize,
+    title: &str,
+    more: &dyn Fn(usize) -> String,
+) -> String {
     let cols: Vec<&String> = def.columns.iter().filter(|c| *c != "title").collect();
     let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
     let mut out = format!(
-        "| Tên |{}\n|---|{}\n",
+        "| {title} |{}\n|---|{}\n",
         cols.iter()
             .map(|c| format!(" {} |", cell(c)))
             .collect::<String>(),
@@ -161,7 +168,7 @@ pub fn as_markdown(def: &ViewDef, records: &[Record], limit: usize) -> String {
         out.push('\n');
     }
     if records.len() > limit {
-        out.push_str(&format!("\n… và {} note nữa.\n", records.len() - limit));
+        out.push_str(&format!("\n{}\n", more(records.len() - limit)));
     }
     out
 }
@@ -524,7 +531,9 @@ mod tests {
             title: t.into(),
             props: [("s".to_string(), ("text".to_string(), s.to_string()))].into(),
         };
-        let md = as_markdown(&def, &[r("P/a.md", "A", "x|y"), r("b.md", "B", "")], 1);
+        let md = as_markdown(&def, &[r("P/a.md", "A", "x|y"), r("b.md", "B", "")], 1, "Tên", &|n| {
+            format!("… và {n} note nữa.")
+        });
         assert_eq!(
             md,
             "| Tên | s |\n|---|---|\n| [[P/a|A]] | x\\|y |\n\n… và 1 note nữa.\n"

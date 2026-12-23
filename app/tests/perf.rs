@@ -1,4 +1,4 @@
-//! Measurements B and C (NSH-Notes-Plan §4) on the real engine, headless.
+//! Measurements B and C on the real engine, headless.
 //!
 //!   cargo test -p nsh-app-corvi --release --test perf -- --ignored --nocapture --test-threads=1
 //!
@@ -259,7 +259,8 @@ fn measure_b() -> Result<(), String> {
 /// C measures NSH's standard input (the plan's choice to test first): the
 /// Markdown source editor, not the WYSIWYG one the app opens by default.
 fn source_mode(app: &mut Headless) -> Result<(), String> {
-    app.press("label:Markdown")?;
+    app.press("label:Thêm")?;
+    app.press("role:menuitem >> text:Markdown")?;
     app.wait_for("id:note-editor")?;
     Ok(())
 }
@@ -302,16 +303,24 @@ fn title_of(path: &str) -> String {
         .to_owned()
 }
 
+/// Where the note is, as its header says.
+fn crumbs(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((folder, _)) => format!("{} / {}", folder.replace('/', " / "), title_of(path)),
+        None => title_of(path),
+    }
+}
+
 /// Opens a note through Quick Open; times from choosing it to its path on screen.
 fn open_note(app: &mut Headless, path: &str) -> Result<f64, String> {
     let result = (|| {
-        app.press("label:Mở nhanh")?;
+        app.press_key("Meta+O")?;
         app.type_text("text:/^Mở note…/", &title_of(path))?;
-        let row = format!("text:{}", title_of(path));
+        let row = format!("role:option[{}] >> nth=0", title_of(path));
         app.wait_for_within(&row, Duration::from_secs(10))?;
         timed(|| {
             app.press(&row)?;
-            app.wait_for_within(&format!("text:{path}"), Duration::from_secs(10))
+            app.wait_for_within(&format!("text:{}", crumbs(path)), Duration::from_secs(10))
         })
     })();
     if result.is_err() {
@@ -335,7 +344,7 @@ fn measure_c_vault(size: &str) -> Result<Value, String> {
     drop_index(&vault);
     let t = Instant::now();
     let mut app = start_app(&vault)?;
-    app.wait_for_within("text:KHÔNG GIAN LÀM VIỆC", LONG)?;
+    app.wait_for_within("text:Ghi chú", LONG)?;
     let list_ms = t.elapsed().as_secs_f64() * 1000.0;
 
     // Typing while the index is being built (plan M0 step 4).
@@ -413,20 +422,24 @@ fn measure_c_vault(size: &str) -> Result<Value, String> {
     let mut search = Vec::new();
     for q in manifest["queries"].as_array().unwrap().iter().take(20) {
         let (query, expect) = (q["q"].as_str().unwrap(), q["expect"].as_str().unwrap());
-        app.clear("id:search-field")?;
+        app.clear("label:Tìm trong kho")?;
         let (head, last) = query.split_at(query.len() - 1);
-        app.type_text("id:search-field", head)?;
+        app.type_text("label:Tìm trong kho", head)?;
+        // The heading as the file spells it: some are NFD on disk.
+        let text = fs::read_to_string(vault.join(expect)).unwrap();
+        let hit = text.lines().find_map(|l| l.strip_prefix("# ")).unwrap();
         search.push(timed(|| {
-            app.type_text("id:search-field", last)?;
-            // The path line, not the title: titles may be NFD on disk.
-            app.wait_for_within(&format!("text:{expect}"), LONG)
+            app.type_text("label:Tìm trong kho", last)?;
+            // The hit, not the row of the tree under the popup.
+            app.wait_for_within(&format!("role:option[{hit}]"), LONG)
         })?);
     }
     out["search_ms"] = stats(search);
+    app.press_key("Escape")?;
 
     // The note tree: scroll it; count the views made.
     let made = creates(&mut app);
-    let (per_frame, frames) = scroll_frames(&mut app, "text:KHÔNG GIAN LÀM VIỆC", 300)?;
+    let (per_frame, frames) = scroll_frames(&mut app, "text:Ghi chú", 300)?;
     let slow = per_frame.iter().filter(|&&f| f > 16.7).count();
     out["tree_scroll"] = json!({
         "rows": manifest["notes"],

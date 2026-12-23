@@ -2,6 +2,7 @@
 //! index sit behind one mutex and are used on blocking threads; the engine
 //! thread only ever awaits results and writes signals.
 
+use crate::lang::tr;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -51,7 +52,12 @@ pub enum Overlay {
     None,
     Switcher,
     Palette,
-    Capture,
+    /// Search the whole vault.
+    Search,
+    /// Name a new folder, made inside `Store::folder_in`.
+    NewFolder,
+    /// Pick a folder for the open note.
+    Move,
     History,
     Trash,
     Rename,
@@ -75,6 +81,10 @@ pub enum Overlay {
 pub struct Settings {
     /// "system", "light" or "dark".
     pub appearance: String,
+    /// The color theme (`themes.json`).
+    pub theme: String,
+    /// The interface's language, one of `lang::LANGUAGES`.
+    pub language: String,
     pub font_size: f32,
     /// A narrow column of text, or the whole pane.
     pub wide: bool,
@@ -89,7 +99,9 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             appearance: "system".into(),
-            font_size: 15.0,
+            theme: "corvi".into(),
+            language: "vi".into(),
+            font_size: 16.0,
             wide: false,
             wrap: true,
             spellcheck: false,
@@ -101,7 +113,6 @@ impl Default for Settings {
 pub enum Main {
     #[default]
     Note,
-    Search,
     Tasks,
     View(String),
     Unresolved,
@@ -140,6 +151,54 @@ pub struct Notice {
     pub id: u64,
 }
 
+/// Where the caret and the scroll of a note were left, in either editor.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Spot {
+    /// The visual editor's selection (document positions).
+    pub rich: Option<(u32, u32)>,
+    /// The source editor's caret (line, column).
+    pub source: Option<(u32, u32)>,
+    pub scroll: f32,
+}
+
+/// What comes back when the vault opens again (kept per vault, on this machine).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Session {
+    tabs: Vec<String>,
+    open: Option<String>,
+    /// The database view shown instead of the open note.
+    view: Option<String>,
+    side: Option<String>,
+    side_below: bool,
+    sidebar: bool,
+    inspector: bool,
+    source: bool,
+    collapsed: std::collections::BTreeSet<String>,
+    spots: BTreeMap<String, Spot>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session {
+            tabs: Vec::new(),
+            open: None,
+            view: None,
+            side: None,
+            side_below: false,
+            sidebar: true,
+            inspector: false,
+            source: false,
+            collapsed: Default::default(),
+            spots: BTreeMap::new(),
+        }
+    }
+}
+
+/// A stop of Back and Forward: a page, and the note open under it.
+type Place = (Main, Option<String>);
+
 /// `Copy`: closures capture it as they do a signal.
 #[derive(Clone, Copy)]
 pub struct Store {
@@ -151,6 +210,15 @@ pub struct Store {
     pub vault_root: Signal<Option<PathBuf>>,
     pub read_only: Signal<bool>,
     pub notes: Signal<Vec<NoteRow>>,
+    /// The vault's folders, empty ones too.
+    pub folders: Signal<Vec<String>>,
+    /// The folder the New Folder dialog makes its folder in.
+    pub folder_in: Signal<String>,
+    /// The open note and its title as typed so far, while its title follows
+    /// its first line; read it with [`Store::title_of`].
+    live_title: Signal<Option<(String, String)>>,
+    /// Bumped when a shortcut changes, so the keys are bound again.
+    pub keys_rev: Signal<u32>,
     pub tags: Signal<Vec<(String, usize)>>,
     pub views: Signal<Vec<(String, Result<ViewDef, String>)>>,
     pub indexing: Signal<Option<(usize, usize)>>,
@@ -175,6 +243,8 @@ pub struct Store {
     pub source: Signal<bool>,
     pub finding: Signal<bool>,
     pub find_query: Signal<String>,
+    /// Bumped by the Find command, which goes back to the find field.
+    pub find_rev: Signal<u32>,
     /// What the editor found: (count, current).
     pub found: Signal<Option<(u32, Option<u32>)>>,
     pub favorites: Signal<Vec<String>>,
@@ -197,10 +267,10 @@ pub struct Store {
     pub index_rev: Signal<u64>,
     /// The second pane under the first instead of beside it.
     pub side_below: Signal<bool>,
-    back: Stored<Vec<String>>,
+    back: Stored<Vec<Place>>,
     /// `#heading` or `#^block` to go to once the note being opened shows.
     anchor: Stored<Option<String>>,
-    forward: Stored<Vec<String>>,
+    forward: Stored<Vec<Place>>,
     closed: Stored<Vec<String>>,
     errors: Stored<Vec<String>>,
     /// The editor of the open note, for edits made elsewhere (a checkbox in
@@ -209,6 +279,14 @@ pub struct Store {
     /// The WYSIWYG editor's session while it is the one shown; replace it
     /// with [`Store::set_rich`], which keeps what it holds.
     pub rich: Stored<Option<nsh_base::rich_editor::view::EditorSession>>,
+    /// The visual editor's view, for its scroll and selection.
+    pub rich_view: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
+    spots: Stored<BTreeMap<String, Spot>>,
+    /// The vault's session is read: from now on changes to it are kept.
+    restored: Stored<bool>,
+    session_due: Stored<bool>,
+    /// Bumped by each navigation: a slower, older one gives way.
+    nav: Stored<u64>,
     // Not displayed: the editor's latest text and the save machinery.
     text: Stored<String>,
     /// The WYSIWYG editor changed since `text` was last written from it:
@@ -275,6 +353,14 @@ impl Counts {
     }
 }
 
+/// A path's file name without its folder and `.md`.
+pub fn stem_of(path: &str) -> &str {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches(".md")
+}
+
 /// The first lines of a note's body (no frontmatter, no first H1), at
 /// most about 400 characters.
 fn preview_of(text: &str) -> String {
@@ -298,7 +384,22 @@ fn now_ms() -> f64 {
     nsh_core::time::unix_ms()
 }
 
+/// The settings of the last run; their language is in use from here on.
+fn kept_settings() -> Settings {
+    let s: Settings = nsh_core::storage::Storage::get_item(SETTINGS)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    crate::lang::set(&s.language);
+    s
+}
+
 impl Store {
+    /// A store for another vault, living as long as this one: a window that
+    /// closes must not cancel its last save.
+    pub fn another(&self) -> Self {
+        self.owner.run(Store::new)
+    }
+
     pub fn new() -> Self {
         Self {
             owner: Owner::current(),
@@ -307,6 +408,10 @@ impl Store {
             vault_root: signal(None),
             read_only: signal(false),
             notes: signal(Vec::new()),
+            folders: signal(Vec::new()),
+            folder_in: signal(String::new()),
+            live_title: signal(None),
+            keys_rev: signal(0),
             tags: signal(Vec::new()),
             views: signal(Vec::new()),
             indexing: signal(None),
@@ -322,19 +427,16 @@ impl Store {
             collapsed: signal(Default::default()),
             show_editor: signal(false),
             sidebar_open: signal(true),
-            inspector_open: signal(true),
+            inspector_open: signal(false),
             search_query: signal(String::new()),
             reading: signal(false),
             source: signal(false),
             finding: signal(false),
             find_query: signal(String::new()),
+            find_rev: signal(0),
             found: signal(None),
             favorites: signal(Vec::new()),
-            settings: signal(
-                nsh_core::storage::Storage::get_item(SETTINGS)
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default(),
-            ),
+            settings: signal(kept_settings()),
             words: signal(Counts::default()),
             can_back: signal(false),
             recent: signal(Vec::new()),
@@ -352,6 +454,11 @@ impl Store {
             errors: stored(Vec::new()),
             editor: component_ref::<nsh_base::Editor>(),
             rich: stored(None),
+            rich_view: component_ref::<nsh_base::rich_editor::view::RichEditor>(),
+            spots: stored(BTreeMap::new()),
+            restored: stored(false),
+            session_due: stored(false),
+            nav: stored(0),
             text: stored(String::new()),
             rich_stale: stored(false),
             rev: stored(None),
@@ -376,6 +483,50 @@ impl Store {
 
     pub fn open_path(&self) -> Option<String> {
         self.loaded.with(|l| l.as_ref().map(|l| l.path.clone()))
+    }
+
+    /// What the note `path` is called now: as typed for the open one, else
+    /// as indexed.
+    pub fn title_of(&self, path: &str) -> Option<String> {
+        self.typed_title(path).or_else(|| {
+            self.notes
+                .with(|n| n.iter().find(|r| r.path == path).map(|r| r.title.clone()))
+        })
+    }
+
+    /// The title typed so far, while `path` is open and follows its first line.
+    pub fn typed_title(&self, path: &str) -> Option<String> {
+        self.live_title.with(|l| {
+            l.as_ref()
+                .filter(|(p, _)| p == path)
+                .map(|(_, t)| t.clone())
+        })
+    }
+
+    /// Starts or stops following the first line of the open note, by its
+    /// text as loaded or saved.
+    fn follow_title(&self, path: &str, text: &str) {
+        let stem = stem_of(path);
+        let live = md::is_untitled(stem)
+            && md::split_frontmatter(text)
+                .0
+                .lines()
+                .all(|l| !l.starts_with("title:"));
+        self.set_live_title(live.then(|| (path.to_owned(), md::parse(text, stem).title)));
+    }
+
+    fn set_live_title(&self, to: Option<(String, String)>) {
+        if self.live_title.with_untracked(|l| *l != to) {
+            self.live_title.set(to);
+        }
+    }
+
+    /// The first line changed: the tab and the sidebar say so at once.
+    fn retitle(&self, first_line: impl FnOnce() -> Option<String>) {
+        if let Some((path, _)) = self.live_title.get_untracked() {
+            let title = first_line().unwrap_or_else(|| md::UNTITLED.to_owned());
+            self.set_live_title(Some((path, title)));
+        }
     }
 
     /// The open note's text as last typed.
@@ -441,8 +592,8 @@ impl Store {
             all.retain(|w| w.name != name);
             all.push(ws);
             match this.write_workspaces(all).await {
-                Ok(()) => this.say(format!("Đã lưu workspace “{name}”."), false),
-                Err(e) => this.say(format!("Không lưu được workspace: {e}"), true),
+                Ok(()) => this.say(tf!("Đã lưu workspace “{name}”.", name = name), false),
+                Err(e) => this.say(tf!("Không lưu được workspace: {e}", e = e), true),
             }
         });
     }
@@ -485,11 +636,15 @@ impl Store {
                 .or_else(|| tabs.first().cloned())
             {
                 Some(p) => this.open(p),
-                None => this.say("Các note của workspace này không còn.", false),
+                None => this.say(tr("Các note của workspace này không còn."), false),
             }
             if missing > 0 {
                 this.say(
-                    format!("Workspace “{name}”: bỏ qua {missing} note không còn trong kho."),
+                    tf!(
+                        "Workspace “{name}”: bỏ qua {missing} note không còn trong kho.",
+                        name = name,
+                        missing = missing
+                    ),
                     false,
                 );
             }
@@ -604,6 +759,12 @@ impl Store {
         let this = *self;
         let index_path = Self::index_path(&root);
         self.spawn(async move {
+            // Another vault may be open here: nothing typed in it is lost.
+            if this.engine().is_some() {
+                this.leave().await;
+                this.save_session();
+            }
+            this.restored.replace(false);
             let opened = blocking({
                 let root = root.clone();
                 move || -> Result<Engine, String> {
@@ -623,7 +784,7 @@ impl Store {
             let engine = match opened {
                 Ok(e) => e,
                 Err(e) => {
-                    this.say(format!("Không mở được kho: {e}"), true);
+                    this.say(tf!("Không mở được kho: {e}", e = e), true);
                     return;
                 }
             };
@@ -641,13 +802,25 @@ impl Store {
                 this.read_only.set(read_only);
                 this.loaded.set(None);
                 this.tabs.set(Vec::new());
+                this.pinned.set(Vec::new());
+                this.side.set(None);
                 this.main.set(Main::Note);
             });
+            this.back.replace(Vec::new());
+            this.forward.replace(Vec::new());
+            this.nav_changed();
             if read_only {
-                this.say("Kho đang mở ở một cửa sổ Corvi khác: chế độ chỉ đọc.", true);
+                this.say(
+                    tr("Kho đang mở ở một cửa sổ Corvi khác: chế độ chỉ đọc."),
+                    true,
+                );
             }
             this.refresh_lists().await;
             this.load_favorites().await;
+            // The session first, from the files: a long indexing must not
+            // hold back the page the person left.
+            let first_time = nsh_core::storage::Storage::get_item(&this.session_key()).is_none();
+            this.restore_session().await;
             this.reindex().await;
             let drafts = with_engine(shared, |e| {
                 e.vault
@@ -658,63 +831,107 @@ impl Store {
             })
             .await;
             this.drafts.set(drafts);
-            // Today's note, or the newest, so the editor is never empty.
-            let first = this
-                .notes
-                .with_untracked(|n| n.first().map(|n| n.path.clone()));
-            // Last session's tabs, else the first note; opened quietly, so the
-            // page the user went to meanwhile stays.
-            let session: Vec<String> = nsh_core::storage::Storage::get_item(&this.session_key())
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            let recent: Vec<String> = nsh_core::storage::Storage::get_item(&this.recent_key())
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            this.recent.set(this.notes.with_untracked(|n| {
-                recent
-                    .into_iter()
-                    .filter(|p| n.iter().any(|r| r.path == *p))
-                    .collect()
-            }));
-            let session: Vec<String> = this.notes.with_untracked(|n| {
-                session
-                    .into_iter()
-                    .filter(|p| n.iter().any(|r| r.path == *p))
-                    .collect()
-            });
-            let pinned: Vec<String> = nsh_core::storage::Storage::get_item(&this.pinned_key())
-                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                .unwrap_or_default();
-            let pinned: Vec<String> = this.notes.with_untracked(|n| {
-                pinned
-                    .into_iter()
-                    .filter(|p| n.iter().any(|r| r.path == *p))
-                    .collect()
-            });
-            let first = session
-                .last()
-                .cloned()
-                .or_else(|| pinned.first().cloned())
-                .or_else(|| this.home())
-                .or(first);
-            this.pinned.set(pinned);
-            if !session.is_empty() || this.pinned.with_untracked(|p| !p.is_empty()) {
-                this.tabs.set(session);
-                this.order_tabs();
-            }
-            if let Some(p) = first {
-                if this.loaded.with_untracked(Option::is_none) {
+            // The first time here: a first note, once they are listed.
+            if first_time && this.loaded.with_untracked(Option::is_none) {
+                let first = this.home().or_else(|| {
+                    this.notes
+                        .with_untracked(|n| n.first().map(|n| n.path.clone()))
+                });
+                if let Some(p) = first {
                     this.load(p, false, false).await;
                 }
             }
         });
     }
 
+    fn stored_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
+        nsh_core::storage::Storage::get_item(key).and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    /// Puts back the tabs, the open note, the panes and the carets of the
+    /// last run; notes gone since are left out.
+    async fn restore_session(&self) {
+        let Some(engine) = self.engine() else { return };
+        // Before `Session`, only the tabs were kept, the open note last.
+        let session = Self::stored_json::<Session>(&self.session_key()).unwrap_or_else(|| {
+            let tabs = Self::stored_json::<Vec<String>>(&self.key("tabs")).unwrap_or_default();
+            Session {
+                open: tabs.last().cloned(),
+                tabs,
+                ..Default::default()
+            }
+        });
+        let recent: Vec<String> = Self::stored_json(&self.key("recent")).unwrap_or_default();
+        let pinned: Vec<String> = Self::stored_json(&self.key("pinned")).unwrap_or_default();
+        let wanted: std::collections::BTreeSet<String> = session
+            .tabs
+            .iter()
+            .chain(&session.open)
+            .chain(&session.side)
+            .chain(&recent)
+            .chain(&pinned)
+            .cloned()
+            .collect();
+        let here = with_engine(engine, move |e| {
+            wanted
+                .into_iter()
+                .filter(|p| e.vault.abs(p).is_ok_and(|a| a.is_file()))
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .await;
+        let keep = |v: Vec<String>| -> Vec<String> {
+            v.into_iter().filter(|p| here.contains(p)).collect()
+        };
+        let tabs = keep(session.tabs);
+        let open = session
+            .open
+            .filter(|p| here.contains(p))
+            .or_else(|| tabs.last().cloned())
+            .or_else(|| pinned.iter().find(|p| here.contains(*p)).cloned());
+        self.spots.replace(session.spots);
+        batch(|| {
+            self.recent.set(keep(recent));
+            self.pinned.set(keep(pinned));
+            self.side.set(session.side.filter(|p| here.contains(p)));
+            self.side_below.set(session.side_below);
+            self.sidebar_open.set(session.sidebar);
+            self.inspector_open.set(session.inspector);
+            self.source.set(session.source);
+            self.collapsed.set(session.collapsed);
+            // A note opened meanwhile keeps its tab.
+            self.tabs.update(|t| {
+                let late = std::mem::replace(t, tabs);
+                for p in late {
+                    if !t.contains(&p) {
+                        t.push(p);
+                    }
+                }
+            });
+            self.order_tabs();
+        });
+        if let Some(p) = open {
+            if self.loaded.with_untracked(Option::is_none) {
+                self.load(p, false, false).await;
+            }
+        }
+        if let Some(v) = session.view {
+            if self.main.get_untracked() == Main::Note
+                && self
+                    .views
+                    .with_untracked(|vs| vs.iter().any(|(f, _)| *f == v))
+            {
+                self.main.set(Main::View(v));
+            }
+        }
+        self.restored.replace(true);
+    }
+
     async fn refresh_lists(&self) {
         let Some(engine) = self.engine() else { return };
-        let (notes, tags, views) = with_engine(engine, |e| {
+        let (notes, folders, tags, views) = with_engine(engine, |e| {
             (
                 e.index.notes().unwrap_or_default(),
+                e.vault.folders(),
                 e.index.tags().unwrap_or_default(),
                 views::load(&e.vault),
             )
@@ -746,6 +963,7 @@ impl Store {
         };
         batch(|| {
             self.notes.set(notes);
+            self.folders.set(folders);
             self.tags.set(tags);
             self.views.set(views);
             self.index_rev.update(|r| *r += 1);
@@ -816,7 +1034,10 @@ impl Store {
             match disk {
                 Some(d) if Some(d) != rev && clean => self.load(path, true, false).await,
                 None if clean => {
-                    self.say(format!("“{path}” đã bị xóa hoặc đổi tên bên ngoài."), true);
+                    self.say(
+                        tf!("“{path}” đã bị xóa hoặc đổi tên bên ngoài.", path = path),
+                        true,
+                    );
                     self.close_note(&path);
                 }
                 _ => {}
@@ -827,18 +1048,37 @@ impl Store {
     // -- notes ------------------------------------------------------------
 
     /// Opens a note in the editor (saving the current one first), and
-    /// remembers the one it leaves for Back.
+    /// remembers the place it leaves for Back.
     pub fn open(&self, path: String) {
-        if let Some(current) = self.open_path().filter(|c| *c != path) {
-            self.back.with(|b| {
-                b.push(current);
-                let n = b.len().saturating_sub(100);
-                b.drain(..n);
-            });
-            self.forward.replace(Vec::new());
-            self.nav_changed();
-        }
+        self.leaving((Main::Note, Some(path.clone())));
         self.go(path);
+    }
+
+    /// Shows a page of its own (a database view, the tasks), Back returning
+    /// from it.
+    pub fn show_page(&self, page: Main) {
+        self.leaving((page.clone(), self.open_path()));
+        self.nav.with(|n| *n += 1);
+        self.main.set(page);
+        self.show_editor.set(false);
+    }
+
+    fn here(&self) -> Place {
+        (self.main.get_untracked(), self.open_path())
+    }
+
+    fn leaving(&self, to: Place) {
+        let here = self.here();
+        if here == to || here == (Main::Note, None) {
+            return;
+        }
+        self.back.with(|b| {
+            b.push(here);
+            let n = b.len().saturating_sub(100);
+            b.drain(..n);
+        });
+        self.forward.replace(Vec::new());
+        self.nav_changed();
     }
 
     fn nav_changed(&self) {
@@ -847,29 +1087,42 @@ impl Store {
     }
 
     pub fn go_back(&self) {
-        let Some(p) = self.back.with(Vec::pop) else {
-            return;
-        };
-        if let Some(c) = self.open_path() {
-            self.forward.with(|f| f.push(c));
-        }
-        self.nav_changed();
-        self.go(p);
+        self.step(self.back, self.forward);
     }
 
     pub fn go_forward(&self) {
-        let Some(p) = self.forward.with(Vec::pop) else {
-            return;
-        };
-        if let Some(c) = self.open_path() {
-            self.back.with(|b| b.push(c));
-        }
-        self.nav_changed();
-        self.go(p);
+        self.step(self.forward, self.back);
     }
 
-    fn recent_key(&self) -> String {
-        self.session_key().replace("corvi.tabs.", "corvi.recent.")
+    /// Goes to the last place of `from` that is still there, `to` keeping
+    /// this one.
+    fn step(&self, from: Stored<Vec<Place>>, to: Stored<Vec<Place>>) {
+        let here = self.here();
+        let exists = |p: &String| {
+            self.notes
+                .with_untracked(|n| n.iter().any(|r| r.path == *p))
+        };
+        let place = loop {
+            match from.with(Vec::pop) {
+                None => break None,
+                Some(p) if p == here => {}
+                Some((Main::Note, Some(p))) if !exists(&p) => {}
+                Some(p) => break Some(p),
+            }
+        };
+        if let Some((page, path)) = place {
+            to.with(|t| t.push(here));
+            match (page, path) {
+                (Main::Note, Some(p)) => self.go(p),
+                (Main::Note, None) => self.main.set(Main::Note),
+                (page, _) => {
+                    self.nav.with(|n| *n += 1);
+                    self.main.set(page);
+                    self.show_editor.set(false);
+                }
+            }
+        }
+        self.nav_changed();
     }
 
     /// Opens a note without touching Back and Forward.
@@ -880,42 +1133,109 @@ impl Store {
             r.truncate(20);
         });
         let _ = nsh_core::storage::Storage::set_item(
-            &self.recent_key(),
+            &self.key("recent"),
             serde_json::to_string(&self.recent.get_untracked()).unwrap_or_default(),
         );
+        self.nav.with(|n| *n += 1);
+        if self.open_path().as_deref() == Some(path.as_str()) {
+            // Here already: the caret and the undo history stay.
+            self.main.set(Main::Note);
+            self.show_editor.set(true);
+            if let Some(a) = self.anchor.replace(None) {
+                self.jump_anchor(&a);
+            }
+            return;
+        }
+        let nav = self.nav.get();
         let this = *self;
         self.spawn(async move {
-            this.flush().await;
-            this.load(path, false, true).await;
+            this.leave().await;
+            if this.nav.get() == nav {
+                this.load(path, false, true).await;
+            }
         });
     }
 
+    /// Before the open note goes: an input method's composition is committed
+    /// into it, then it is saved. What cannot be saved is kept as a draft,
+    /// offered above the note at once.
+    pub async fn leave(&self) {
+        if let Some(s) = self.rich.get().filter(|s| s.composing()) {
+            s.blur();
+            // The commit's change event comes a turn later.
+            timer(Duration::from_millis(50)).await;
+        }
+        self.flush().await;
+        if matches!(
+            self.save_state.get_untracked(),
+            SaveState::Conflict(_) | SaveState::Error(_)
+        ) {
+            let (Some(engine), Some(path)) = (self.engine(), self.open_path()) else {
+                return;
+            };
+            let text = self.current_text();
+            let (p, t) = (path.clone(), text.clone());
+            let kept = with_engine(engine, move |e| e.vault.write_draft(&p, &t)).await;
+            if let Err(e) = kept {
+                self.say(
+                    tf!(
+                        "Không giữ được bản nháp của “{path}”: {e}",
+                        path = path,
+                        e = e
+                    ),
+                    true,
+                );
+            }
+            self.drafts.update(|d| {
+                d.retain(|(p, _)| *p != path);
+                d.push((path, text));
+            });
+        }
+    }
+
     /// `reload`: the same note again (no new tab); `show`: bring the note page up.
+    /// Makes `text`, which the file at `path` holds as `rev`, the open note.
+    fn put(&self, path: &str, text: String, rev: corvi_core::vault::Rev) {
+        let generation = self.generation.with(|g| {
+            *g += 1;
+            *g
+        });
+        self.text.replace(text.clone());
+        self.rich_stale.replace(false);
+        self.rev.replace(Some(rev));
+        batch(|| {
+            self.words.set(counts(&text));
+            self.follow_title(path, &text);
+            self.loaded.set(Some(Loaded {
+                path: path.to_owned(),
+                text,
+                generation,
+            }));
+            self.save_state.set(SaveState::Saved);
+        });
+    }
+
     async fn load(&self, path: String, reload: bool, show: bool) {
         let Some(engine) = self.engine() else { return };
         let p = path.clone();
+        let nav = self.nav.get();
         let doc = with_engine(engine, move |e| e.vault.read(&p)).await;
+        // Another note was asked for while this one was read.
+        if show && self.nav.get() != nav {
+            return;
+        }
+        // Keys typed into the note shown until now.
+        if self.open_path().is_some_and(|o| o != path) {
+            self.flush().await;
+        }
         // The quiet first open (startup) never replaces a note opened meanwhile.
         if !reload && !show && self.loaded.with_untracked(Option::is_some) {
             return;
         }
         match doc {
             Ok(doc) => {
-                let generation = self.generation.with(|g| {
-                    *g += 1;
-                    *g
-                });
-                self.text.replace(doc.text.clone());
-                self.rich_stale.replace(false);
-                self.rev.replace(Some(doc.rev));
-                self.words.set(counts(&doc.text));
                 batch(|| {
-                    self.loaded.set(Some(Loaded {
-                        path: path.clone(),
-                        text: doc.text,
-                        generation,
-                    }));
-                    self.save_state.set(SaveState::Saved);
+                    self.put(&path, doc.text, doc.rev);
                     if show {
                         self.main.set(Main::Note);
                         self.show_editor.set(true);
@@ -939,7 +1259,10 @@ impl Store {
                 }
                 self.refresh_inspector(path).await;
             }
-            Err(e) => self.say(format!("Không đọc được “{path}”: {e}"), true),
+            Err(e) => self.say(
+                tf!("Không đọc được “{path}”: {e}", path = path, e = e),
+                true,
+            ),
         }
     }
 
@@ -1008,7 +1331,7 @@ impl Store {
         let this = *self;
         self.spawn(async move {
             if this.open_path().as_deref() == Some(path.as_str()) {
-                this.flush().await;
+                this.leave().await;
             }
             let mut next = None;
             this.tabs.update(|t| {
@@ -1038,6 +1361,7 @@ impl Store {
         }
         self.text.replace(text.to_owned());
         self.rich_stale.replace(false);
+        self.retitle(|| md::line_title(md::split_frontmatter(text).1));
         self.mark_dirty();
     }
 
@@ -1048,6 +1372,7 @@ impl Store {
             return;
         }
         self.rich_stale.replace(true);
+        self.retitle(|| self.rich.get().and_then(|s| crate::rich::first_line(&s)));
         self.mark_dirty();
     }
 
@@ -1076,13 +1401,26 @@ impl Store {
         })));
     }
 
-    /// Saves now if there is anything to save, and waits for it.
+    /// Saves now if there is anything to save, and waits for it: a save
+    /// under way too, and what was typed during it.
     pub async fn flush(&self) {
-        if let Some(t) = self.save_timer.replace(None) {
-            t.cancel();
-        }
-        if self.save_state.get_untracked() == SaveState::Dirty {
-            self.save_now().await;
+        let mut retried = false;
+        while self.engine().is_some() && self.open_path().is_some() {
+            if let Some(t) = self.save_timer.replace(None) {
+                t.cancel();
+            }
+            if self.saving.get() {
+                timer(Duration::from_millis(10)).await;
+                continue;
+            }
+            match self.save_state.get_untracked() {
+                SaveState::Dirty => self.save_now().await,
+                SaveState::Error(_) if !retried => {
+                    retried = true;
+                    self.save_now().await;
+                }
+                _ => return,
+            }
         }
     }
 
@@ -1133,25 +1471,31 @@ impl Store {
                 } else {
                     self.save_state.set(SaveState::Saved);
                 }
-                let old_title = self
-                    .notes
-                    .with_untracked(|n| n.iter().find(|r| r.path == path).map(|r| r.title.clone()));
-                let new_title = md::parse(
-                    &text,
-                    path.rsplit('/')
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches(".md"),
-                )
-                .title;
-                if old_title.as_deref() != Some(new_title.as_str()) {
-                    self.refresh_lists().await;
+                self.follow_title(&path, &text);
+                let title = md::parse(&text, stem_of(&path)).title;
+                let row = self.notes.with_untracked(|n| {
+                    n.iter()
+                        .position(|r| r.path == path)
+                        .map(|i| (i, n[i].title != title))
+                });
+                match row {
+                    // One row changes in place: a big vault is not listed
+                    // again for each new title.
+                    Some((i, true)) => batch(|| {
+                        self.notes.update(|n| n[i].title = title);
+                        self.index_rev.update(|r| *r += 1);
+                    }),
+                    Some(_) => {}
+                    None => self.refresh_lists().await,
                 }
                 self.refresh_inspector(path).await;
             }
             Err(state) => {
                 if let SaveState::Error(e) = &state {
-                    self.say(format!("Chưa lưu được: {e}. Bản nháp được giữ lại."), true);
+                    self.say(
+                        tf!("Chưa lưu được: {e}. Bản nháp được giữ lại.", e = e),
+                        true,
+                    );
                 }
                 self.save_state.set(state);
             }
@@ -1187,15 +1531,18 @@ impl Store {
                     let (folder, file) = p.rsplit_once('/').unwrap_or(("", &p));
                     let rel = e.vault.unique_path(
                         folder,
-                        &format!("{} (bản của tôi)", file.trim_end_matches(".md")),
+                        &tf!("{a} (bản của tôi)", a = file.trim_end_matches(".md")),
                     );
                     e.vault.save(&rel, &mine, None).map(|_| rel)
                 })
                 .await;
                 match copy {
-                    Ok(rel) => this.say(format!("Bản đang sửa được lưu thành “{rel}”."), false),
+                    Ok(rel) => this.say(
+                        tf!("Bản đang sửa được lưu thành “{rel}”.", rel = rel),
+                        false,
+                    ),
                     Err(e) => {
-                        this.say(format!("Không lưu được bản sao: {e}"), true);
+                        this.say(tf!("Không lưu được bản sao: {e}", e = e), true);
                         return;
                     }
                 }
@@ -1208,7 +1555,7 @@ impl Store {
     /// Close Tab: a pinned tab stays.
     pub fn close_tab(&self, path: &str) {
         if self.pinned.with_untracked(|p| p.iter().any(|x| x == path)) {
-            self.say("Tab đang ghim: bỏ ghim trước khi đóng.", false);
+            self.say(tr("Tab đang ghim: bỏ ghim trước khi đóng."), false);
             return;
         }
         self.close_note(path);
@@ -1232,6 +1579,31 @@ impl Store {
         self.save_pinned();
     }
 
+    /// Puts the tab of `path` at `to` among the tabs; pinned ones stay first.
+    pub fn move_tab(&self, path: &str, to: usize) {
+        let place = |list: &mut Vec<String>, to: usize| {
+            if let Some(from) = list.iter().position(|p| p == path) {
+                let p = list.remove(from);
+                list.insert(to.min(list.len()), p);
+            }
+        };
+        self.tabs.update(|t| place(t, to));
+        if self.pinned.with_untracked(|p| p.iter().any(|p| p == path)) {
+            self.pinned.update(|p| place(p, to));
+            self.save_pinned();
+        }
+        self.order_tabs();
+    }
+
+    /// Moves the open note's tab `by` places.
+    pub fn shift_tab(&self, by: isize) {
+        let Some(p) = self.open_path() else { return };
+        let at = self.tabs.with_untracked(|t| t.iter().position(|x| *x == p));
+        if let Some(to) = at.and_then(|i| i.checked_add_signed(by)) {
+            self.move_tab(&p, to);
+        }
+    }
+
     /// Pinned tabs first, in the order they were pinned; the rest keep theirs.
     fn order_tabs(&self) {
         let pinned = self.pinned.get_untracked();
@@ -1242,11 +1614,11 @@ impl Store {
     }
 
     fn pinned_key(&self) -> String {
-        self.session_key().replace("corvi.tabs.", "corvi.pinned.")
+        self.key("pinned")
     }
 
     fn folds_key(&self) -> String {
-        self.session_key().replace("corvi.tabs.", "corvi.folds.")
+        self.key("folds")
     }
 
     /// The folded headings of the note `path` (their `rich::heading_key`s),
@@ -1331,11 +1703,7 @@ impl Store {
     }
 
     fn home_key(&self) -> String {
-        let root = self.vault_root.get_untracked().unwrap_or_default();
-        format!(
-            "corvi.home.{:016x}",
-            corvi_core::text::fnv64(root.to_string_lossy().as_bytes())
-        )
+        self.key("home")
     }
 
     /// The vault's home page, if it is still there.
@@ -1356,30 +1724,87 @@ impl Store {
         }
     }
 
-    fn session_key(&self) -> String {
+    /// The storage key of `what` for the open vault.
+    fn key(&self, what: &str) -> String {
         let root = self.vault_root.get_untracked().unwrap_or_default();
         format!(
-            "corvi.tabs.{:016x}",
+            "corvi.{what}.{:016x}",
             corvi_core::text::fnv64(root.to_string_lossy().as_bytes())
         )
     }
 
-    /// Keeps the open tabs (the open note last) for the next run.
-    pub fn save_session(&self) {
-        let mut tabs = self.tabs.get_untracked();
-        if let Some(p) = self.open_path() {
-            tabs.retain(|t| *t != p);
-            tabs.push(p);
+    fn session_key(&self) -> String {
+        self.key("session")
+    }
+
+    /// Where the caret and the scroll of a note were left.
+    pub fn spot(&self, path: &str) -> Spot {
+        self.spots
+            .with(|s| s.get(path).copied())
+            .unwrap_or_default()
+    }
+
+    /// The caret or the scroll of a note moved.
+    pub fn set_spot(&self, path: &str, f: impl FnOnce(&mut Spot)) {
+        self.spots.with(|s| match s.get_mut(path) {
+            Some(spot) => f(spot),
+            None => f(s.entry(path.to_owned()).or_default()),
+        });
+        self.session_changed();
+    }
+
+    /// Keeps the session soon: at most twice a second, whatever moves.
+    pub fn session_changed(&self) {
+        if !self.restored.get() || self.session_due.replace(true) {
+            return;
         }
+        let this = *self;
+        self.spawn(async move {
+            timer(Duration::from_millis(500)).await;
+            this.session_due.replace(false);
+            this.save_session();
+        });
+    }
+
+    /// Keeps the tabs, the panes and the carets for the next run.
+    pub fn save_session(&self) {
+        if !self.restored.get() {
+            return;
+        }
+        let tabs = self.tabs.get_untracked();
+        // Only what may be opened again soon keeps its caret.
+        self.spots.with(|s| {
+            s.retain(|p, _| tabs.contains(p) || self.recent.with_untracked(|r| r.contains(p)))
+        });
+        let session = Session {
+            tabs,
+            open: self.open_path(),
+            view: match self.main.get_untracked() {
+                Main::View(f) => Some(f),
+                _ => None,
+            },
+            side: self.side.get_untracked(),
+            side_below: self.side_below.get_untracked(),
+            sidebar: self.sidebar_open.get_untracked(),
+            inspector: self.inspector_open.get_untracked(),
+            source: self.source.get_untracked(),
+            collapsed: self.collapsed.get_untracked(),
+            spots: self.spots.get(),
+        };
         let _ = nsh_core::storage::Storage::set_item(
             &self.session_key(),
-            serde_json::to_string(&tabs).unwrap_or_default(),
+            serde_json::to_string(&session).unwrap_or_default(),
         );
     }
 
     pub fn set_settings(&self, f: impl FnOnce(&mut Settings)) {
-        self.settings.update(f);
-        let s = self.settings.get_untracked();
+        let mut s = self.settings.get_untracked();
+        f(&mut s);
+        crate::lang::set(&s.language);
+        // Every window shows them.
+        for store in crate::commands::open_stores(*self) {
+            store.settings.set(s.clone());
+        }
         let _ = nsh_core::storage::Storage::set_item(
             SETTINGS,
             serde_json::to_string(&s).unwrap_or_default(),
@@ -1444,9 +1869,9 @@ impl Store {
                 if !self.favorites.with_untracked(|f| f.contains(&item)) {
                     self.toggle_bookmark(item);
                 }
-                self.say("Đã đánh dấu khối này.", false);
+                self.say(tr("Đã đánh dấu khối này."), false);
             }
-            None => self.say("Đặt con trỏ vào một đoạn có chữ để đánh dấu.", false),
+            None => self.say(tr("Đặt con trỏ vào một đoạn có chữ để đánh dấu."), false),
         }
     }
 
@@ -1457,12 +1882,15 @@ impl Store {
             .and_then(|p| p.rsplit_once('/').map(|(f, _)| format!("{f}/")))
         {
             Some(folder) => self.toggle_bookmark(folder),
-            None => self.say("Note này nằm ở gốc kho, không trong thư mục nào.", false),
+            None => self.say(
+                tr("Note này nằm ở gốc kho, không trong thư mục nào."),
+                false,
+            ),
         }
     }
 
     /// Opens a favorite: a note, `note#heading`, `note#^block`, `folder/`
-    /// (shown in the tree, its parents opened), or `?query` (the search page).
+    /// (shown in the tree, its parents opened), or `?query` (the search popup).
     pub fn open_bookmark(&self, item: String) {
         if let Some(folder) = item.strip_suffix('/') {
             let parts: Vec<&str> = folder.split('/').collect();
@@ -1477,7 +1905,7 @@ impl Store {
         }
         if let Some(q) = item.strip_prefix('?') {
             self.search_query.set(q.to_owned());
-            self.main.set(Main::Search);
+            self.overlay.set(Overlay::Search);
         } else if let Some((path, anchor)) = item.split_once('#') {
             if self.open_path().as_deref() == Some(path) {
                 self.main.set(Main::Note);
@@ -1494,9 +1922,6 @@ impl Store {
     /// Stars or unstars a favorite (kept in `.notes/favorites.json`): a
     /// note's path, `path#heading`, or `?query`.
     pub fn toggle_bookmark(&self, path: String) {
-        let Some(engine) = self.engine() else {
-            return;
-        };
         self.favorites
             .update(|f| match f.iter().position(|p| *p == path) {
                 Some(i) => {
@@ -1504,6 +1929,13 @@ impl Store {
                 }
                 None => f.push(path),
             });
+        self.save_favorites();
+    }
+
+    fn save_favorites(&self) {
+        let Some(engine) = self.engine() else {
+            return;
+        };
         let favs = self.favorites.get_untracked();
         let this = *self;
         self.spawn(async move {
@@ -1518,7 +1950,7 @@ impl Store {
             })
             .await;
             if let Err(e) = r {
-                this.say(format!("Không lưu được danh sách yêu thích: {e}"), true);
+                this.say(tf!("Không lưu được danh sách yêu thích: {e}", e = e), true);
             }
         });
     }
@@ -1527,8 +1959,9 @@ impl Store {
     pub fn close_vault(&self) {
         let this = *self;
         self.spawn(async move {
-            this.flush().await;
+            this.leave().await;
             this.save_session();
+            this.restored.replace(false);
             this.engine.replace(None);
             let _ = nsh_core::storage::Storage::remove_item(LAST_VAULT);
             batch(|| {
@@ -1538,7 +1971,9 @@ impl Store {
                 this.tabs.set(Vec::new());
                 this.pinned.set(Vec::new());
                 this.notes.set(Vec::new());
+                this.folders.set(Vec::new());
                 this.favorites.set(Vec::new());
+                this.side.set(None);
                 this.overlay.set(Overlay::None);
             });
             this.back.replace(Vec::new());
@@ -1560,7 +1995,7 @@ impl Store {
                 let (folder, file) = path.rsplit_once('/').unwrap_or(("", &path));
                 let rel = e.vault.unique_path(
                     folder,
-                    &format!("{} (bản sao)", file.trim_end_matches(".md")),
+                    &tf!("{a} (bản sao)", a = file.trim_end_matches(".md")),
                 );
                 let note = md::parse(&text, "");
                 let text = if note.frontmatter.fields.iter().any(|(k, _)| k == "note_id") {
@@ -1579,7 +2014,7 @@ impl Store {
                     this.reindex().await;
                     this.open(rel);
                 }
-                Err(e) => this.say(format!("Không nhân bản được: {e}"), true),
+                Err(e) => this.say(tf!("Không nhân bản được: {e}", e = e), true),
             }
         });
     }
@@ -1591,10 +2026,7 @@ impl Store {
             let (Some(engine), Some(path)) = (this.engine(), this.open_path()) else {
                 return;
             };
-            let title = this
-                .notes
-                .with_untracked(|n| n.iter().find(|r| r.path == path).map(|r| r.title.clone()))
-                .unwrap_or_default();
+            let title = this.title_of(&path).unwrap_or_default();
             let filled = with_engine(engine, move |e| {
                 e.vault.template(&name).map(|t| {
                     corvi_core::vault::fill_template(
@@ -1607,7 +2039,7 @@ impl Store {
             .await;
             match filled {
                 Some(t) if this.insert_at_caret(&t) => {}
-                _ => this.say("Không chèn được mẫu.", true),
+                _ => this.say(tr("Không chèn được mẫu."), true),
             }
         });
     }
@@ -1621,7 +2053,7 @@ impl Store {
                 return;
             };
             if this.read_only.get_untracked() {
-                this.say("Kho đang ở chế độ chỉ đọc.", true);
+                this.say(tr("Kho đang ở chế độ chỉ đọc."), true);
                 return;
             }
             let depth = path.matches('/').count();
@@ -1639,7 +2071,7 @@ impl Store {
                             }
                             f.file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
-                                .ok_or("tệp không có tên")?
+                                .ok_or(tr("tệp không có tên"))?
                         }
                         Incoming::Bytes { name, .. } => name.clone(),
                     };
@@ -1696,7 +2128,7 @@ impl Store {
                         this.load(p, true, false).await;
                     }
                 }
-                Err(e) => this.say(format!("Không chèn được tệp: {e}"), true),
+                Err(e) => this.say(tf!("Không chèn được tệp: {e}", e = e), true),
             }
         });
     }
@@ -1772,13 +2204,14 @@ impl Store {
                         .unwrap_or("png")
                         .replace("jpeg", "jpg")
                         .replace("svg+xml", "svg");
-                    let name = format!(
-                        "Ảnh dán {}.{ext}",
-                        chrono::Local::now().format("%Y-%m-%d %H%M%S")
+                    let name = tf!(
+                        "Ảnh dán {a}.{ext}",
+                        a = chrono::Local::now().format("%Y-%m-%d %H%M%S"),
+                        ext = ext
                     );
                     this.attach(vec![Incoming::Bytes { name, data }]);
                 }
-                None => this.say("Clipboard không có ảnh hay tệp.", false),
+                None => this.say(tr("Clipboard không có ảnh hay tệp."), false),
             }
         });
     }
@@ -1806,31 +2239,20 @@ impl Store {
             let report = match this.engine() {
                 Some(engine) => {
                     with_engine(engine, move |e| {
-                        format!(
-                            "Corvi {}\nOS: {} {}\nKho: {}\nChỉ đọc: {}\nSố tệp: {}\nSố note trong chỉ mục: {}\nSố liên kết: {}\nSố việc: {}\n",
-                            env!("CARGO_PKG_VERSION"),
-                            std::env::consts::OS,
-                            std::env::consts::ARCH,
-                            root.map(|r| r.display().to_string()).unwrap_or_default(),
-                            e.vault.read_only(),
-                            e.vault.list().len(),
-                            e.index.count().unwrap_or(0),
-                            e.index.link_count().unwrap_or(0),
-                            e.index.task_count().unwrap_or(0),
-                        )
+                        tf!("Corvi {a}\nOS: {b} {c}\nKho: {d}\nChỉ đọc: {e}\nSố tệp: {f}\nSố note trong chỉ mục: {g}\nSố liên kết: {h}\nSố việc: {i}\n", a = env!("CARGO_PKG_VERSION"), b = std::env::consts::OS, c = std::env::consts::ARCH, d = root.map(|r| r.display().to_string()).unwrap_or_default(), e = e.vault.read_only(), f = e.vault.list().len(), g = e.index.count().unwrap_or(0), h = e.index.link_count().unwrap_or(0), i = e.index.task_count().unwrap_or(0))
                     })
                     .await
                 }
-                None => format!("Corvi {}\nChưa mở kho\n", env!("CARGO_PKG_VERSION")),
+                None => tf!("Corvi {a}\nChưa mở kho\n", a = env!("CARGO_PKG_VERSION")),
             };
-            let text = format!("{report}\nLỗi gần đây:\n{}\n", errors.join("\n"));
+            let text = tf!("{report}\nLỗi gần đây:\n{a}\n", report = report, a = errors.join("\n"));
             let file = cache_dir_for_index().unwrap_or_default().join("corvi-diagnostics.txt");
             match corvi_core::vault::write_atomic(&file, text.as_bytes()) {
                 Ok(()) => {
-                    this.say(format!("Đã ghi báo cáo chẩn đoán: {}", file.display()), false);
+                    this.say(tf!("Đã ghi báo cáo chẩn đoán: {a}", a = file.display()), false);
                     let _ = reveal_path(file).await;
                 }
-                Err(e) => this.say(format!("Không ghi được báo cáo: {e}"), true),
+                Err(e) => this.say(tf!("Không ghi được báo cáo: {e}", e = e), true),
             }
         });
     }
@@ -1862,36 +2284,66 @@ impl Store {
                     this.reindex().await;
                     this.open(rel);
                 }
-                Err(e) => this.say(format!("Không tạo được note: {e}"), true),
+                Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
             }
         });
     }
 
-    pub fn open_today(&self) {
+    /// Makes an empty note in `folder` ("" is the vault's root) and opens it
+    /// to be written in: no name asked, its first line becomes its title.
+    pub fn new_note(&self, folder: String) {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            let today = chrono::Local::now().date_naive();
-            match with_engine(engine, move |e| e.vault.daily(today)).await {
+            let f = folder.clone();
+            let made = with_engine(engine, move |e| {
+                let rel = e.vault.create_untitled(&f)?;
+                let _ = e.index.update(&e.vault, &rel);
+                Ok::<_, SaveError>(rel)
+            })
+            .await;
+            match made {
                 Ok(rel) => {
-                    this.reindex().await;
+                    batch(|| {
+                        this.notes.update(|n| {
+                            n.retain(|r| r.path != rel);
+                            n.push(NoteRow {
+                                path: rel.clone(),
+                                title: md::UNTITLED.into(),
+                                icon: None,
+                            })
+                        });
+                        this.unfold(&folder);
+                        this.reading.set(false);
+                        this.finding.set(false);
+                    });
                     this.open(rel);
                 }
-                Err(e) => this.say(format!("Không tạo được note hôm nay: {e}"), true),
+                Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
             }
         });
     }
 
-    pub fn capture(&self, body: String) {
+    /// Opens `folder` and the folders around it in the tree.
+    fn unfold(&self, folder: &str) {
+        let shut = |p: &String| folder == p || folder.starts_with(&format!("{p}/"));
+        if self.collapsed.with_untracked(|c| c.iter().any(shut)) {
+            self.collapsed.update(|c| c.retain(|p| !shut(p)));
+        }
+    }
+
+    /// Makes the folder `name` (or `a/b`) inside `parent` ("" is the root).
+    pub fn create_folder(&self, parent: String, name: String) {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            match with_engine(engine, move |e| e.vault.capture(&body)).await {
+            let rel = format!("{parent}/{name}");
+            match with_engine(engine, move |e| e.vault.create_folder(&rel)).await {
                 Ok(rel) => {
-                    this.say(format!("Đã lưu vào Inbox: {rel}"), false);
-                    this.reindex().await;
+                    this.unfold(&rel);
+                    this.refresh_lists().await;
                 }
-                Err(e) => this.say(format!("Chưa ghi được: {e}"), true),
+                Err(e) => this.say(tf!("Không tạo được thư mục: {e}", e = e), true),
             }
         });
     }
@@ -1906,11 +2358,11 @@ impl Store {
             let p = path.clone();
             match with_engine(engine, move |e| e.vault.trash(&p)).await {
                 Ok(_) => {
-                    this.say(format!("Đã chuyển “{path}” vào thùng rác."), false);
+                    this.say(tf!("Đã chuyển “{path}” vào thùng rác.", path = path), false);
                     this.close_note(&path);
                     this.reindex().await;
                 }
-                Err(e) => this.say(format!("Không xóa được: {e}"), true),
+                Err(e) => this.say(tf!("Không xóa được: {e}", e = e), true),
             }
         });
     }
@@ -1928,11 +2380,11 @@ impl Store {
             let Some(engine) = this.engine() else { return };
             match with_engine(engine, move |e| e.vault.restore(&entry)).await {
                 Ok(rel) => {
-                    this.say(format!("Đã khôi phục “{rel}”."), false);
+                    this.say(tf!("Đã khôi phục “{rel}”.", rel = rel), false);
                     this.reindex().await;
                     this.open(rel);
                 }
-                Err(e) => this.say(format!("Không khôi phục được: {e}"), true),
+                Err(e) => this.say(tf!("Không khôi phục được: {e}", e = e), true),
             }
         });
     }
@@ -1971,17 +2423,20 @@ impl Store {
             {
                 Ok(_) => {
                     this.say(
-                        "Đã khôi phục phiên bản cũ (bản hiện tại vẫn nằm trong lịch sử).",
+                        tr("Đã khôi phục phiên bản cũ (bản hiện tại vẫn nằm trong lịch sử)."),
                         false,
                     );
                     this.load(path, true, false).await;
                 }
-                Err(e) => this.say(format!("Không khôi phục được: {e}"), true),
+                Err(e) => this.say(tf!("Không khôi phục được: {e}", e = e), true),
             }
         });
     }
 
-    /// Renames the open note and rewrites the links that pointed at it.
+    /// Renames the open note and rewrites the links that pointed at it. A
+    /// new name (not only a new folder) is also written as `title:`: from
+    /// then on nothing typed in the note changes what it is called.
+    /// `/Tên` moves it to the vault's root.
     pub fn rename_open(&self, new_name: String) {
         let this = *self;
         self.spawn(async move {
@@ -1989,8 +2444,16 @@ impl Store {
                 return;
             };
             this.flush().await;
+            if this.save_state.get_untracked() != SaveState::Saved {
+                this.say(tr("Note chưa lưu được: xử lý xong rồi hãy đổi tên."), true);
+                return;
+            }
+            // What is typed while the file moves is kept for its new place:
+            // no save goes to the old one meanwhile.
+            this.saving.replace(true);
             let from = path.clone();
-            let result = with_engine(engine, move |e| -> Result<(String, usize), String> {
+            let shared = engine.clone();
+            let result = with_engine(engine, move |e| -> Result<(String, usize, bool), String> {
                 // "Tên" keeps the folder; "Thư mục/Tên" moves the note there.
                 let to = match new_name.rsplit_once('/') {
                     Some((dir, name)) => {
@@ -2017,7 +2480,7 @@ impl Store {
                     }
                 };
                 if to == from {
-                    return Ok((to, 0));
+                    return Ok((to, 0, true));
                 }
                 let plan = e
                     .index
@@ -2032,35 +2495,106 @@ impl Store {
                         .map_err(|e| e.to_string())?;
                     changed += 1;
                 }
+                let mut titled = true;
+                let name = new_name.rsplit('/').next().unwrap_or("").trim();
+                if name != stem_of(&from) {
+                    titled = e.vault.read(&to).is_ok_and(|doc| {
+                        md::set_field(&doc.text, "title", &md::Value::Text(name.to_owned()))
+                            .is_ok_and(|t| e.vault.save(&to, &t, Some(doc.rev)).is_ok())
+                    });
+                }
                 let _ = e.index.sync(&e.vault, |_, _| {});
-                Ok((to, changed))
+                Ok((to, changed, titled))
             })
             .await;
+            let moved_to = result.as_ref().ok().map(|r| r.0.clone());
+            let doc = match moved_to {
+                Some(to) => with_engine(shared, move |e| e.vault.read(&to)).await.ok(),
+                None => None,
+            };
+            this.saving.replace(false);
             match result {
-                Ok((to, changed)) => {
-                    this.tabs.update(|t| {
-                        t.iter_mut()
-                            .filter(|p| **p == path)
-                            .for_each(|p| *p = to.clone())
-                    });
-                    if this.pinned.with_untracked(|p| p.contains(&path)) {
-                        this.pinned.update(|t| {
-                            t.iter_mut()
-                                .filter(|p| **p == path)
-                                .for_each(|p| *p = to.clone())
+                Ok((to, changed, titled)) => {
+                    if let Some(doc) = doc.filter(|_| this.open_path().as_ref() == Some(&path)) {
+                        // The file's frontmatter, the body as typed until now.
+                        let now = this.current_text();
+                        let text = md::split_frontmatter(&doc.text).0.to_owned()
+                            + md::split_frontmatter(&now).1;
+                        let typed = text != doc.text;
+                        batch(|| {
+                            this.moved(&path, &to);
+                            this.put(&to, text, doc.rev);
+                            if typed {
+                                this.mark_dirty();
+                            }
                         });
-                        this.save_pinned();
+                    } else if to != path {
+                        this.moved(&path, &to);
                     }
-                    this.say(
-                        format!("Đã đổi tên, cập nhật liên kết trong {changed} note."),
-                        false,
-                    );
+                    if titled {
+                        this.say(
+                            tf!("Đã đổi tên, cập nhật liên kết trong {changed} note.", changed = changed),
+                            false,
+                        );
+                    } else {
+                        this.say(
+                            tr("Đã đổi tên tệp, nhưng không ghi được “title” vào phần YAML đang lỗi của note."),
+                            true,
+                        );
+                    }
                     this.refresh_lists().await;
-                    this.load(to, true, false).await;
+                    this.refresh_inspector(to).await;
                 }
-                Err(e) => this.say(format!("Không đổi tên được: {e}"), true),
+                Err(e) => {
+                    this.say(tf!("Không đổi tên được: {e}", e = e), true);
+                    // A save held back meanwhile goes now.
+                    this.flush().await;
+                }
             }
         });
+    }
+
+    /// The note at `from` is now at `to`: everything that names it follows.
+    fn moved(&self, from: &str, to: &str) {
+        let fix = |p: &mut String| {
+            if p == from {
+                *p = to.to_owned();
+            } else if let Some(anchor) = p.strip_prefix(from).filter(|a| a.starts_with('#')) {
+                *p = format!("{to}{anchor}");
+            }
+        };
+        batch(|| {
+            self.tabs.update(|t| t.iter_mut().for_each(fix));
+            self.recent.update(|t| t.iter_mut().for_each(fix));
+            self.side.update(|s| s.iter_mut().for_each(fix));
+        });
+        if self.pinned.with_untracked(|p| p.iter().any(|p| p == from)) {
+            self.pinned.update(|t| t.iter_mut().for_each(fix));
+            self.save_pinned();
+        }
+        for places in [self.back, self.forward] {
+            places.with(|b| b.iter_mut().filter_map(|(_, p)| p.as_mut()).for_each(fix));
+        }
+        self.closed.with(|c| c.iter_mut().for_each(fix));
+        self.spots.with(|s| {
+            if let Some(spot) = s.remove(from) {
+                s.insert(to.to_owned(), spot);
+            }
+        });
+        let folds = self.fold_keys(from);
+        if !folds.is_empty() {
+            self.set_fold_keys(from, Vec::new());
+            self.set_fold_keys(to, folds);
+        }
+        if nsh_core::storage::Storage::get_item(&self.home_key()).as_deref() == Some(from) {
+            self.set_home(Some(to.to_owned()));
+        }
+        let mut favs = self.favorites.get_untracked();
+        favs.iter_mut().for_each(fix);
+        if self.favorites.with_untracked(|f| *f != favs) {
+            self.favorites.set(favs);
+            self.save_favorites();
+        }
     }
 
     /// Follows a `[[link]]` from the open note; a missing target is created.
@@ -2097,9 +2631,10 @@ impl Store {
                     this.open(p)
                 }
                 Resolved::Ambiguous(ps) => this.say(
-                    format!(
-                        "“{target}” trùng tên: {}. Hãy ghi rõ đường dẫn.",
-                        ps.join(", ")
+                    tf!(
+                        "“{target}” trùng tên: {a}. Hãy ghi rõ đường dẫn.",
+                        target = target,
+                        a = ps.join(", ")
                     ),
                     true,
                 ),
@@ -2118,7 +2653,7 @@ impl Store {
                     if let Some(q) = t.strip_prefix("query:") {
                         let hits = e.index.search(&e.vault, q, 50).ok()?;
                         if hits.is_empty() {
-                            return Some("Không có note nào khớp.".into());
+                            return Some(tr("Không có note nào khớp.").into());
                         }
                         return Some(
                             hits.iter()
@@ -2141,7 +2676,9 @@ impl Store {
                                     == corvi_core::text::fold(name.trim())
                             })?;
                         let rows = views::records(&e.index, &def).ok()?;
-                        return Some(views::as_markdown(&def, &rows, 50));
+                        return Some(views::as_markdown(&def, &rows, 50, tr("Tên"), &|n| {
+                            tf!("… và {n} note nữa.", n = n)
+                        }));
                     }
                     match e.index.resolve(&from, t) {
                         Ok(Resolved::One(p)) if p.ends_with(".md") => {
@@ -2185,10 +2722,13 @@ impl Store {
                         p.to_string_lossy().replace('%', "%25").replace(' ', "%20")
                     );
                     if !nsh_core::prelude::open_url(url).await {
-                        this.say(format!("Không mở được “{target}”."), true);
+                        this.say(tf!("Không mở được “{target}”.", target = target), true);
                     }
                 }
-                None => this.say(format!("Không thấy tệp “{target}” trong kho."), true),
+                None => this.say(
+                    tf!("Không thấy tệp “{target}” trong kho.", target = target),
+                    true,
+                ),
             }
         });
     }
@@ -2197,7 +2737,10 @@ impl Store {
     pub fn jump_anchor(&self, anchor: &str) {
         let text = self.current_text();
         let Some(line) = md::anchor_line(&text, anchor) else {
-            self.say(format!("Không thấy “#{anchor}” trong note này."), false);
+            self.say(
+                tf!("Không thấy “#{anchor}” trong note này.", anchor = anchor),
+                false,
+            );
             return;
         };
         if let Some(s) = self.rich.get() {
@@ -2280,7 +2823,7 @@ impl Store {
             let current = self.current_text();
             let new = match &edit {
                 FileEdit::Toggle(line) => md::toggle_task(&current, *line)
-                    .ok_or_else(|| "không có checkbox ở dòng đó".to_owned()),
+                    .ok_or_else(|| tr("không có checkbox ở dòng đó").to_owned()),
                 FileEdit::Set(k, v) => md::set_field(&current, k, v),
                 FileEdit::Remove(k) => md::remove_field(&current, k),
             };
@@ -2290,7 +2833,10 @@ impl Store {
                     true
                 }
                 Err(e) => {
-                    self.say(format!("Không sửa được “{path}”: {e}"), true);
+                    self.say(
+                        tf!("Không sửa được “{path}”: {e}", path = path, e = e),
+                        true,
+                    );
                     false
                 }
             };
@@ -2310,7 +2856,10 @@ impl Store {
         match r {
             Ok(_) => true,
             Err(e) => {
-                self.say(format!("Không sửa được “{path}”: {e}"), true);
+                self.say(
+                    tf!("Không sửa được “{path}”: {e}", path = path, e = e),
+                    true,
+                );
                 false
             }
         }
@@ -2337,7 +2886,7 @@ impl Store {
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
             if let Err(e) = with_engine(engine, move |e| views::save(&e.vault, &file, &def)).await {
-                this.say(format!("Không lưu được view: {e}"), true);
+                this.say(tf!("Không lưu được view: {e}", e = e), true);
             }
             this.refresh_lists().await;
         });
@@ -2350,23 +2899,23 @@ impl Store {
             this.flush().await;
             match with_engine(engine, move |e| e.vault.backup(&dest)).await {
                 Ok(r) if r.mismatched.is_empty() => this.say(
-                    format!(
-                        "Đã sao lưu {} tệp ({} KB) và kiểm tra lại: {}",
-                        r.files,
-                        r.bytes / 1024,
-                        r.dir.display()
+                    tf!(
+                        "Đã sao lưu {a} tệp ({b} KB) và kiểm tra lại: {c}",
+                        a = r.files,
+                        b = r.bytes / 1024,
+                        c = r.dir.display()
                     ),
                     false,
                 ),
                 Ok(r) => this.say(
-                    format!(
-                        "Sao lưu có {} tệp không khớp: {:?}",
-                        r.mismatched.len(),
-                        r.mismatched
+                    tf!(
+                        "Sao lưu có {n} tệp không khớp: {files}",
+                        n = r.mismatched.len(),
+                        files = r.mismatched.join(", ")
                     ),
                     true,
                 ),
-                Err(e) => this.say(format!("Sao lưu thất bại: {e}"), true),
+                Err(e) => this.say(tf!("Sao lưu thất bại: {e}", e = e), true),
             }
         });
     }
@@ -2378,20 +2927,15 @@ impl Store {
             let Some(engine) = this.engine() else { return };
             this.flush().await;
             match with_engine(engine, move |e| corvi_core::vault::compare(e.vault.root(), &copy)).await {
-                Ok(r) if r.matches() => this.say(format!("Khớp hoàn toàn: {} tệp ({} note, {} tệp khác).", r.same, r.notes, r.assets), false),
+                Ok(r) if r.matches() => this.say(tf!("Khớp hoàn toàn: {a} tệp ({b} note, {c} tệp khác).", a = r.same, b = r.notes, c = r.assets), false),
                 Ok(r) => {
                     let first = r.only_in_source.iter().chain(&r.only_in_copy).chain(&r.changed).take(3).cloned().collect::<Vec<_>>().join(", ");
                     this.say(
-                        format!(
-                            "Khác biệt: {} chỉ có trong kho, {} chỉ có ở bản sao, {} khác nội dung ({first}…). Chi tiết: corvi compare.",
-                            r.only_in_source.len(),
-                            r.only_in_copy.len(),
-                            r.changed.len()
-                        ),
+                        tf!("Khác biệt: {a} chỉ có trong kho, {b} chỉ có ở bản sao, {c} khác nội dung ({first}…). Chi tiết: corvi compare.", a = r.only_in_source.len(), b = r.only_in_copy.len(), c = r.changed.len(), first = first),
                         true,
                     )
                 }
-                Err(e) => this.say(format!("Không đối chiếu được: {e}"), true),
+                Err(e) => this.say(tf!("Không đối chiếu được: {e}", e = e), true),
             }
         });
     }
@@ -2438,7 +2982,7 @@ impl Store {
             .expect("sample task");
             match r {
                 Ok(()) => this.open_vault(root),
-                Err(e) => this.say(format!("Không tạo được kho mẫu: {e}"), true),
+                Err(e) => this.say(tf!("Không tạo được kho mẫu: {e}", e = e), true),
             }
         });
     }

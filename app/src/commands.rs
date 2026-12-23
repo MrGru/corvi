@@ -1,6 +1,7 @@
 //! Every command once: the application menu, the command palette, the
 //! shortcuts and the buttons all run these by id.
 
+use crate::lang::tr;
 use nsh_core::{
     element::desktop::{MenuItem, set_application_menu},
     file_dialog::OpenDialog,
@@ -13,6 +14,26 @@ thread_local! {
     /// The store of the window last focused: the menu bar's commands and
     /// shortcuts act on its vault, never on another window's.
     static ACTIVE: std::cell::Cell<Option<Store>> = const { std::cell::Cell::new(None) };
+    /// The stores of the windows open now, by window.
+    static OPEN: std::cell::RefCell<Vec<(u64, Store)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Counts the window around the caller among those to save before quitting.
+pub fn register(store: Store) {
+    let id = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let id = o.last().map_or(0, |(i, _)| i + 1);
+        o.push((id, store));
+        id
+    });
+    cleanup(move || OPEN.with(|o| o.borrow_mut().retain(|(i, _)| *i != id)));
+}
+
+/// `main` and the stores of the other windows.
+pub fn open_stores(main: Store) -> Vec<Store> {
+    let mut all = vec![main];
+    OPEN.with(|o| all.extend(o.borrow().iter().map(|(_, s)| *s)));
+    all
 }
 
 /// Makes `store` the one the menu bar acts on.
@@ -52,6 +73,7 @@ const fn cmd(
 pub const ALL: &[Cmd] = &[
     cmd("new-note", "Note mới", "Ghi chú", Some("mod+n"), false),
     cmd("new-subpage", "Tạo trang con", "Ghi chú", None, true),
+    cmd("new-folder", "Thư mục mới…", "Ghi chú", None, false),
     cmd(
         "bookmark-block",
         "Đánh dấu khối ở con trỏ",
@@ -80,22 +102,9 @@ pub const ALL: &[Cmd] = &[
         None,
         true,
     ),
-    cmd(
-        "today",
-        "Mở note hôm nay",
-        "Ghi chú",
-        Some("mod+shift+d"),
-        false,
-    ),
-    cmd(
-        "capture",
-        "Ghi nhanh vào Inbox",
-        "Ghi chú",
-        Some("mod+shift+i"),
-        false,
-    ),
     cmd("save", "Lưu ngay", "Ghi chú", Some("mod+s"), true),
     cmd("rename", "Đổi tên note…", "Ghi chú", None, true),
+    cmd("move", "Chuyển note vào thư mục…", "Ghi chú", None, true),
     cmd("history", "Lịch sử phiên bản…", "Ghi chú", None, true),
     cmd(
         "trash-note",
@@ -106,6 +115,8 @@ pub const ALL: &[Cmd] = &[
     ),
     cmd("close-tab", "Đóng tab", "Ghi chú", Some("mod+w"), true),
     cmd("pin-tab", "Ghim / bỏ ghim tab", "Ghi chú", None, true),
+    cmd("tab-left", "Chuyển tab sang trái", "Ghi chú", None, true),
+    cmd("tab-right", "Chuyển tab sang phải", "Ghi chú", None, true),
     cmd(
         "reopen-tab",
         "Mở lại tab vừa đóng",
@@ -224,7 +235,7 @@ pub const ALL: &[Cmd] = &[
     ),
     cmd(
         "toggle-inspector",
-        "Ẩn/hiện bảng thông tin",
+        "Chi tiết & thuộc tính",
         "Hiển thị",
         Some("mod+shift+b"),
         false,
@@ -283,32 +294,24 @@ pub const ALL: &[Cmd] = &[
 pub fn run(store: Store, id: &str) {
     store.overlay.set(Overlay::None);
     match id {
-        "new-note" => {
-            let folder = store
-                .open_path()
-                .and_then(|p| p.rsplit_once('/').map(|(f, _)| f.to_owned()))
-                .unwrap_or_default();
-            let n = chrono::Local::now()
-                .format("Note %Y-%m-%d %H%M%S")
-                .to_string();
-            store.create_note(folder, n);
-        }
+        "new-note" => store.new_note(String::new()),
         "new-subpage" => {
             // Subpages of `X.md` live in the folder `X/` beside it.
             if let Some(stem) = store
                 .open_path()
                 .and_then(|p| p.strip_suffix(".md").map(str::to_owned))
             {
-                let n = chrono::Local::now()
-                    .format("Trang %Y-%m-%d %H%M%S")
-                    .to_string();
-                store.create_note(stem, n);
+                store.new_note(stem);
             }
+        }
+        "new-folder" => {
+            store.folder_in.set(String::new());
+            store.overlay.set(Overlay::NewFolder);
         }
         "home" => match store.home() {
             Some(p) => store.open(p),
             None => store.say(
-                "Chưa đặt trang chủ. Mở một note rồi chọn “Đặt note này làm trang chủ”.",
+                tr("Chưa đặt trang chủ. Mở một note rồi chọn “Đặt note này làm trang chủ”."),
                 false,
             ),
         },
@@ -316,14 +319,15 @@ pub fn run(store: Store, id: &str) {
         "bookmark-folder" => store.bookmark_folder(),
         "set-home" => {
             store.set_home(store.open_path());
-            store.say("Đã đặt làm trang chủ của kho.", false);
+            store.say(tr("Đã đặt làm trang chủ của kho."), false);
         }
-        "today" => store.open_today(),
-        "capture" => store.overlay.set(Overlay::Capture),
         "save" => {
             store.spawn(async move { store.flush().await });
         }
         "rename" => store.overlay.set(Overlay::Rename),
+        "move" => store.overlay.set(Overlay::Move),
+        "tab-left" => store.shift_tab(-1),
+        "tab-right" => store.shift_tab(1),
         "history" => store.overlay.set(Overlay::History),
         "trash-note" => store.trash_open(),
         "close-tab" => {
@@ -375,7 +379,7 @@ pub fn run(store: Store, id: &str) {
                 match pick_paths(
                     OpenDialog::files()
                         .multiple(true)
-                        .title("Chọn tệp để đính kèm"),
+                        .title(tr("Chọn tệp để đính kèm")),
                 )
                 .await
                 {
@@ -386,7 +390,7 @@ pub fn run(store: Store, id: &str) {
                             .collect(),
                     ),
                     Ok(None) => {}
-                    Err(e) => store.say(format!("Không mở được hộp chọn tệp: {e}"), true),
+                    Err(e) => store.say(tf!("Không mở được hộp chọn tệp: {e}", e = e), true),
                 }
             });
         }
@@ -395,6 +399,7 @@ pub fn run(store: Store, id: &str) {
         "find" => {
             store.reading.set(false);
             store.finding.set(true);
+            store.find_rev.update(|r| *r += 1);
         }
         "reading" => store.reading.update(|r| *r = !*r),
         "source" => {
@@ -409,26 +414,29 @@ pub fn run(store: Store, id: &str) {
         "diagnostics" => store.diagnostics(),
         "switcher" => store.overlay.set(Overlay::Switcher),
         "palette" => store.overlay.set(Overlay::Palette),
-        "search" => store.main.set(Main::Search),
-        "tasks" => store.main.set(Main::Tasks),
-        "unresolved" => store.main.set(Main::Unresolved),
-        "properties" => store.main.set(Main::Properties),
+        "search" => {
+            store.search_query.set(String::new());
+            store.overlay.set(Overlay::Search);
+        }
+        "tasks" => store.show_page(Main::Tasks),
+        "unresolved" => store.show_page(Main::Unresolved),
+        "properties" => store.show_page(Main::Properties),
         "export-html" => store.export_html(),
         "import" => {
             store.spawn(async move {
                 let dialog = OpenDialog::files()
                     .multiple(true)
-                    .title("Chọn tệp để nhập vào kho");
+                    .title(tr("Chọn tệp để nhập vào kho"));
                 match pick_paths(dialog).await {
                     Ok(Some(paths)) => store.import_files(paths),
                     Ok(None) => {}
-                    Err(e) => store.say(format!("Không mở được hộp chọn tệp: {e}"), true),
+                    Err(e) => store.say(tf!("Không mở được hộp chọn tệp: {e}", e = e), true),
                 }
             });
         }
         "import-notion" => spawn_pick(
             store,
-            "Chọn thư mục bản xuất Notion (đã giải nén)",
+            tr("Chọn thư mục bản xuất Notion (đã giải nén)"),
             |store, dir| store.import_notion(dir),
         ),
         "split" => store.side.set(store.open_path()),
@@ -446,40 +454,40 @@ pub fn run(store: Store, id: &str) {
         "trash" => store.overlay.set(Overlay::Trash),
         "backup" => spawn_pick(
             store,
-            "Chọn thư mục sao lưu (ngoài kho)",
+            tr("Chọn thư mục sao lưu (ngoài kho)"),
             |store, dir| store.backup(dir),
         ),
         "compare" => spawn_pick(
             store,
-            "Chọn bản sao hoặc bản xuất để đối chiếu",
+            tr("Chọn bản sao hoặc bản xuất để đối chiếu"),
             |store, dir| store.compare_with(dir),
         ),
         "reindex" => {
             store.spawn(async move {
                 store.reindex().await;
-                store.say("Chỉ mục đã khớp với các tệp.", false);
+                store.say(tr("Chỉ mục đã khớp với các tệp."), false);
             });
         }
         "reveal" => {
             if let Some(root) = store.vault_root.get_untracked() {
                 store.spawn(async move {
                     if let Err(e) = reveal_path(root).await {
-                        store.say(format!("Không mở được trình quản lý tệp: {e}"), true);
+                        store.say(tf!("Không mở được trình quản lý tệp: {e}", e = e), true);
                     }
                 });
             }
         }
-        "open-vault" => spawn_pick(store, "Chọn thư mục kho", |store, dir| {
+        "open-vault" => spawn_pick(store, tr("Chọn thư mục kho"), |store, dir| {
             store.open_vault(dir)
         }),
         "open-vault-window" => spawn_pick(
             store,
-            "Chọn thư mục kho để mở cạnh kho này",
+            tr("Chọn thư mục kho để mở cạnh kho này"),
             |store, dir| {
                 if store.vault_root.get_untracked().as_deref() == Some(dir.as_path()) {
-                    store.say("Kho này đang mở trong cửa sổ này.", false);
+                    store.say(tr("Kho này đang mở trong cửa sổ này."), false);
                 } else if is_desktop() {
-                    crate::open_vault_window(dir);
+                    crate::open_vault_window(store, dir);
                 } else {
                     store.open_vault(dir);
                 }
@@ -503,7 +511,7 @@ pub fn spawn_pick(
                 }
             }
             Ok(None) => {}
-            Err(e) => store.say(format!("Không mở được hộp chọn thư mục: {e}"), true),
+            Err(e) => store.say(tf!("Không mở được hộp chọn thư mục: {e}", e = e), true),
         }
     });
 }
@@ -511,7 +519,7 @@ pub fn spawn_pick(
 /// The menu bar on the desktops: the same commands, with their shortcuts.
 pub fn install_menu(store: Store) {
     let item = move |c: &'static Cmd| {
-        let mut m = MenuItem::new(c.label).on_select(move || run(active_or(store), c.id));
+        let mut m = MenuItem::new(tr(c.label)).on_select(move || run(active_or(store), c.id));
         if let Some(k) = shortcut_of(c) {
             m = m.shortcut(&k);
         }
@@ -543,29 +551,46 @@ pub fn install_menu(store: Store) {
                 MenuItem::role(MenuRole::Quit),
             ],
         ),
-        MenuItem::submenu("Ghi chú", group("Ghi chú")),
-        MenuItem::submenu("Sửa", edit),
-        MenuItem::submenu("Điều hướng", group("Điều hướng")),
-        MenuItem::submenu("Hiển thị", group("Hiển thị")),
-        MenuItem::submenu("Kho", group("Kho")),
+        MenuItem::submenu(tr("Ghi chú"), group("Ghi chú")),
+        MenuItem::submenu(tr("Sửa"), edit),
+        MenuItem::submenu(tr("Điều hướng"), group("Điều hướng")),
+        MenuItem::submenu(tr("Hiển thị"), group("Hiển thị")),
+        MenuItem::submenu(tr("Kho"), group("Kho")),
         MenuItem::submenu(
-            "Cửa sổ",
+            tr("Cửa sổ"),
             vec![
                 MenuItem::role(MenuRole::Minimize),
                 MenuItem::role(MenuRole::Zoom),
             ],
         ),
     ]);
-    // Linux shows no menu bar yet: bind the keys directly there, once.
-    // ponytail: a key changed on Linux takes effect at the next start.
-    thread_local!(static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    if os() == nsh_core::platform::Os::Linux && !BOUND.with(|b| b.replace(true)) {
+}
+
+/// Binds every command's shortcut in this window, ahead of what holds the
+/// keyboard focus: a focused editor takes each ⌘/Ctrl+letter for itself, so
+/// the menu bar alone never hears them while a note is being written. An
+/// input method's composition still comes first (the keymap waits for it).
+pub fn bind_keys(store: Store) {
+    use nsh_core::keymap::{OverFocused, When};
+    if !is_desktop() {
+        return;
+    }
+    effect(move || {
+        store.keys_rev.get();
         for c in ALL {
             if let Some(k) = shortcut_of(c) {
-                on_key(&k, move |_| run(active_or(store), c.id));
+                on_key_with(
+                    &k,
+                    KeyOptions {
+                        when: When::Always,
+                        over_focused: OverFocused::Always,
+                        ..Default::default()
+                    },
+                    move |_| run(store, c.id),
+                );
             }
         }
-    }
+    });
 }
 
 const KEYS: &str = "corvi.keys";
@@ -584,6 +609,11 @@ pub fn shortcut_of(c: &Cmd) -> Option<String> {
         Some(k) => Some(k.clone()),
         None => c.shortcut.map(str::to_owned),
     }
+}
+
+/// The shortcut of the command `id`.
+pub fn keys_of(id: &str) -> Option<String> {
+    ALL.iter().find(|c| c.id == id).and_then(shortcut_of)
 }
 
 /// Whether `key` can be `id`'s shortcut: not a keystroke (the reason), or
@@ -610,6 +640,7 @@ pub fn set_key(store: Store, id: &str, key: Option<String>) {
     let _ =
         nsh_core::storage::Storage::set_item(KEYS, serde_json::to_string(&all).unwrap_or_default());
     install_menu(store);
+    store.keys_rev.update(|r| *r += 1);
 }
 
 #[cfg(test)]

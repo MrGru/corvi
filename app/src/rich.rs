@@ -2,6 +2,7 @@
 //! and written back. The frontmatter never enters the document; wikilinks
 //! travel as `wiki:` links (`md::to_rich` / `md::from_rich`).
 
+use crate::lang::tr;
 use std::sync::{Arc, OnceLock};
 
 use nsh_base::rich_editor::{
@@ -157,33 +158,89 @@ pub enum Block {
     Footnote,
 }
 
-/// The `/` menu: each block, its label and the words it is found by
-/// (accents and case aside, `text::fold`).
-pub const BLOCKS: [(Block, &str, &str); 13] = [
-    (Block::Text, "Văn bản", "text paragraph doan"),
-    (Block::Heading(1), "Tiêu đề 1", "h1 heading"),
-    (Block::Heading(2), "Tiêu đề 2", "h2 heading"),
-    (Block::Heading(3), "Tiêu đề 3", "h3 heading"),
-    (Block::Bullets, "Danh sách", "bullet list ul"),
-    (Block::Numbers, "Danh sách số", "number ordered list ol"),
-    (Block::Tasks, "Việc cần làm", "task todo checkbox"),
-    (Block::Quote, "Trích dẫn", "quote blockquote"),
-    (Block::Callout, "Callout", "ghi chu note tip canh bao"),
-    (Block::Code, "Khối code", "code block"),
-    (Block::Table, "Bảng", "table"),
-    (Block::Divider, "Đường kẻ", "divider hr rule"),
-    (Block::Footnote, "Chú thích cuối trang", "footnote"),
+/// The `/` menu: each block, its label, the words it is found by (accents
+/// and case aside, `text::fold`) and what it makes.
+pub const BLOCKS: [(Block, &str, &str, &str); 13] = [
+    (
+        Block::Text,
+        "Văn bản",
+        "text paragraph doan",
+        "Đoạn văn thường",
+    ),
+    (
+        Block::Heading(1),
+        "Tiêu đề 1",
+        "h1 heading",
+        "Tiêu đề lớn của phần",
+    ),
+    (Block::Heading(2), "Tiêu đề 2", "h2 heading", "Tiêu đề vừa"),
+    (Block::Heading(3), "Tiêu đề 3", "h3 heading", "Tiêu đề nhỏ"),
+    (
+        Block::Bullets,
+        "Danh sách",
+        "bullet list ul",
+        "Các mục có dấu chấm đầu dòng",
+    ),
+    (
+        Block::Numbers,
+        "Danh sách số",
+        "number ordered list ol",
+        "Các mục đánh số thứ tự",
+    ),
+    (
+        Block::Tasks,
+        "Việc cần làm",
+        "task todo checkbox",
+        "Danh sách có ô đánh dấu",
+    ),
+    (
+        Block::Quote,
+        "Trích dẫn",
+        "quote blockquote",
+        "Lời trích, thụt vào",
+    ),
+    (
+        Block::Callout,
+        "Callout",
+        "ghi chu note tip canh bao",
+        "Khung nhấn mạnh một ý",
+    ),
+    (
+        Block::Code,
+        "Khối code",
+        "code block",
+        "Mã nguồn, giữ nguyên khoảng trắng",
+    ),
+    (
+        Block::Table,
+        "Bảng",
+        "table",
+        "Bảng 3 × 3, thêm hàng và cột sau",
+    ),
+    (
+        Block::Divider,
+        "Đường kẻ",
+        "divider hr rule",
+        "Ngăn hai phần của note",
+    ),
+    (
+        Block::Footnote,
+        "Chú thích cuối trang",
+        "footnote",
+        "Số chú thích và lời ở cuối note",
+    ),
 ];
 
-/// The blocks whose label or words hold `query`.
-pub fn slash_matches(query: &str) -> Vec<(Block, &'static str)> {
+/// The blocks whose label or words hold `query`, with their descriptions.
+pub fn slash_matches(query: &str) -> Vec<(Block, &'static str, &'static str)> {
     let q = corvi_core::text::fold(query.trim());
     BLOCKS
         .iter()
-        .filter(|(_, label, words)| {
-            corvi_core::text::fold(&format!("{label} {words}")).contains(&q)
+        .filter(|(_, label, words, _)| {
+            // Found by the words of either language.
+            corvi_core::text::fold(&format!("{label} {} {words}", tr(label))).contains(&q)
         })
-        .map(|(b, label, _)| (*b, *label))
+        .map(|(b, label, _, about)| (*b, tr(label), tr(about)))
         .collect()
 }
 
@@ -321,7 +378,10 @@ fn add_footnote(session: &EditorSession) {
     let end = state.doc().content().size();
     let mut tr = state.tr();
     if tr
-        .insert(end, parse(&format!("[^{n}]: chú thích")).content().clone())
+        .insert(
+            end,
+            parse(&tf!("[^{n}]: chú thích", n = n)).content().clone(),
+        )
         .is_ok()
     {
         let caret = tr.doc().content().size().saturating_sub(1);
@@ -643,6 +703,19 @@ pub fn body(session: &EditorSession) -> String {
     } else {
         format!("{md}\n")
     }
+}
+
+/// The document's first line with any text, as a title (`md::line_title`).
+pub fn first_line(session: &EditorSession) -> Option<String> {
+    let state = session.state();
+    let mut found = None;
+    state.doc().descendants(&mut |n, _, _, _| {
+        if found.is_none() && n.is_textblock() {
+            found = md::line_title(&n.text_content());
+        }
+        found.is_none() && !n.is_textblock()
+    });
+    found
 }
 
 /// Replaces the document with `body`, as one change undo takes back.

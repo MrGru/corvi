@@ -2,6 +2,7 @@
 //! (WYSIWYG by default, the Markdown source on request or while finding)
 //! and its status line; and the inspector beside it.
 
+use crate::lang::tr;
 use std::collections::BTreeMap;
 
 use nsh_base::{
@@ -10,16 +11,16 @@ use nsh_base::{
         EditorCommand, EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest,
         EditorSearch, EditorSearchResult, EditorTextPressEvent,
     },
-    rich_editor::view::{RichEditorChange, RichEditorClasses, rich_editor},
+    rich_editor::view::{RichEditorChange, RichEditorClasses, RichEditorSelection, rich_editor},
     text_view, theme,
 };
-use nsh_core::prelude::*;
+use nsh_core::{platform::SizeClass, prelude::*};
 
 use corvi_core::{index::Resolved, md};
 
 use crate::{
     commands, rich,
-    store::{FileEdit, Overlay, SaveState, Store, store},
+    store::{FileEdit, Main, Overlay, SaveState, Spot, Store, stem_of, store},
     ui::{self, Size, Variant},
 };
 
@@ -30,7 +31,6 @@ pub fn pane() -> impl IntoElement {
     view()
         .flex_1()
         .bg(move || theme().background)
-        .child(tabs())
         .child(note_bar())
         .child(find_bar())
         .child(banners())
@@ -45,15 +45,17 @@ pub fn pane() -> impl IntoElement {
             let Some(path) = store.loaded.with(|l| l.as_ref().map(|l| l.path.clone())) else {
                 return view()
                     .flex_1()
-                    .child(ui::empty(
-                        "Chưa mở note nào. Chọn một note bên trái, hoặc mở note hôm nay.",
-                    ))
-                    .child(view().items_center().pb_8().child(ui::btn(
-                        "Mở note hôm nay",
-                        Variant::Primary,
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(ui::muted(tr("Chưa mở note nào.")))
+                    .child(ui::btn_icon(
+                        ui::Icon::Plus,
+                        tr("Note mới"),
+                        Variant::Secondary,
                         Size::Md,
-                        move || store.open_today(),
-                    )))
+                        move || commands::run(store, "new-note"),
+                    ))
                     .into_element();
             };
             if store.reading.get() || locked.get() {
@@ -122,6 +124,21 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
             }
         });
     }
+    // The caret and the scroll as they were left.
+    let (spot, at) = (store.spot(&path), stored(path.clone()));
+    if spot != Spot::default() {
+        spawn(async move {
+            // The api answers once the editor is mounted and laid out.
+            timer(std::time::Duration::from_millis(60)).await;
+            if let Some(api) = store.editor.api::<nsh_base::EditorApi>() {
+                if let Some((line, column)) = spot.source {
+                    let pos = nsh_base::EditorPosition::new(line, column);
+                    api.set_selections(vec![nsh_base::editor::EditorSelection::new(pos, pos)]);
+                }
+                api.set_scroll_offset(Point::new(px(0.0), px(spot.scroll)));
+            }
+        });
+    }
     let text_now = signal(initial.clone());
     let heads = signal(heading_lines(&initial));
     editor()
@@ -152,8 +169,19 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
         })
         .on_search_change(move |r: &EditorSearchResult| store.found.set(Some((r.count, r.current))))
         .read_only(move || store.read_only.get())
-        .placeholder(format!("Viết vào “{path}”… [[ để liên kết, # để gắn thẻ"))
-        .auto_focus(is_desktop())
+        .placeholder(tr("Viết gì đó… [[ để liên kết, # để gắn thẻ"))
+        .on_selection_change(move |s: &Vec<nsh_base::editor::EditorSelection>| {
+            if let Some(s) = s.first() {
+                at.with(|p| store.set_spot(p, |o| o.source = Some((s.head.line, s.head.column))));
+            }
+        })
+        .on_scroll(move |e: &nsh_base::editor::EditorEvent| {
+            if let nsh_base::editor::EditorEvent::Scroll(o, ..) = e {
+                at.with(|p| store.set_spot(p, |s| s.scroll = o.y.0));
+            }
+        })
+        // While finding, the find field has the keyboard.
+        .auto_focus(is_desktop() && !store.finding.get_untracked())
         .completion(true)
         .completion_trigger_characters(vec!["[".into()])
         .on_change(move |value: &SharedString| {
@@ -202,17 +230,17 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
                 let items = rows
                     .into_iter()
                     .map(|r| {
+                        let link = link_target(store, &r.path);
+                        let link = if link == r.title {
+                            link
+                        } else {
+                            format!("{link}|{}", r.title)
+                        };
                         let mut item = EditorCompletionItem::new(r.title.clone());
                         item.kind = Some(EditorCompletionKind::File);
                         item.detail = Some(r.path.clone().into());
-                        item.insert_text = Some(
-                            if closes {
-                                r.title.clone()
-                            } else {
-                                format!("{}]]", r.title)
-                            }
-                            .into(),
-                        );
+                        item.insert_text =
+                            Some(if closes { link } else { format!("{link}]]") }.into());
                         item.filter_text = Some(corvi_core::text::fold(&r.title).into());
                         item.range = Some(nsh_base::EditorRange::new(
                             nsh_base::EditorPosition::new(pos.line, start),
@@ -228,7 +256,7 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
         })
         .component_ref(&store.editor)
         .test_id("note-editor")
-        .accessibility_label("Nội dung note")
+        .accessibility_label(tr("Nội dung note"))
         .flex_1()
         .w_full()
         .max_w(move || {
@@ -240,6 +268,20 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
         })
         .self_center()
         .px_6()
+}
+
+/// What `[[…]]` names the note at `path` by: its file's name, or its whole
+/// path when another note has that name too.
+fn link_target(store: Store, path: &str) -> String {
+    let stem = stem_of(path);
+    let twins = store
+        .notes
+        .with_untracked(|n| n.iter().filter(|r| stem_of(&r.path) == stem).count());
+    if twins > 1 {
+        path.trim_end_matches(".md").to_owned()
+    } else {
+        stem.to_owned()
+    }
 }
 
 /// The lines that start with `#` and what they say: when these are the
@@ -285,16 +327,44 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             });
         }
     });
-    let slash = slash_menu(&session);
-    let links = link_menu(&session);
+    // The caret and the scroll as they were left.
+    let (spot, at) = (store.spot(&path), stored(path.clone()));
+    if spot != Spot::default() {
+        let end = session.state().doc().content().size() as u32;
+        spawn(async move {
+            // Once the editor is mounted and laid out.
+            timer(std::time::Duration::from_millis(60)).await;
+            if let Some(api) = store
+                .rich_view
+                .api::<nsh_base::rich_editor::view::RichEditorApi>()
+            {
+                if let Some((anchor, head)) = spot.rich {
+                    api.set_selection(anchor.min(end), head.min(end));
+                }
+                api.set_scroll_offset(Point::new(px(0.0), px(spot.scroll)));
+            }
+        });
+    }
+    // The editor's height: a menu with no room below opens above the caret.
+    let room = signal(600.0_f32);
+    let slash = slash_menu(&session, room);
+    let links = link_menu(&session, room);
     let grip = block_grip(&session);
     let table = session.clone();
     let editor = rich_editor()
         .editor(session.clone())
         .editable(move || !store.read_only.get())
-        .placeholder(format!(
-            "Viết vào “{path}”… # tiêu đề, - danh sách, [ ] việc, [[ liên kết"
-        ))
+        .component_ref(&store.rich_view)
+        .on_selection_change(move |s: &RichEditorSelection| {
+            let caret = (s.anchor as u32, s.head as u32);
+            at.with(|p| store.set_spot(p, |o| o.rich = Some(caret)));
+        })
+        .on_scroll(move |e: &nsh_base::rich_editor::view::RichEditorEvent| {
+            if let nsh_base::rich_editor::view::RichEditorEvent::Scroll(o, ..) = e {
+                at.with(|p| store.set_spot(p, |s| s.scroll = o.y.0));
+            }
+        })
+        .placeholder(tr("Viết gì đó, hoặc gõ / để chèn khối"))
         .auto_focus(is_desktop())
         .classes(rich_classes())
         .auto_correct(move || store.settings.with(|s| s.spellcheck))
@@ -303,24 +373,26 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         // count), not per key: a 1 MB note takes ~15 ms to write.
         .on_change(move |_: &RichEditorChange| store.rich_edited())
         .test_id("note-editor")
-        .accessibility_label("Nội dung note")
+        .accessibility_label(tr("Nội dung note"))
         .text_size(move || px(store.settings.with(|s| s.font_size)))
         .line_height(move || px(store.settings.with(|s| (s.font_size * 1.6).round())))
         .text_color(move || theme().foreground)
         .flex_1()
-        .w_full()
-        .max_w(move || {
-            px(if store.settings.with(|s| s.wide) {
-                10_000.0
-            } else {
-                store.settings.with(|s| s.font_size) * 46.0
-            })
-        })
-        .self_center();
+        .w_full();
     view().flex_1().w_full().child(table_bar(&table)).child(
         view()
             .flex_1()
             .w_full()
+            // Around the menus too: they are placed in the editor's space.
+            .max_w(move || {
+                px(if store.settings.with(|s| s.wide) {
+                    10_000.0
+                } else {
+                    store.settings.with(|s| s.font_size) * 46.0
+                })
+            })
+            .self_center()
+            .on_layout(move |b: &Bounds<Points>| room.set(b.size.height.0))
             .child(editor)
             .child(slash)
             .child(links),
@@ -366,7 +438,7 @@ fn block_grip(session: &nsh_base::rich_editor::view::EditorSession) -> impl Into
                 .justify_center()
                 .rounded(move || theme().radius)
                 .hover(|st| st.bg(move || theme().accent))
-                .label("Kéo để chuyển khối")
+                .label(tr("Kéo để chuyển khối"))
                 .claim_touches(TouchClaim::on_start())
                 .on_responder_grant(move |e: &ResponderEvent| {
                     if let Some((p, _)) = at.get_untracked() {
@@ -424,13 +496,13 @@ fn table_bar(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
                 .border_b_1()
                 .border_color(move || theme().border)
                 .role(AccessibilityRole::Toolbar)
-                .label("Bảng")
+                .label(tr("Bảng"))
                 .bind_motion(&motion().entering(ui::motion::popup_enter()))
-                .child(ui::muted("Bảng").mr_2())
-                .child(act("+ Hàng", add_row_after))
-                .child(act("+ Cột", add_column_after))
-                .child(act("− Hàng", delete_row))
-                .child(act("− Cột", delete_column))
+                .child(ui::muted(tr("Bảng")).mr_2())
+                .child(act(tr("+ Hàng"), add_row_after))
+                .child(act(tr("+ Cột"), add_column_after))
+                .child(act(tr("− Hàng"), delete_row))
+                .child(act(tr("− Cột"), delete_column))
                 .child(
                     view()
                         .w(px(1.0))
@@ -438,21 +510,58 @@ fn table_bar(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
                         .mx_2()
                         .bg(move || theme().border),
                 )
-                .child(align("⇤", "Căn trái", Some("left")))
-                .child(align("↔", "Căn giữa", Some("center")))
-                .child(align("⇥", "Căn phải", Some("right")))
-                .child(align("–", "Bỏ căn lề", None))
+                .child(align("⇤", tr("Căn trái"), Some("left")))
+                .child(align("↔", tr("Căn giữa"), Some("center")))
+                .child(align("⇥", tr("Căn phải"), Some("right")))
+                .child(align("–", tr("Bỏ căn lề"), None))
         },
     )
 }
 
+/// Where a caret menu `height` tall starts: under the caret's line, or above
+/// it when only that has room.
+fn menu_top((top, bottom): (f32, f32), height: f32, room: f32) -> f32 {
+    if bottom + 4.0 + height > room && top - 4.0 - height >= 0.0 {
+        top - 4.0 - height
+    } else {
+        bottom + 4.0
+    }
+}
+
+/// The icon of a block in the `/` menu.
+fn block_icon(b: rich::Block) -> ui::Icon {
+    use rich::Block;
+    match b {
+        Block::Text => ui::Icon::Text,
+        Block::Heading(1) => ui::Icon::Heading1,
+        Block::Heading(2) => ui::Icon::Heading2,
+        Block::Heading(_) => ui::Icon::Heading3,
+        Block::Bullets => ui::Icon::List,
+        Block::Numbers => ui::Icon::Numbers,
+        Block::Tasks => ui::Icon::Check,
+        Block::Quote => ui::Icon::Quote,
+        Block::Callout => ui::Icon::Callout,
+        Block::Code => ui::Icon::Code,
+        Block::Table => ui::Icon::Table,
+        Block::Divider => ui::Icon::Divider,
+        Block::Footnote => ui::Icon::Footnote,
+    }
+}
+
+/// A row of the `/` menu, and how much of the list shows at once.
+const SLASH_ROW: f32 = 44.0;
+const SLASH_MAX: f32 = 312.0;
+
 /// The `/` menu: while a `/query` is typed, the blocks it matches, by the
 /// caret; arrows move the choice, Enter or Tab (or a press) makes it.
-fn slash_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoElement {
+fn slash_menu(
+    session: &nsh_base::rich_editor::view::EditorSession,
+    room: Signal<f32>,
+) -> impl IntoElement {
     use nsh_base::rich_editor::{
         extensions::suggestion::set_suggestion_open, view::SessionEventKind,
     };
-    let open = signal(None::<(String, f32, f32)>);
+    let open = signal(None::<(String, f32, (f32, f32))>);
     let pick = signal(0_usize);
     let seen = signal(0_u64);
     let chosen = signal(None::<rich::Block>);
@@ -471,8 +580,9 @@ fn slash_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl Into
             if was.as_ref().map(|w| &w.0) != Some(&q) {
                 pick.set(0);
             }
-            let (x, y) = listen.coords_at_pos(from).map_or((24.0, 24.0), |b| {
-                (b.origin.x.0, b.origin.y.0 + b.size.height.0 + 4.0)
+            let (x, y) = listen.coords_at_pos(from).map_or((24.0, (0.0, 20.0)), |b| {
+                let top = b.origin.y.0;
+                (b.origin.x.0, (top, top + b.size.height.0))
             });
             open.set(Some((q, x, y)));
             if was.is_none() {
@@ -485,7 +595,7 @@ fn slash_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl Into
                     Some("ArrowDown") => pick.update(|p| *p = (*p + 1) % n),
                     Some("ArrowUp") => pick.update(|p| *p = (*p + n - 1) % n),
                     Some("Enter" | "Tab") => {
-                        chosen.set(items.get(pick.get_untracked()).map(|(b, _)| *b))
+                        chosen.set(items.get(pick.get_untracked()).map(|i| i.0))
                     }
                     _ => {}
                 }
@@ -519,29 +629,86 @@ fn slash_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl Into
                 .unwrap_or_default()
         })
     };
+    let height = move || (items().len() as f32 * SLASH_ROW).min(SLASH_MAX) + 10.0;
     when(
         move || !items().is_empty(),
         move || {
+            // The arrows keep the choice in view.
+            let list = element_ref();
+            let scrolled = stored(0.0_f32);
+            effect(move || {
+                let at = pick.get() as f32 * SLASH_ROW;
+                let now = scrolled.get();
+                let to = now.clamp((at + SLASH_ROW - SLASH_MAX).max(0.0), at.max(0.0));
+                if to != now {
+                    scrolled.replace(to);
+                    list.scroll_to(Point::new(px(0.0), px(to)), false);
+                }
+            });
             ui::popup_surface()
                 .absolute()
                 .left(move || px(open.with(|o| o.as_ref().map_or(0.0, |o| o.1))))
-                .top(move || px(open.with(|o| o.as_ref().map_or(0.0, |o| o.2))))
-                .w(px(240.0))
+                .top(move || {
+                    px(open.with(|o| {
+                        o.as_ref()
+                            .map_or(0.0, |o| menu_top(o.2, height(), room.get()))
+                    }))
+                })
+                .w(px(320.0))
                 .py_1()
                 .role(AccessibilityRole::Menu)
-                .label("Chèn khối")
+                .label(tr("Chèn khối"))
                 .bind_motion(&motion().entering(ui::motion::popup_enter()))
-                .child(each(
-                    items,
-                    |(b, _)| format!("{b:?}"),
-                    move |item, index| {
-                        let selected = move || index.get() == pick.get();
-                        ui::row(selected, move || chosen.set(Some(item.get().0)))
-                            .mx_1()
-                            .role(AccessibilityRole::Menuitem)
-                            .child(ui::row_label(move || SharedString::from(item.get().1)))
-                    },
-                ))
+                .child(
+                    scroll()
+                        .element_ref(&list)
+                        .max_h(px(SLASH_MAX))
+                        .on_scroll(move |e: &ScrollEvent| {
+                            scrolled.replace(e.offset.y.0);
+                        })
+                        .child(view().child(each(
+                            items,
+                            |i| format!("{:?}", i.0),
+                            move |item, index| {
+                                let selected = move || index.get() == pick.get();
+                                ui::row(selected, move || chosen.set(Some(item.get().0)))
+                                    .h(px(SLASH_ROW))
+                                    .mx_1()
+                                    .gap_2p5()
+                                    .role(AccessibilityRole::Menuitem)
+                                    .accessibility_label(move || {
+                                        Some(SharedString::from(item.get().1))
+                                    })
+                                    .child(
+                                        view()
+                                            .size(px(28.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(move || theme().radius)
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .bg(move || theme().popover)
+                                            .child(
+                                                ui::icon(block_icon(item.get_untracked().0))
+                                                    .size(px(16.0)),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                text(move || SharedString::from(item.get().1))
+                                                    .text_sm(),
+                                            )
+                                            .child(
+                                                ui::muted(move || SharedString::from(item.get().2))
+                                                    .number_of_lines(1),
+                                            ),
+                                    )
+                            },
+                        ))),
+                )
         },
     )
 }
@@ -549,12 +716,15 @@ fn slash_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl Into
 /// The `[[` menu: while `[[query` is typed, the notes it names (as the
 /// quick switcher finds them), each with its folder so two notes of one
 /// name tell apart; Enter, Tab or a press links the chosen one.
-fn link_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoElement {
+fn link_menu(
+    session: &nsh_base::rich_editor::view::EditorSession,
+    room: Signal<f32>,
+) -> impl IntoElement {
     use nsh_base::rich_editor::{
         extensions::suggestion::set_suggestion_open, view::SessionEventKind,
     };
     let store = store();
-    let open = signal(None::<(String, f32, f32)>);
+    let open = signal(None::<(String, f32, (f32, f32))>);
     let found = signal(Vec::<corvi_core::index::NoteRow>::new());
     let pick = signal(0_usize);
     let seen = signal(0_u64);
@@ -581,8 +751,9 @@ fn link_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
                     }
                 });
             }
-            let (x, y) = listen.coords_at_pos(from).map_or((24.0, 24.0), |b| {
-                (b.origin.x.0, b.origin.y.0 + b.size.height.0 + 4.0)
+            let (x, y) = listen.coords_at_pos(from).map_or((24.0, (0.0, 20.0)), |b| {
+                let top = b.origin.y.0;
+                (b.origin.x.0, (top, top + b.size.height.0))
             });
             open.set(Some((q, x, y)));
             if was.is_none() {
@@ -607,26 +778,8 @@ fn link_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
     effect(move || {
         if let Some(row) = chosen.get() {
             chosen.set(None);
-            let stem = row
-                .path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&row.path)
-                .trim_end_matches(".md");
-            // The file's name is enough unless another note has it too.
-            let twins = store.notes.with_untracked(|n| {
-                n.iter()
-                    .filter(|r| {
-                        r.path.rsplit('/').next().map(|f| f.trim_end_matches(".md")) == Some(stem)
-                    })
-                    .count()
-            });
-            let target = if twins > 1 {
-                row.path.trim_end_matches(".md")
-            } else {
-                stem
-            };
-            rich::apply_link(&run, target, &row.title);
+            let target = link_target(store, &row.path);
+            rich::apply_link(&run, &target, &row.title);
         }
     });
     let shown = move || open.with(Option::is_some) && found.with(|f| !f.is_empty());
@@ -640,11 +793,17 @@ fn link_menu(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoE
         ui::popup_surface()
             .absolute()
             .left(move || px(open.with(|o| o.as_ref().map_or(0.0, |o| o.1))))
-            .top(move || px(open.with(|o| o.as_ref().map_or(0.0, |o| o.2))))
+            .top(move || {
+                let height = found.with(Vec::len) as f32 * 32.0 + 10.0;
+                px(open.with(|o| {
+                    o.as_ref()
+                        .map_or(0.0, |o| menu_top(o.2, height, room.get()))
+                }))
+            })
             .w(px(300.0))
             .py_1()
             .role(AccessibilityRole::Menu)
-            .label("Liên kết tới note")
+            .label(tr("Liên kết tới note"))
             .bind_motion(&motion().entering(ui::motion::popup_enter()))
             .child(each(
                 move || found.get(),
@@ -771,7 +930,7 @@ fn rich_classes() -> RichEditorClasses {
         )
     };
     let mut c = RichEditorClasses::default();
-    c.content = Some("px-6 pt-10 pb-8 gap-2".into());
+    c.content = Some("px-6 pt-6 pb-24 gap-2".into());
     c.task_checkbox = Some(
         "size-4 mt-1 mr-2 rounded border border-input checked:bg-primary checked:border-primary"
             .into(),
@@ -900,10 +1059,7 @@ pub fn side_pane() -> View {
     let store = store();
     let title = move || {
         let p = store.side.get().unwrap_or_default();
-        store
-            .notes
-            .with(|n| n.iter().find(|r| r.path == p).map(|r| r.title.clone()))
-            .unwrap_or(p)
+        store.title_of(&p).unwrap_or(p)
     };
     let bar = view()
         .flex_row()
@@ -914,11 +1070,11 @@ pub fn side_pane() -> View {
         .border_b_1()
         .border_color(move || theme().border)
         .role(AccessibilityRole::Toolbar)
-        .label("Pane bên")
+        .label(tr("Pane bên"))
         .child(ui::row_label(move || SharedString::from(title())).flex_1())
         .child(ui::icon_btn(
             "⇄",
-            "Đổi chỗ với pane chính",
+            tr("Đổi chỗ với pane chính"),
             move || {
                 let (Some(side), Some(main)) = (store.side.get_untracked(), store.open_path())
                 else {
@@ -928,12 +1084,12 @@ pub fn side_pane() -> View {
                 store.open(side);
             },
         ))
-        .child(ui::icon_btn("⇅", "Chia ngang / dọc", move || {
+        .child(ui::icon_btn("⇅", tr("Chia ngang / dọc"), move || {
             store.side_below.update(|b| *b = !*b)
         }))
         .child(ui::icon_btn(
             ui::Icon::Close,
-            "Đóng pane bên",
+            tr("Đóng pane bên"),
             move || store.side.set(None),
         ));
     view()
@@ -964,7 +1120,7 @@ pub fn note_view(which: Signal<Option<String>>) -> impl IntoElement {
                 .editable(move || !store.read_only.get())
                 .classes(rich_classes())
                 .on_change(move |_: &RichEditorChange| store.rich_edited())
-                .accessibility_label("Nội dung note (pane bên)")
+                .accessibility_label(tr("Nội dung note (pane bên)"))
                 .text_size(move || px(store.settings.with(|s| s.font_size)))
                 .line_height(move || px(store.settings.with(|s| (s.font_size * 1.6).round())))
                 .text_color(move || theme().foreground)
@@ -1032,28 +1188,15 @@ fn cover() -> impl IntoElement {
     )
 }
 
-/// Back, forward, where the note is, and its actions.
+/// Where the note is, its star, and the menu with everything else.
 fn note_bar() -> impl IntoElement {
     let store = store();
     let crumbs = move || {
         let p = store.open_path().unwrap_or_default();
-        let title = store
-            .notes
-            .with(|n| {
-                n.iter().find(|r| r.path == p).map(|r| match &r.icon {
-                    Some(i) => format!("{i} {}", r.title),
-                    None => r.title.clone(),
-                })
-            })
-            .unwrap_or_default();
-        let folder = p
-            .rsplit_once('/')
-            .map(|(f, _)| f.replace('/', " / "))
-            .unwrap_or_default();
-        SharedString::from(if folder.is_empty() {
-            title
-        } else {
-            format!("{folder} / {title}")
+        let title = store.title_of(&p).unwrap_or_default();
+        SharedString::from(match p.rsplit_once('/') {
+            Some((folder, _)) => format!("{} / {title}", folder.replace('/', " / ")),
+            None => title,
         })
     };
     let starred = move || {
@@ -1064,100 +1207,164 @@ fn note_bar() -> impl IntoElement {
     when(
         move || store.loaded.with(Option::is_some),
         move || {
-            let editing = move || !store.reading.get();
-            // Below this the mode labels would crowd out the breadcrumb.
-            let bar_w = signal(1000.0_f32);
-            let wide = move || bar_w.get() >= 640.0;
             view()
-                .on_layout(move |b: &Bounds<Points>| bar_w.set(b.size.width.0))
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .h_12()
+                .h(px(40.0))
                 .px_3()
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    ui::icon_btn(ui::Icon::ChevronLeft, "Lùi", move || store.go_back())
-                        .disabled(move || !store.can_back.get()),
-                )
-                .child(
-                    ui::icon_btn(ui::Icon::Chevron, "Tới", move || store.go_forward())
-                        .disabled(move || !store.can_forward.get()),
-                )
+                .child(when(
+                    move || store.locked(),
+                    || {
+                        view()
+                            .label(tr("Trang đang khoá, chỉ đọc"))
+                            .pl_1()
+                            .text_color(move || theme().muted_foreground)
+                            .child(ui::icon(ui::Icon::Lock).size(px(14.0)))
+                    },
+                ))
                 .child(
                     text(crumbs)
                         .flex_1()
                         .min_w(px(0.0))
                         .number_of_lines(1)
-                        .px_2()
+                        .px_1()
                         .text_sm()
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(ui::star(starred, "Yêu thích", move || {
-                    store.toggle_favorite()
-                }))
-                .child(ui::icon_btn(
-                    ui::Icon::Search,
-                    "Tìm trong note",
-                    move || store.finding.update(|f| *f = !*f),
+                .child(ui::star(
+                    starred,
+                    tr("Đánh dấu yêu thích"),
+                    move || store.toggle_favorite(),
                 ))
-                .child(when(
-                    move || store.locked(),
-                    move || {
-                        ui::btn_icon(
-                            ui::Icon::Lock,
-                            "Mở khoá",
-                            Variant::Ghost,
-                            Size::Sm,
-                            move || store.toggle_lock(),
-                        )
-                        .accessibility_label("Trang đang khoá, chỉ đọc. Bấm để mở khoá")
-                    },
-                ))
-                // Three ways to show the note; the file is the same Markdown.
-                .child(when(
-                    move || !store.locked(),
-                    move || {
-                        ui::segmented()
-                            .mx_1()
-                            .child(ui::segment(
-                                ui::Icon::Edit,
-                                "Trực quan",
-                                wide,
-                                move || editing() && !store.source.get(),
-                                move || {
-                                    store.reading.set(false);
-                                    store.source.set(false);
-                                },
-                            ))
-                            .child(ui::segment(
-                                ui::Icon::Code,
-                                "Markdown",
-                                wide,
-                                move || editing() && store.source.get(),
-                                move || {
-                                    store.reading.set(false);
-                                    store.source.set(true);
-                                },
-                            ))
-                            .child(ui::segment(
-                                ui::Icon::Book,
-                                "Đọc",
-                                wide,
-                                move || store.reading.get(),
-                                move || store.reading.set(true),
-                            ))
-                    },
-                ))
-                .child(
-                    ui::icon_btn(ui::Icon::Panel, "Bảng chi tiết", move || {
-                        commands::run(store, "toggle-inspector")
-                    })
-                    .selected(move || store.inspector_open.get()),
-                )
+                .child(more_menu())
         },
     )
+}
+
+/// How the note shows, its details, and what can be done with it.
+fn more_menu() -> impl IntoElement {
+    use crate::views_ui::{icon_item, popup};
+    let store = store();
+    let run = move |id: &'static str| move || commands::run(store, id);
+    let off = || false;
+    let rule = || {
+        view()
+            .h(px(1.0))
+            .my_1()
+            .mx_2()
+            .bg(move || theme().border)
+            .accessible(false)
+    };
+    let mode = move |reading: bool, source: bool| {
+        move || {
+            batch(|| {
+                store.finding.set(false);
+                store.reading.set(reading);
+                store.source.set(source);
+            })
+        }
+    };
+    let act = move |glyph, label: &'static str, id: &'static str| {
+        icon_item(glyph, label, commands::keys_of(id), off, run(id))
+    };
+    popup(nsh_base::menu().align(Align::End))
+        .trigger(ui::icon_btn(ui::Icon::More, tr("Thêm"), || {}))
+        .child(when(
+            move || !store.locked(),
+            move || {
+                view()
+                    .child(icon_item(
+                        ui::Icon::Edit,
+                        tr("Trực quan"),
+                        None,
+                        move || !store.reading.get() && !store.source.get(),
+                        mode(false, false),
+                    ))
+                    .child(icon_item(
+                        ui::Icon::Code,
+                        "Markdown",
+                        None,
+                        move || !store.reading.get() && store.source.get(),
+                        mode(false, true),
+                    ))
+                    .child(icon_item(
+                        ui::Icon::Book,
+                        tr("Đọc"),
+                        None,
+                        move || store.reading.get(),
+                        move || store.reading.set(true),
+                    ))
+                    .child(rule())
+            },
+        ))
+        .child(icon_item(
+            ui::Icon::Panel,
+            tr("Chi tiết & thuộc tính"),
+            commands::keys_of("toggle-inspector"),
+            move || store.inspector_open.get(),
+            run("toggle-inspector"),
+        ))
+        .child(act(ui::Icon::Settings, tr("Cài đặt hiển thị…"), "settings"))
+        .child(act(ui::Icon::Search, tr("Tìm trong note"), "find"))
+        .child(rule())
+        .child(act(ui::Icon::Text, tr("Đổi tên…"), "rename"))
+        .child(act(ui::Icon::Folder, tr("Chuyển vào thư mục…"), "move"))
+        .child(act(ui::Icon::Copy, tr("Nhân bản"), "duplicate"))
+        .child(icon_item(
+            ui::Icon::Pin,
+            tr("Ghim tab"),
+            None,
+            move || {
+                store
+                    .open_path()
+                    .is_some_and(|p| store.pinned.with(|t| t.contains(&p)))
+            },
+            run("pin-tab"),
+        ))
+        .child(icon_item(
+            ui::Icon::Lock,
+            move || {
+                SharedString::from(if store.locked() {
+                    tr("Mở khoá")
+                } else {
+                    tr("Khoá trang")
+                })
+            },
+            None,
+            off,
+            run("lock"),
+        ))
+        .child(rule())
+        .child(act(ui::Icon::History, tr("Lịch sử phiên bản…"), "history"))
+        .child(act(ui::Icon::Download, tr("Xuất HTML…"), "export-html"))
+        .child(act(
+            ui::Icon::Trash,
+            tr("Chuyển vào thùng rác"),
+            "trash-note",
+        ))
+        .child(rule())
+        .child(
+            ui::muted(move || {
+                let c = store.words.get();
+                SharedString::from(tf!(
+                    "{a} từ · {b} ký tự · {c} phút đọc",
+                    a = c.words,
+                    b = c.chars,
+                    c = c.minutes()
+                ))
+            })
+            .px_2()
+            .py_1(),
+        )
+        .children(store.inspector.with_untracked(|i| {
+            i.times.as_ref().map(|(_, changed)| {
+                ui::muted(tf!("Sửa lần cuối {changed}", changed = changed))
+                    .px_2()
+                    .pb_1()
+                    .into_element()
+            })
+        }))
 }
 
 /// Find and replace in the open note.
@@ -1170,12 +1377,20 @@ fn find_bar() -> impl IntoElement {
             let found = store.found;
             let replace = signal(String::new());
             let api = move || store.editor.api::<nsh_base::EditorApi>();
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| store.finding.set(false),
+            );
             let status = move || {
                 SharedString::from(match found.get() {
                     Some((0, _)) | None if query.with(String::is_empty) => String::new(),
-                    Some((0, _)) | None => "Không thấy".to_owned(),
+                    Some((0, _)) | None => tr("Không thấy").to_owned(),
                     Some((n, Some(i))) => format!("{}/{n}", i + 1),
-                    Some((n, None)) => format!("{n} chỗ"),
+                    Some((n, None)) => tf!("{n} chỗ", n = n),
                 })
             };
             view()
@@ -1187,30 +1402,32 @@ fn find_bar() -> impl IntoElement {
                 .py_2()
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(
-                    ui::field("Tìm trong note", query)
+                // Asked for again, the field takes the keyboard again.
+                .child(dynamic(move || {
+                    store.find_rev.get();
+                    ui::field(tr("Tìm trong note"), query)
                         .w(px(220.0))
                         .auto_focus(true)
                         .on_submit(move |_: &str| {
                             if let Some(a) = api() {
                                 a.run(EditorCommand::FindNext);
                             }
-                        }),
-                )
+                        })
+                }))
                 .child(ui::muted(status).w(px(72.0)))
-                .child(ui::icon_btn("↑", "Kết quả trước", move || {
+                .child(ui::icon_btn("↑", tr("Kết quả trước"), move || {
                     if let Some(a) = api() {
                         a.run(EditorCommand::FindPrevious);
                     }
                 }))
-                .child(ui::icon_btn("↓", "Kết quả sau", move || {
+                .child(ui::icon_btn("↓", tr("Kết quả sau"), move || {
                     if let Some(a) = api() {
                         a.run(EditorCommand::FindNext);
                     }
                 }))
-                .child(ui::field("Thay bằng", replace).w(px(180.0)))
+                .child(ui::field(tr("Thay bằng"), replace).w(px(180.0)))
                 .child(ui::btn(
-                    "Thay",
+                    tr("Thay"),
                     crate::ui::Variant::Outline,
                     crate::ui::Size::Sm,
                     move || {
@@ -1220,119 +1437,208 @@ fn find_bar() -> impl IntoElement {
                     },
                 ))
                 .child(ui::btn(
-                    "Thay tất cả",
+                    tr("Thay tất cả"),
                     crate::ui::Variant::Outline,
                     crate::ui::Size::Sm,
                     move || {
                         if let Some(a) = api() {
                             let n = a.replace_all(replace.get_untracked()).count;
-                            store.say(format!("Đã thay {n} chỗ."), false);
+                            store.say(tf!("Đã thay {n} chỗ.", n = n), false);
                         }
                     },
                 ))
                 .child(view().flex_1())
                 .child(ui::icon_btn(
                     ui::Icon::Close,
-                    "Đóng thanh tìm",
+                    tr("Đóng thanh tìm"),
                     move || store.finding.set(false),
                 ))
         },
     )
 }
 
-fn tabs() -> impl IntoElement {
+/// The top row: Back, Forward, the open notes and `+`. Always there, over
+/// every page.
+pub fn tabs() -> impl IntoElement {
     let store = store();
-    when(
-        move || {
-            (store.tabs.with(|t| t.len() > 1) || store.pinned.with(|p| !p.is_empty()))
-                && is_desktop()
-        },
-        move || {
-            scroll()
-                .horizontal()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    view()
-                        .flex_row()
-                        .h_10()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .child(each(
-                            move || store.tabs.get(),
-                            |p| p.clone(),
-                            move |p, _| {
-                                let path = move || p.get();
-                                let active = move || {
-                                    store
-                                        .loaded
-                                        .with(|l| l.as_ref().is_some_and(|l| l.path == path()))
-                                };
-                                let pinned = move || store.pinned.with(|t| t.contains(&path()));
-                                let title = move || {
-                                    let p = path();
-                                    SharedString::from(
-                                        store
-                                            .notes
-                                            .with(|n| {
-                                                n.iter()
-                                                    .find(|r| r.path == p)
-                                                    .map(|r| r.title.clone())
-                                            })
-                                            .unwrap_or(p),
-                                    )
-                                };
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .pr_0p5()
-                                    .rounded(move || theme().radius)
-                                    .style_with(
-                                        move |s| if active() { s.bg(theme().secondary) } else { s },
-                                    )
-                                    .child(
-                                        ui::row(|| false, move || store.open(path()))
-                                            .max_w(px(220.0))
-                                            .min_h(px(28.0))
-                                            .selected(active)
-                                            .tooltip(ui::tip(move || {
-                                                let p = path();
-                                                SharedString::from(p)
-                                            }))
-                                            .accessibility_label(title)
-                                            .child(ui::row_label(title).style_with(move |s| {
-                                                if active() {
-                                                    s.text_color(theme().foreground)
-                                                } else {
-                                                    s.text_color(theme().muted_foreground)
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        when(pinned, move || {
-                                            ui::icon_btn(
-                                                ui::Icon::Pin,
-                                                "Bỏ ghim tab",
-                                                move || store.toggle_pin(path()),
-                                            )
-                                        })
-                                        .otherwise(
-                                            move || {
-                                                ui::icon_btn(
-                                                    ui::Icon::Close,
-                                                    "Đóng tab",
-                                                    move || store.close_tab(&path()),
-                                                )
-                                            },
-                                        ),
-                                    )
-                            },
-                        )),
-                )
-        },
+    // Each tab's place in the strip, for dropping a dragged one.
+    let places = stored(BTreeMap::<String, (f32, f32)>::new());
+    let strip = element_ref();
+    let width = stored(0.0_f32);
+    // The open note's tab stays in sight.
+    effect(move || {
+        let Some(p) = store.open_path() else { return };
+        store.tabs.with(|_| ());
+        spawn(async move {
+            timer(std::time::Duration::from_millis(30)).await;
+            if let Some((x, w)) = places.with(|m| m.get(&p).copied()) {
+                let to = (x + w / 2.0 - width.get() / 2.0).max(0.0);
+                strip.scroll_to(Point::new(px(to), px(0.0)), false);
+            }
+        });
+    });
+    ui::top_bar(
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .role(AccessibilityRole::Toolbar)
+            .label(tr("Các note đang mở"))
+            .child(when(
+                move || !store.sidebar_open.get() && horizontal_size_class() != SizeClass::Compact,
+                move || {
+                    ui::icon_btn(ui::Icon::Sidebar, tr("Hiện thanh bên"), move || {
+                        store.sidebar_open.set(true)
+                    })
+                },
+            ))
+            .child(
+                ui::icon_btn(ui::Icon::ChevronLeft, tr("Lùi"), move || store.go_back())
+                    .disabled(move || !store.can_back.get()),
+            )
+            .child(
+                ui::icon_btn(ui::Icon::Chevron, tr("Tới"), move || store.go_forward())
+                    .disabled(move || !store.can_forward.get()),
+            )
+            .child(
+                scroll()
+                    .horizontal()
+                    .element_ref(&strip)
+                    .on_layout(move |b: &Bounds<Points>| {
+                        width.replace(b.size.width.0);
+                    })
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .child(view().flex_row().items_center().gap_0p5().child(each(
+                        move || store.tabs.get(),
+                        |p| p.clone(),
+                        move |p, _| tab(p.get_untracked(), places),
+                    ))),
+            )
+            .child(ui::icon_btn(
+                ui::Icon::Plus,
+                tr("Note mới (tab)"),
+                move || commands::run(store, "new-note"),
+            )),
     )
+}
+
+/// The tab of the note `path`: pressed, it opens; dragged, it moves.
+fn tab(path: String, places: Stored<BTreeMap<String, (f32, f32)>>) -> impl IntoElement {
+    let store = store();
+    // The row's own state is gone when it is cleaned up, and a last layout
+    // can still come: those two keep the path themselves.
+    let (gone, placed) = (path.clone(), path.clone());
+    let p = stored(path);
+    let path = move || p.get();
+    let active = move || {
+        store.main.with(|m| *m == Main::Note)
+            && store
+                .loaded
+                .with(|l| l.as_ref().is_some_and(|l| p.with(|p| *p == l.path)))
+    };
+    let pinned = move || store.pinned.with(|t| p.with(|p| t.contains(p)));
+    let title = move || SharedString::from(store.title_of(&path()).unwrap_or_else(path));
+    let x = animated_value(0.0);
+    let dragged = signal(false);
+    cleanup(move || {
+        places.with(|m| {
+            m.remove(&gone);
+        })
+    });
+    view()
+        .group()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .h(px(28.0))
+        .pr_0p5()
+        .rounded(move || theme().radius)
+        .on_layout(move |b: &Bounds<Points>| {
+            places.with(|m| m.insert(placed.clone(), (b.origin.x.0, b.size.width.0)));
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .transition_colors()
+        .duration(ui::motion::INSTANT)
+        .z_index(move || if dragged.get() { 10 } else { 0 })
+        .style_with(move |s| {
+            let s = if active() {
+                s.bg(theme().sidebar_accent)
+            } else {
+                s
+            };
+            if dragged.get() {
+                s.bg(theme().popover).shadow_md()
+            } else {
+                s
+            }
+        })
+        .pan_values(Some(&x), None)
+        .bind_translate_x(&x)
+        .pan_enabled(is_desktop)
+        .on_pan_start(move |_: &PanEvent| dragged.set(true))
+        .on_pan_end(move |e: &PanEvent| {
+            dragged.set(false);
+            x.set(0.0);
+            if e.cancelled {
+                return;
+            }
+            let me = path();
+            let to = places.with(|m| {
+                let (at, w) = m.get(&me).copied().unwrap_or_default();
+                let middle = at + w / 2.0 + e.translation.x.0;
+                m.iter()
+                    .filter(|(p, (x, w))| **p != me && x + w / 2.0 < middle)
+                    .count()
+            });
+            store.move_tab(&me, to);
+        })
+        .child(
+            nsh_base::button()
+                .on_press(move || store.open(path()))
+                .selected(active)
+                .flex_row()
+                .items_center()
+                .h_full()
+                .max_w(px(200.0))
+                .pl_2p5()
+                .pr_1()
+                .rounded(move || theme().radius)
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .tooltip(ui::tip(move || SharedString::from(path())))
+                .accessibility_label(move || Some(title()))
+                .child(
+                    text(title)
+                        .number_of_lines(1)
+                        .text_sm()
+                        .text_color(move || {
+                            if active() {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+        )
+        .child(
+            when(pinned, move || {
+                ui::icon_btn(ui::Icon::Pin, tr("Bỏ ghim tab"), move || {
+                    store.toggle_pin(path())
+                })
+                .size(px(20.0))
+            })
+            .otherwise(move || {
+                ui::icon_btn(ui::Icon::Close, tr("Đóng tab"), move || {
+                    store.close_tab(&path())
+                })
+                .size(px(20.0))
+                .opacity(move || if active() { 1.0_f32 } else { 0.0 })
+                .group_hover(|s| s.opacity(1.0))
+                .focus_visible(|s| s.opacity(1.0))
+            }),
+        )
 }
 
 fn banners() -> impl IntoElement {
@@ -1343,30 +1649,30 @@ fn banners() -> impl IntoElement {
             move || store.read_only.get(),
             || {
                 ui::banner(
-                    "Kho đang được một cửa sổ Corvi khác giữ: bạn chỉ xem, không sửa được ở đây.",
+                    tr("Kho đang được một cửa sổ Corvi khác giữ: bạn chỉ xem, không sửa được ở đây."),
                     false,
                 )
             },
         ))
         .child(when(conflict, move || {
             ui::banner(
-                "Note này vừa đổi trên đĩa trong lúc bạn sửa. Chưa có gì bị ghi đè.",
+                tr("Note này vừa đổi trên đĩa trong lúc bạn sửa. Chưa có gì bị ghi đè."),
                 true,
             )
             .child(ui::btn(
-                "Giữ bản của tôi",
+                tr("Giữ bản của tôi"),
                 Variant::Primary,
                 Size::Sm,
                 move || store.resolve_keep_mine(),
             ))
             .child(ui::btn(
-                "Lưu bản của tôi thành note mới",
+                tr("Lưu bản của tôi thành note mới"),
                 Variant::Outline,
                 Size::Sm,
                 move || store.resolve_take_disk(true),
             ))
             .child(ui::btn(
-                "Dùng bản trên đĩa",
+                tr("Dùng bản trên đĩa"),
                 Variant::Ghost,
                 Size::Sm,
                 move || store.resolve_take_disk(false),
@@ -1379,15 +1685,12 @@ fn banners() -> impl IntoElement {
                 let path = move || d.with(|(p, _)| p.clone());
                 ui::banner(
                     move || {
-                        SharedString::from(format!(
-                            "Có bản nháp chưa lưu của “{}” từ lần trước.",
-                            path()
-                        ))
+                        SharedString::from(tf!("Có bản nháp chưa lưu của “{a}” từ lần trước.", a = path()))
                     },
                     false,
                 )
                 .child(ui::btn(
-                    "Khôi phục",
+                    tr("Khôi phục"),
                     Variant::Primary,
                     Size::Sm,
                     move || {
@@ -1396,7 +1699,7 @@ fn banners() -> impl IntoElement {
                     },
                 ))
                 .child(ui::btn(
-                    "Bỏ bản nháp",
+                    tr("Bỏ bản nháp"),
                     Variant::Ghost,
                     Size::Sm,
                     move || store.discard_draft(path()),
@@ -1405,81 +1708,50 @@ fn banners() -> impl IntoElement {
         ))
 }
 
+/// Under the note: its words, and whether it is saved.
 fn status_line() -> impl IntoElement {
     let store = store();
     let state = move || match store.save_state.get() {
-        SaveState::Saved => "Đã lưu".into(),
-        SaveState::Dirty => "Chưa lưu…".into(),
-        SaveState::Saving => "Đang lưu…".into(),
-        SaveState::Conflict(_) => "Xung đột: chưa ghi".into(),
-        SaveState::Error(e) => SharedString::from(format!("Lỗi lưu: {e}")),
+        SaveState::Saved => tr("Đã lưu").into(),
+        SaveState::Dirty => tr("Chưa lưu…").into(),
+        SaveState::Saving => tr("Đang lưu…").into(),
+        SaveState::Conflict(_) => tr("Xung đột: chưa ghi").into(),
+        SaveState::Error(e) => SharedString::from(tf!("Lỗi lưu: {e}", e = e)),
     };
-    let dot = move || match store.save_state.get() {
-        SaveState::Saved => ui::success(),
-        SaveState::Dirty | SaveState::Saving => ui::warning(),
-        _ => theme().destructive,
-    };
+    let failed = move || matches!(store.save_state.get(), SaveState::Error(_));
     when(
         move || store.loaded.with(Option::is_some),
         move || {
             view()
                 .flex_row()
                 .items_center()
+                .justify_end()
                 .gap_2()
-                .h(px(28.0))
+                .min_h(px(24.0))
                 .px_4()
-                .border_t_1()
-                .border_color(move || theme().border)
-                .child(
-                    ui::muted(move || SharedString::from(store.open_path().unwrap_or_default()))
-                        .flex_1()
-                        .number_of_lines(1),
-                )
-                .child(
-                    view()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(dot)
-                        .transition_colors()
-                        .duration(ui::motion::FAST),
-                )
                 .child(ui::muted(move || {
-                    let c = store.words.get();
-                    SharedString::from(format!(
-                        "{} từ · {} ký tự · {} phút đọc",
-                        c.words,
-                        c.chars,
-                        c.minutes()
-                    ))
+                    SharedString::from(tf!("{a} từ", a = store.words.get().words))
                 }))
-                .child(ui::muted(state).accessibility_live_region(|| nsh_core::LiveRegion::Polite))
-                .child(when(
-                    move || matches!(store.save_state.get(), SaveState::Error(_)),
-                    move || {
-                        ui::btn(
-                            "Thử lại",
-                            crate::ui::Variant::Outline,
-                            crate::ui::Size::Sm,
-                            move || {
-                                let t = store.current_text();
-                                store.edited(&t);
-                            },
-                        )
-                    },
-                ))
-                .child(ui::icon_btn(
-                    ui::Icon::History,
-                    "Lịch sử phiên bản",
-                    move || store.overlay.set(Overlay::History),
-                ))
-                .child(ui::icon_btn(ui::Icon::Edit, "Đổi tên", move || {
-                    store.overlay.set(Overlay::Rename)
+                .child(
+                    ui::muted(state)
+                        .number_of_lines(1)
+                        .text_color(move || {
+                            if matches!(
+                                store.save_state.get(),
+                                SaveState::Error(_) | SaveState::Conflict(_)
+                            ) {
+                                theme().destructive
+                            } else {
+                                theme().muted_foreground
+                            }
+                        })
+                        .accessibility_live_region(|| nsh_core::LiveRegion::Polite),
+                )
+                .child(when(failed, move || {
+                    ui::btn(tr("Thử lại"), Variant::Outline, Size::Sm, move || {
+                        store.spawn(async move { store.flush().await });
+                    })
                 }))
-                .child(ui::icon_btn(
-                    ui::Icon::Trash,
-                    "Chuyển vào thùng rác",
-                    move || commands::run(store, "trash-note"),
-                ))
         },
     )
 }
@@ -1491,12 +1763,12 @@ const NOTE_ID: &str = "note_id";
 /// rest as written. The file keeps its own key.
 pub(crate) fn prop_label(key: &str) -> &str {
     match key {
-        "status" => "Trạng thái",
-        "due" => "Hạn",
-        "tags" => "Thẻ",
-        "priority" => "Ưu tiên",
-        "aliases" => "Tên khác",
-        "cover" => "Ảnh bìa",
+        "status" => tr("Trạng thái"),
+        "due" => tr("Hạn"),
+        "tags" => tr("Thẻ"),
+        "priority" => tr("Ưu tiên"),
+        "aliases" => tr("Tên khác"),
+        "cover" => tr("Ảnh bìa"),
         _ => key,
     }
 }
@@ -1531,12 +1803,16 @@ fn note_id() -> impl IntoElement {
                         .text_color(move || theme().muted_foreground)
                         .selectable(true),
                 )
-                .child(ui::icon_btn(ui::Icon::Copy, "Chép note_id", move || {
-                    if let Some(v) = id() {
-                        drop(set_clipboard_text(v));
-                        store.say("Đã chép note_id.".to_owned(), false);
-                    }
-                }))
+                .child(ui::icon_btn(
+                    ui::Icon::Copy,
+                    tr("Chép note_id"),
+                    move || {
+                        if let Some(v) = id() {
+                            drop(set_clipboard_text(v));
+                            store.say(tr("Đã chép note_id.").to_owned(), false);
+                        }
+                    },
+                ))
         },
     )
 }
@@ -1544,11 +1820,11 @@ fn note_id() -> impl IntoElement {
 /// Vietnamese name of a property kind, for hints and errors.
 pub(crate) fn kind_name(kind: &str) -> &'static str {
     match kind {
-        "number" => "số",
-        "date" => "ngày (YYYY-MM-DD)",
-        "checkbox" => "true hoặc false",
-        "list" => "danh sách, cách nhau bằng dấu phẩy",
-        _ => "chữ",
+        "number" => tr("số"),
+        "date" => tr("ngày (YYYY-MM-DD)"),
+        "checkbox" => tr("true hoặc false"),
+        "list" => tr("danh sách, cách nhau bằng dấu phẩy"),
+        _ => tr("chữ"),
     }
 }
 
@@ -1576,11 +1852,11 @@ fn properties() -> impl IntoElement {
             return;
         }
         if !md::is_key(&key) {
-            store.say(format!("“{key}” không dùng được làm tên thuộc tính (không chứa “:”, không bắt đầu bằng ký hiệu)."), true);
+            store.say(tf!("“{key}” không dùng được làm tên thuộc tính (không chứa “:”, không bắt đầu bằng ký hiệu).", key = key), true);
             return;
         }
         if i.with_untracked(|i| i.props.iter().any(|(k, _)| *k == key)) {
-            store.say(format!("Note đã có thuộc tính “{key}”."), true);
+            store.say(tf!("Note đã có thuộc tính “{key}”.", key = key), true);
             return;
         }
         let value = md::parse_input("null", &new_value.get_untracked()).unwrap_or(md::Value::Null);
@@ -1593,9 +1869,9 @@ fn properties() -> impl IntoElement {
             move || i.with(|i| i.yaml_error.is_some()),
             move || {
                 text(move || {
-                    SharedString::from(format!(
-                        "YAML lỗi, giữ nguyên tệp: {}",
-                        i.with(|i| i.yaml_error.clone().unwrap_or_default())
+                    SharedString::from(tf!(
+                        "YAML lỗi, giữ nguyên tệp: {a}",
+                        a = i.with(|i| i.yaml_error.clone().unwrap_or_default())
                     ))
                 })
                 .text_xs()
@@ -1605,7 +1881,7 @@ fn properties() -> impl IntoElement {
         ))
         .child(when(
             move || i.with(|i| i.props.iter().all(|(k, _)| k == NOTE_ID) && i.yaml_error.is_none()),
-            || ui::muted("Không có.").px_2(),
+            || ui::muted(tr("Không có.")).px_2(),
         ))
         .child(each(
             // `note_id` is the system's: shown read-only under the details.
@@ -1637,14 +1913,14 @@ fn properties() -> impl IntoElement {
                         view()
                             .flex_row()
                             .gap_2()
-                            .child(ui::muted("Tạo lúc").w(px(84.0)))
+                            .child(ui::muted(tr("Tạo lúc")).w(px(84.0)))
                             .child(ui::muted(move || SharedString::from(t(|t| t.0.clone())))),
                     )
                     .child(
                         view()
                             .flex_row()
                             .gap_2()
-                            .child(ui::muted("Sửa lúc").w(px(84.0)))
+                            .child(ui::muted(tr("Sửa lúc")).w(px(84.0)))
                             .child(ui::muted(move || SharedString::from(t(|t| t.1.clone())))),
                     )
             },
@@ -1659,7 +1935,7 @@ fn properties() -> impl IntoElement {
                     .px_2()
                     .pt_1()
                     .child(
-                        ui::field("Tên mới", new_key)
+                        ui::field(tr("Tên mới"), new_key)
                             .flex_1()
                             .min_w(px(0.0))
                             .h_7()
@@ -1669,7 +1945,7 @@ fn properties() -> impl IntoElement {
                             .on_submit(move |_: &str| add()),
                     )
                     .child(
-                        ui::field("Giá trị", new_value)
+                        ui::field(tr("Giá trị"), new_value)
                             .flex_1()
                             .min_w(px(0.0))
                             .h_7()
@@ -1678,7 +1954,7 @@ fn properties() -> impl IntoElement {
                             .test_id("prop-new-value")
                             .on_submit(move |_: &str| add()),
                     )
-                    .child(ui::icon_btn(ui::Icon::Plus, "Thêm thuộc tính", add))
+                    .child(ui::icon_btn(ui::Icon::Plus, tr("Thêm thuộc tính"), add))
             },
         ))
 }
@@ -1694,14 +1970,14 @@ fn prop_row(
             let (on, k) = (*on, key.clone());
             ui::check(
                 move || on,
-                "Bật/tắt",
+                tr("Bật/tắt"),
                 move || edit_prop(store, FileEdit::Set(k.clone(), md::Value::Bool(!on))),
             )
             .accessibility_label(key.clone())
             .disabled(locked)
             .into_element()
         }
-        md::Value::Raw(_) => ui::muted("Cấu trúc YAML lồng, sửa trong nguồn (⌘⇧M).")
+        md::Value::Raw(_) => ui::muted(tr("Cấu trúc YAML lồng, sửa trong nguồn (⌘⇧M)."))
             .flex_1()
             .into_element(),
         v => {
@@ -1722,7 +1998,12 @@ fn prop_row(
                         draft.set(shown.clone());
                         committed.set(shown.clone());
                         store.say(
-                            format!("“{key2}” cần {}: “{text}” không hợp lệ.", kind_name(kind)),
+                            tf!(
+                                "“{key2}” cần {a}: “{text}” không hợp lệ.",
+                                key2 = key2,
+                                a = kind_name(kind),
+                                text = text
+                            ),
                             true,
                         );
                     }
@@ -1733,7 +2014,7 @@ fn prop_row(
                 match kind {
                     "date" => "YYYY-MM-DD",
                     "list" => "a, b, c",
-                    _ => "Trống",
+                    _ => tr("Trống"),
                 },
                 draft,
             )
@@ -1796,13 +2077,13 @@ fn prop_row(
                 move || {
                     let url = link.clone().unwrap_or_default();
                     let what = if url.starts_with("mailto:") {
-                        "Gửi email"
+                        tr("Gửi email")
                     } else if url.starts_with("tel:") {
-                        "Gọi số này"
+                        tr("Gọi số này")
                     } else if url.starts_with("vault:") {
-                        "Mở tệp"
+                        tr("Mở tệp")
                     } else {
-                        "Mở trang web"
+                        tr("Mở trang web")
                     };
                     ui::icon_btn(ui::Icon::External, what, move || {
                         let url = url.clone();
@@ -1812,7 +2093,7 @@ fn prop_row(
                         }
                         store.spawn(async move {
                             if !open_url(url.clone()).await {
-                                store.say(format!("Không mở được {url}"), true);
+                                store.say(tf!("Không mở được {url}", url = url), true);
                             }
                         });
                     })
@@ -1843,9 +2124,9 @@ fn prop_row(
                             .items_center()
                             .justify_center()
                             .text_color(move || theme().muted_foreground)
-                            .label(format!(
-                                "Chọn giá trị đã dùng cho {}",
-                                pick.with(|p| p.0.clone())
+                            .label(tf!(
+                                "Chọn giá trị đã dùng cho {a}",
+                                a = pick.with(|p| p.0.clone())
                             ))
                             .child(ui::icon(ui::Icon::Down).size(px(14.0))),
                     )
@@ -1903,7 +2184,7 @@ fn prop_row(
                 let k = k.clone();
                 ui::icon_btn(
                     ui::Icon::Close,
-                    format!("Xóa thuộc tính {k}"),
+                    tf!("Xóa thuộc tính {k}", k = k),
                     move || edit_prop(store, FileEdit::Remove(k.clone())),
                 )
             },
@@ -1926,7 +2207,7 @@ pub fn inspector() -> View {
                         .h_12()
                         .px_2()
                         .child(
-                            text("Chi tiết")
+                            text(tr("Chi tiết"))
                                 .flex_1()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1934,16 +2215,16 @@ pub fn inspector() -> View {
                         )
                         .child(ui::icon_btn(
                             ui::Icon::Close,
-                            "Ẩn bảng chi tiết",
+                            tr("Ẩn bảng chi tiết"),
                             move || store.inspector_open.set(false),
                         )),
                 )
-                .child(ui::section("THUỘC TÍNH").pt_2())
+                .child(ui::section(tr("THUỘC TÍNH")).pt_2())
                 .child(properties())
                 .child(ui::section("MỤC LỤC"))
                 .child(when(
                     move || i.with(|i| i.outline.is_empty()),
-                    || ui::muted("Chưa có tiêu đề.").px_2(),
+                    || ui::muted(tr("Chưa có tiêu đề.")).px_2(),
                 ))
                 .child(each(
                     move || i.with(|i| i.outline.clone()),
@@ -2008,7 +2289,7 @@ pub fn inspector() -> View {
                                     .focus_within(|s| s.opacity(1.0))
                                     .transition_opacity()
                                     .duration(ui::motion::INSTANT)
-                                    .child(ui::fold(folded, "Gập mục", move || {
+                                    .child(ui::fold(folded, tr("Gập mục"), move || {
                                         let line = h.with(|h| h.line);
                                         if let Some(n) = i
                                             .with(|i| i.outline.iter().position(|o| o.line == line))
@@ -2018,7 +2299,7 @@ pub fn inspector() -> View {
                                     }))
                                     .child(ui::icon_btn(
                                         ui::Icon::External,
-                                        "Tách mục thành note",
+                                        tr("Tách mục thành note"),
                                         move || {
                                             store.extract_line.set(Some(h.with(|h| h.line)));
                                             store.overlay.set(Overlay::Extract);
@@ -2026,21 +2307,21 @@ pub fn inspector() -> View {
                                     ))
                                     .child(ui::star(
                                         starred,
-                                        "Đánh dấu tiêu đề",
+                                        tr("Đánh dấu tiêu đề"),
                                         move || store.toggle_bookmark(item()),
                                     )),
                             )
                     },
                 ))
                 .child(ui::section(move || {
-                    SharedString::from(format!(
-                        "LIÊN KẾT NGƯỢC · {}",
-                        i.with(|i| i.backlinks.len())
+                    SharedString::from(tf!(
+                        "LIÊN KẾT NGƯỢC · {a}",
+                        a = i.with(|i| i.backlinks.len())
                     ))
                 }))
                 .child(when(
                     move || i.with(|i| i.backlinks.is_empty()),
-                    || ui::muted("Chưa note nào trỏ tới đây.").px_2(),
+                    || ui::muted(tr("Chưa note nào trỏ tới đây.")).px_2(),
                 ))
                 .child(each(
                     move || i.with(|i| i.backlinks.clone()),
@@ -2069,9 +2350,9 @@ pub fn inspector() -> View {
                     move || {
                         view()
                             .child(ui::section(move || {
-                                SharedString::from(format!(
-                                    "NHẮC ĐẾN CHƯA LIÊN KẾT · {}",
-                                    i.with(|i| i.mentions.len())
+                                SharedString::from(tf!(
+                                    "NHẮC ĐẾN CHƯA LIÊN KẾT · {a}",
+                                    a = i.with(|i| i.mentions.len())
                                 ))
                             }))
                             .child(each(
@@ -2104,7 +2385,7 @@ pub fn inspector() -> View {
                                             ),
                                         )
                                         .child(ui::btn(
-                                            "Liên kết",
+                                            tr("Liên kết"),
                                             Variant::Ghost,
                                             Size::Sm,
                                             move || {
@@ -2117,7 +2398,7 @@ pub fn inspector() -> View {
                             ))
                     },
                 ))
-                .child(ui::section("LIÊN KẾT RA"))
+                .child(ui::section(tr("LIÊN KẾT RA")))
                 .child(each(
                     move || i.with(|i| i.outgoing.clone()),
                     |(t, line, _)| (t.clone(), *line),
@@ -2125,8 +2406,8 @@ pub fn inspector() -> View {
                         let label = move || {
                             o.with(|(t, _, r)| match r {
                                 Resolved::One(_) => SharedString::from(t.clone()),
-                                Resolved::Ambiguous(_) => format!("{t} — trùng tên").into(),
-                                Resolved::Missing => format!("{t} — chưa có, bấm để tạo").into(),
+                                Resolved::Ambiguous(_) => tf!("{t} — trùng tên", t = t).into(),
+                                Resolved::Missing => tf!("{t} — chưa có, bấm để tạo", t = t).into(),
                             })
                         };
                         ui::row(
@@ -2198,20 +2479,20 @@ fn local_graph() -> impl IntoElement {
             view()
                 .flex_row()
                 .items_end()
-                .child(ui::section("ĐỒ THỊ CỤC BỘ").flex_1())
+                .child(ui::section(tr("ĐỒ THỊ CỤC BỘ")).flex_1())
                 .child(
                     ui::btn(
-                        move || SharedString::from(format!("Độ sâu {}", depth.get())),
+                        move || SharedString::from(tf!("Độ sâu {a}", a = depth.get())),
                         Variant::Ghost,
                         Size::Sm,
                         move || depth.update(|d| *d = if *d == 1 { 2 } else { 1 }),
                     )
-                    .accessibility_label("Đổi độ sâu đồ thị"),
+                    .accessibility_label(tr("Đổi độ sâu đồ thị")),
                 ),
         )
         .child(when(
             move || data.with(|(n, _)| n.len() <= 1),
-            || ui::muted("Note này chưa liên kết với note nào.").px_2(),
+            || ui::muted(tr("Note này chưa liên kết với note nào.")).px_2(),
         ))
         .child(when(
             move || data.with(|(n, _)| n.len() > 1),

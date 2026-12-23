@@ -2,10 +2,12 @@
 //! from here, with its look, states and motion from the theme's tokens.
 //! Features pass layout (width, flex, margins), never colors or radii.
 
+use crate::lang::tr;
 use nsh_base::{button, hover_card, input, theme};
 use nsh_core::prelude::*;
 
 mod icons;
+pub mod themes;
 pub use icons::{Icon, icon};
 
 /// Motion tokens (ms). Leaving is faster than entering.
@@ -45,6 +47,41 @@ pub fn mark_foreground() -> AdaptiveColor {
     theme()
         .color("mark-foreground")
         .unwrap_or(theme().foreground)
+}
+
+/// What dims the window behind a dialog.
+pub fn scrim() -> AdaptiveColor {
+    theme()
+        .color("scrim")
+        .unwrap_or(theme().foreground)
+        .opacity(0.4)
+}
+
+/// The height of the row at the top of the window: tabs, the sidebar's head.
+pub const TOP_BAR: f32 = 40.0;
+
+/// A row at the top of the window. On the desktops it is the window's title
+/// bar: it drags the window and keeps clear of the system's buttons.
+pub fn top_bar(children: impl IntoElement) -> View {
+    let row = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap_0p5()
+        .px_2()
+        .child(children);
+    if is_desktop() {
+        view().child(
+            nsh_base::title_bar()
+                .h(px(TOP_BAR))
+                .w_full()
+                .items_center()
+                .child(row),
+        )
+    } else {
+        view().h(px(TOP_BAR)).child(row)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,47 +252,6 @@ pub fn tip(label: impl IntoReactive<SharedString>) -> View {
         .child(text(label).text_xs().text_color(move || theme().background))
 }
 
-/// One option of a segmented control ([`segmented`]): icon and label, a
-/// raised fill while selected.
-/// `wide` false shows the icon alone, with the label as its tooltip.
-pub fn segment(
-    glyph: Icon,
-    label: &'static str,
-    wide: impl Fn() -> bool + Copy + 'static,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::ButtonElement {
-    button()
-        .on_press(on_press)
-        .selected(selected)
-        .accessibility_label(label)
-        .tooltip(tip(label))
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .h_7()
-        .px_2p5()
-        .rounded(move || theme().radius)
-        .transition_colors()
-        .duration(motion::INSTANT)
-        .ease_out()
-        .style_with(move |s| {
-            if selected() {
-                s.bg(theme().background)
-                    .text_color(theme().foreground)
-                    .shadow_sm()
-            } else {
-                s.text_color(theme().muted_foreground)
-            }
-        })
-        .hover(|s| s.text_color(move || theme().foreground))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(icon(glyph).size(px(16.0)))
-        .child(when(wide, move || {
-            text(label).text_sm().font_weight(FontWeight::MEDIUM)
-        }))
-}
-
 /// A tab of a page's tab row: icon and label, underlined in the accent
 /// while it is the one shown.
 pub fn tab(
@@ -290,31 +286,20 @@ pub fn tab(
         .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
 }
 
-/// The track of a segmented control: its [`segment`]s side by side.
-pub fn segmented() -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_0p5()
-        .p_0p5()
-        .rounded_lg()
-        .bg(move || theme().muted)
-        .role(AccessibilityRole::Radiogroup)
-}
-
 /// A sidebar destination: icon, label and an optional trailing hint, in
 /// the accent while it is the current route.
 pub fn nav_row(
     glyph: Icon,
-    label: impl Into<SharedString>,
+    label: impl IntoReactive<SharedString>,
     selected: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    let label = label.into();
+    let label = label.into_reactive();
+    let spoken = label.clone();
     row(selected, on_press)
-        .accessibility_label(label.clone())
-        .gap_2p5()
-        .child(icon(glyph).text_color(move || {
+        .accessibility_label(move || Some(spoken.get()))
+        .min_h(px(28.0))
+        .child(icon(glyph).size(px(16.0)).text_color(move || {
             if selected() {
                 theme().sidebar_accent_foreground
             } else {
@@ -323,7 +308,7 @@ pub fn nav_row(
         }))
         .child(row_label(label).style_with(move |s| {
             if selected() {
-                s.font_weight(FontWeight::SEMIBOLD)
+                s.font_weight(FontWeight::MEDIUM)
             } else {
                 s
             }
@@ -456,14 +441,6 @@ pub fn cell_field(value: impl IntoReactive<String>) -> Input {
         })
 }
 
-/// A multi-line field.
-pub fn text_area(placeholder: &'static str, value: Signal<String>) -> Input {
-    field(placeholder, value)
-        .multiline(true)
-        .h(px(140.0))
-        .py_2()
-}
-
 /// A list row: a full-width pressable with hover wash and a selected fill.
 pub fn row(
     selected: impl Fn() -> bool + Copy + 'static,
@@ -515,8 +492,7 @@ pub fn muted(label: impl IntoReactive<SharedString>) -> Text {
 pub fn section(label: impl IntoReactive<SharedString>) -> Text {
     text(label)
         .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .letter_spacing(px(0.6))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(move || theme().muted_foreground)
         .role(AccessibilityRole::Header)
         .px_2()
@@ -559,7 +535,7 @@ pub fn status_word(raw: &str) -> (String, &'static str) {
         "done" | "xong" | "completed" | "closed" => ("Xong", "success"),
         _ => return (raw.trim().to_owned(), "accent"),
     };
-    (label.to_owned(), tone)
+    (tr(label).to_owned(), tone)
 }
 
 /// A status value as a tinted pill (accent, warning or success).
@@ -642,7 +618,7 @@ pub fn banner(message: impl IntoReactive<SharedString>, danger: bool) -> View {
 }
 
 /// Text with byte ranges marked (search results).
-pub fn marked(snippet: String, marks: Vec<std::ops::Range<usize>>) -> View {
+pub fn marked(snippet: String, marks: Vec<std::ops::Range<usize>>) -> impl IntoElement {
     let mut parts = Vec::new();
     let mut at = 0;
     for m in marks {
@@ -656,19 +632,20 @@ pub fn marked(snippet: String, marks: Vec<std::ops::Range<usize>>) -> View {
         at = m.end;
     }
     parts.push((snippet[at..].to_owned(), false));
-    view()
-        .flex_row()
-        .flex_wrap()
+    // One text of many runs: apart, each would lose the spaces at its ends.
+    text("")
+        .text_xs()
+        .text_color(move || theme().muted_foreground)
         .children(
             parts
                 .into_iter()
                 .filter(|(s, _)| !s.is_empty())
                 .map(|(s, hit)| {
-                    let t = text(s).text_xs();
+                    let t = text(s);
                     if hit {
-                        t.bg(mark).text_color(mark_foreground).rounded_sm()
+                        t.bg(mark).text_color(mark_foreground)
                     } else {
-                        t.text_color(move || theme().muted_foreground)
+                        t
                     }
                 }),
         )

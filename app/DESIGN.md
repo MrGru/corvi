@@ -11,21 +11,27 @@ soft lavender-on-night in dark mode.
 
 | Family | Layout | Input |
 |---|---|---|
-| Desktop (macOS reference, Windows, Linux) | Sidebar 238 pt · note · inspector 272 pt (≥ 980 pt wide) | Pointer, full keyboard, menu bar with the same commands |
+| Desktop (macOS reference, Windows, Linux) | Sidebar 240 pt · tab bar over the note · details 272 pt (closed until asked for, ≥ 980 pt wide). The tab bar and the sidebar head are the title bar (`ui::top_bar`, 40 pt) | Pointer, full keyboard, menu bar with the same commands |
 | Mobile (iOS, Android), compact width < 600 pt | One page at a time: list → note, “‹ Danh sách” back, palette button | Touch, 44 pt rows; double tap follows a `[[link]]` |
 
 ## Tokens
 
-- Colors: `theme.json` only (light/dark), the neutral + violet palette of
-  `Corvi-Redesign/tokens.json` (muted text darkened to `#6C6C77` for AA on the sidebar).
+- Colors: `theme.json` only (light/dark), warm neutrals with one violet
+  primary; `scrim` is the dimming under every dialog (`ui::scrim`).
   App roles beyond the base set: `success` (saved), `warning` (unsaved, favourite star),
   `mark` / `mark-foreground` (search hits), `*-surface` / `*-foreground` pairs for status
   pills (`ui::status_pill`: kanban columns). Selected navigation uses `sidebar-accent`. No raw colors in feature code.
+- Themes: `themes.json` lists the color themes (Corvi, Giấy, Bắc cực, Rừng, Hoa hồng), each
+  only what it changes of `theme.json`, light and dark. `ui::themes` merges them; a test
+  holds text to 4.5 : 1 in every one.
+- Languages: Vietnamese is the source text, `src/lang/en.json` the English. Every text shown
+  goes through `tr("…")` or `tf!("… {n} …", n = …)`; a test fails for one without English.
 - Radius `0.375rem` (6); popups `rounded_lg`; rows use the theme radius.
 - Icons: `ui::Icon` / `ui::icon` — 18 pt outline SVGs in `assets/icons/`, stroke 1.65,
   `currentColor`, so they take the text color of their control. No emoji as control icons.
-- Type: 15 pt note text (user setting 11–28), line height 1.6×; UI text `text_sm`;
-  section headers `text_xs` semibold, muted.
+- Type: 16 pt note text (user setting 11–28), line height 1.6×; UI text `text_sm`;
+  section headers `text_xs` medium, muted.
+- Tree: 26 pt rows, 12 pt indent per level, one 16 pt slot for the chevron or the file icon.
 - Reading width: 46 em of the note font unless “Toàn khung” is chosen.
 - Motion (`ui::motion`): `INSTANT` 120 ms (hover, press), `FAST` 180 ms (popups, state
   dots), `BASE` 240 ms (notices); press scale 0.97, icon press 0.95. Ease-out in.
@@ -34,9 +40,9 @@ soft lavender-on-night in dark mode.
 ## The `ui` layer (`src/ui/mod.rs`)
 
 `btn` / `btn_icon` (Primary, Secondary, Ghost, Outline × Sm, Md), `icon_btn` (icon or
-text glyph, with tooltip), `segmented` / `segment`, `tab`, `nav_row`, `inline_field`, `tip`, `check`, `field`,
-`text_area`, `cell_field`, `row`, `row_label`, `muted`, `section`, `title`, `badge`, `kbd`,
-`popup_surface`, `empty`, `banner`, `marked`. Features never style `nsh_base`
+text glyph, with tooltip), `tab`, `nav_row`, `inline_field`, `tip`, `check`, `field`,
+`cell_field`, `row`, `row_label`, `muted`, `section`, `title`, `badge`, `kbd`,
+`popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`. Features never style `nsh_base`
 controls directly; palettes and menus get their classes from one place
 (`overlays.rs` `ITEM_CLASS`, `views_ui.rs` `item`).
 
@@ -48,21 +54,27 @@ controls directly; palettes and menus get their classes from one place
 | All buttons | press | `active` scale + opacity | `PRESS_SCALE` / `ICON_PRESS_SCALE`; opacity only with reduced motion |
 | Sidebar, lists | row hover / selected fill | `transition_colors` | `INSTANT` |
 | Sidebar | nav row selected (icon tints, label semibold); one active item at a time | `transition_colors` | `INSTANT` |
-| Sidebar | Thẻ expand / collapse (chevron ↔ down) | glyph swap, rows inserted; instant | — |
-| Note toolbar | Trực quan / Markdown / Đọc segment | selected fill + `shadow_sm` via `transition_colors` | `INSTANT` |
+| Sidebar | folder expand / collapse (chevron ↔ down) | glyph swap, rows inserted | instant |
+| Sidebar | folder `+` appears on row hover or keyboard focus | `group_hover` / `focus_within` opacity | `INSTANT` |
+| Note header | More menu: mode, details, settings, find, file actions | `nsh_base::menu` popup; a tick marks what is on | platform |
 | Collection | view tab selected | 2 pt primary underline, `transition_colors` | `INSTANT` |
 | All icon buttons | tooltip | native hover card delay | — |
-| Note toolbar | toolbar narrower than 640 pt: mode labels drop, icons stay (label as tooltip) | instant swap on layout | — |
 | Inspector outline | row tools (fold, extract, star) fade in on row hover or keyboard focus; stay shown when folded or starred | `group_hover` / `focus_within` opacity, `transition_opacity` | `INSTANT` |
 | Kanban | status columns as tinted pills (Cần làm / Đang làm / Xong); the file keeps the raw value | static | — |
-| Overlays (switcher, palette, capture, history, trash, rename, templates, settings) | open | `bind_motion` entering: opacity 0→1, scale 0.97→1 | `FAST`, ease-out; fade preset with reduced motion |
+| Settings | language chosen | every window's content is made again in it; note, caret and dialog stay | instant |
+| Settings | color theme chosen | tokens swap everywhere at once; its button keeps the selected fill | instant |
+| Every dialog | open: the scrim covers the whole window from its first frame | `ModalAnimation::Fade` (never `Slide`, which carried the backdrop up with it) | platform fade |
+| Overlays (search, switcher, palette, new folder, move, history, trash, rename, templates, settings) | open: the panel | `bind_motion` entering: opacity 0→1, scale 0.97→1 | `FAST`, ease-out; fade preset with reduced motion |
 | Overlays | close | removed with the dialog layer (native dismissal) | — |
 | Notice bar | appears | `bind_motion` entering: opacity, translate Y 12→0 | `BASE`; fade with reduced motion |
 | Notice bar | leaves | timeout removes it (4 s, 8 s for errors) | — |
-| Status line | save dot Saved ↔ Unsaved ↔ Error | `transition_colors` on the dot | `FAST` |
+| Status line | Saved ↔ Unsaved ↔ Error | text swap, colour on error; polite live region | instant |
 | Note pane | note switch / reading ↔ editing | instant swap: the text is the content, a fade would delay reading | — |
 | Note pane | WYSIWYG ↔ Markdown source (⌘⇧M, or find) | instant swap, same reason | — |
-| Tab bar | pin / unpin (📌 ↔ ✕, tab moves to the pinned group at the front) | glyph swap + keyed re-order, instant: the tab's place is the feedback | — |
+| Tab bar | pin / unpin (pin ↔ close, tab moves to the pinned group at the front) | glyph swap + keyed re-order, instant: the tab's place is the feedback | — |
+| Tab bar | tab dragged | `pan_values` + `bind_translate_x` follow the pointer 1:1, lifted fill + `shadow_md`; on drop the tabs re-order | direct manipulation |
+| Tab bar | another note opens | strip scrolls its tab into view | instant |
+| Tab bar | title follows the first line typed | text swap | instant |
 | Tab bar | close refused on a pinned tab | notice bar (above) | as notice bar |
 | Note pane | file dropped / pasted into a note | link inserted at the caret (notice only on failure); no drop-zone animation | — |
 | Kanban / calendar | card moves after “Chuyển sang…” / “Dời…” | list re-keys; the card appears in its new column | instant (keyed `each`) |
@@ -81,16 +93,16 @@ controls directly; palettes and menus get their classes from one place
 | Inspector | local graph depth 1 ↔ 2 | canvas redrawn, name buttons re-positioned | instant |
 | Properties page | rename preview → confirm → undo banner | inline field, preview text, banner inserted | instant; banner as notice |
 | `corvi://` link that writes | confirm dialog opens | as Overlays | `FAST` |
-| Note pane | `/` typed → block menu by the caret; ↑↓ move the choice | `bind_motion` entering (`ui::motion::popup_enter`), selected row `transition_colors` | `FAST` / `INSTANT`; fade with reduced motion |
+| Note pane | `/` typed → block menu by the caret (above it when there is no room below); ↑↓ move the choice and keep it in view | `bind_motion` entering (`ui::motion::popup_enter`), selected row `transition_colors` | `FAST` / `INSTANT`; fade with reduced motion |
 | Note pane | block chosen / Escape | menu removed; the block's new look is the feedback | instant |
 | Note pane | caret enters / leaves a table → table bar (+/− row, column, align) | bar enters with `popup_enter`, leaves instantly | `FAST` |
 | Note pane | callout `> [!kind]`, `==highlight==`, footnote `[^1]` | styled by node / mark classes as typed; footnote press scrolls to its note and back | instant (scroll is the feedback) |
 | Note pane | `[[note#heading]]`, `[[note#^id]]` followed; bookmark `note#heading` opened | note opens, then caret + scroll to the heading or block (120 ms after it shows) | the scroll is the feedback |
 | Reading mode | `![[note#section]]`, `![[view:Name]]`, `![[query:…]]` | quoted block filled in when read off the UI thread (text first, embeds a moment later) | instant swap |
-| Note toolbar | lock ↔ unlock (`locked: true`) | 🔒 Mở khoá replaces Đọc/Sửa; the reader replaces the editor | instant |
+| Note header | lock ↔ unlock (`locked: true`) | lock icon before the path; the reader replaces the editor | instant |
 | Note toolbar, outline | favorite / heading bookmark ☆ ↔ ★ | `ui::star` glyph swap, warning colour; press scale | `ICON_PRESS_SCALE` |
 | Sidebar | bookmark added / removed (★ note, § heading, ⌕ query) | keyed row inserted / removed | instant |
-| Search page | ☆ Lưu truy vấn ↔ ★ Đã lưu | label swap | instant |
+| Search popup | results follow the typing after 120 ms; star saves the query | rows re-keyed; `ui::star` glyph swap | instant |
 | Inspector | unlinked mention → Liên kết | row leaves when the line becomes a link; backlinks gain it | instant |
 | View toolbar | + Hoặc → filter in a new OR group | chip shows “hoặc ·”; keyed chips | instant |
 | Table | title column pinned (TÊN 📌) and scrolled sideways | pinned cells follow the scroll with `translate_x` = scroll offset, on a background fill over the rest | direct manipulation |

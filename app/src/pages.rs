@@ -1,15 +1,16 @@
 //! Full pages: the welcome screen, search, tasks, broken links and properties.
 
-use std::{path::PathBuf, time::Duration};
+use crate::lang::tr;
+use std::path::PathBuf;
 
 use nsh_base::{menu, menu_item, theme};
 use nsh_core::prelude::*;
 
-use corvi_core::index::{Hit, Resolved, TaskRow};
+use corvi_core::index::{Resolved, TaskRow};
 
 use crate::{
     commands,
-    store::{FileEdit, Main, store},
+    store::{FileEdit, store},
     ui::{self, Size, Variant},
 };
 
@@ -37,30 +38,36 @@ pub fn welcome() -> impl IntoElement {
             .child(image(LOGO).size(px(72.0)).rounded_xl().label("Corvi"))
             .child(ui::title("Corvi"))
             .child(
-                text("Ghi chú Markdown nằm ngay trong thư mục của bạn. Không cần tài khoản, không cần mạng; xóa app thì các tệp vẫn còn nguyên.")
+                text(tr("Ghi chú Markdown nằm ngay trong thư mục của bạn. Không cần tài khoản, không cần mạng; xóa app thì các tệp vẫn còn nguyên."))
                     .text_sm()
                     .text_color(move || theme().muted_foreground),
             )
             .child(
                 view()
                     .gap_2()
-                    .child(ui::btn("Mở thư mục làm kho…", Variant::Primary, Size::Md, move || {
-                        commands::spawn_pick(store, "Chọn thư mục kho", |store, dir| store.open_vault(dir))
+                    .child(ui::btn(tr("Mở thư mục làm kho…"), Variant::Primary, Size::Md, move || {
+                        commands::spawn_pick(store, tr("Chọn thư mục kho"), |store, dir| store.open_vault(dir))
                     }))
-                    .child(ui::btn("Tạo kho mẫu để thử", Variant::Secondary, Size::Md, move || {
-                        let dir = default_home().join("Corvi mẫu");
+                    .child(ui::btn(tr("Tạo kho mẫu để thử"), Variant::Secondary, Size::Md, move || {
+                        let dir = default_home().join(tr("Corvi mẫu"));
                         store.create_sample(dir);
                     }))
-                    .child(ui::btn("Tạo kho trống", Variant::Ghost, Size::Md, move || {
+                    .child(ui::btn(tr("Tạo kho trống"), Variant::Ghost, Size::Md, move || {
                         let dir = default_home().join("Corvi");
                         if let Err(e) = std::fs::create_dir_all(&dir) {
-                            store.say(format!("Không tạo được {}: {e}", dir.display()), true);
+                            store.say(tf!("Không tạo được {a}: {e}", a = dir.display(), e = e), true);
                         } else {
                             store.open_vault(dir);
                         }
                     })),
             )
-            .child(ui::muted(move || SharedString::from(format!("Kho mới được tạo trong {}", default_home().display())))),
+            .child(ui::muted(move || SharedString::from(tf!("Kho mới được tạo trong {a}", a = default_home().display()))))
+            .child(view().flex_row().gap_1().children(crate::lang::LANGUAGES.map(|(id, name)| {
+                ui::btn(name, Variant::Ghost, Size::Sm, move || {
+                    store.set_settings(|s| s.language = id.into())
+                })
+                .selected(move || store.settings.with(|s| s.language == id))
+            }))),
     ))
 }
 
@@ -73,106 +80,6 @@ fn page(title: &'static str) -> View {
             .px_6()
             .child(ui::title(title)),
     )
-}
-
-pub fn search() -> impl IntoElement {
-    let store = store();
-    let query = store.search_query;
-    let hits = signal(Vec::<Hit>::new());
-    let busy = signal(false);
-    let generation = stored(0u64);
-    // 120 ms after the last key; an older answer never replaces a newer one.
-    effect(move || {
-        let q = query.get();
-        let g = generation.with(|g| {
-            *g += 1;
-            *g
-        });
-        spawn(async move {
-            timer(Duration::from_millis(120)).await;
-            if generation.get() != g {
-                return;
-            }
-            if q.trim().is_empty() {
-                hits.set(Vec::new());
-                return;
-            }
-            busy.set(true);
-            let found = store.search(q).await;
-            if generation.get() == g {
-                hits.set(found);
-                busy.set(false);
-            }
-        });
-    });
-    page("Tìm trong kho")
-        .child(
-            view()
-                .px_6()
-                .gap_1()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            ui::field("Tìm… (bỏ dấu cũng được: “ke hoach”), \"cụm từ\", -loại, tag:, path:, title:, task:, /regex/", query)
-                                .flex_1()
-                                .auto_focus(true)
-                                .test_id("search-field"),
-                        )
-                        .child(
-                            ui::btn_icon(
-                                ui::Icon::Star,
-                                move || {
-                                    let saved = store.favorites.with(|f| f.contains(&format!("?{}", query.get().trim())));
-                                    SharedString::from(if saved { "Đã lưu" } else { "Lưu truy vấn" })
-                                },
-                                Variant::Ghost,
-                                Size::Sm,
-                                move || store.toggle_bookmark(format!("?{}", query.get_untracked().trim())),
-                            )
-                            .disabled(move || query.with(|q| q.trim().is_empty())),
-                        ),
-                )
-                .child(ui::muted(move || {
-                    SharedString::from(if busy.get() {
-                        "Đang tìm…".to_owned()
-                    } else if query.with(|q| q.trim().is_empty()) {
-                        "Gõ để tìm trong mọi note.".to_owned()
-                    } else {
-                        format!("{} kết quả", hits.with(Vec::len))
-                    })
-                })),
-        )
-        .child(
-            list(
-                move || hits.with(Vec::len),
-                move |at| {
-                    let hit = computed(move || hits.with(|h| h.get(at.index()).cloned()));
-                    let get = move |f: fn(&Hit) -> String| hit.with(|h| h.as_ref().map(f).unwrap_or_default());
-                    ui::row(|| false, move || store.open(get(|h| h.path.clone())))
-                        .flex_col()
-                        .items_stretch()
-                        .gap_1()
-                        .py_2()
-                        .mx_4()
-                        .accessibility_label(move || Some(SharedString::from(get(|h| h.title.clone()))))
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_2()
-                                .child(ui::row_label(move || SharedString::from(get(|h| h.title.clone()))))
-                                .child(ui::muted(move || SharedString::from(get(|h| h.path.clone()))).number_of_lines(1)),
-                        )
-                        .child(dynamic(move || hit.with(|h| h.as_ref().map(|h| ui::marked(h.snippet.clone(), h.marks.clone())))))
-                },
-            )
-            .keys(move || hits.with(|h| h.iter().map(|h| h.path.clone()).collect::<Vec<_>>()))
-            .estimated_item_size(px(64.0))
-            .empty(when(move || query.with(|q| !q.trim().is_empty()) && !busy.get(), || ui::empty("Không tìm thấy gì.")))
-            .flex_1(),
-        )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -220,7 +127,7 @@ pub fn tasks() -> impl IntoElement {
                 }
             })
     };
-    page("Việc cần làm")
+    page(tr("Việc cần làm"))
         .child(
             view()
                 .flex_row()
@@ -229,13 +136,13 @@ pub fn tasks() -> impl IntoElement {
                 .px_6()
                 .pb_2()
                 .role(AccessibilityRole::Radiogroup)
-                .child(choice("Chưa xong", TaskFilter::Open))
-                .child(choice("Hôm nay", TaskFilter::Today))
-                .child(choice("Tất cả", TaskFilter::All))
+                .child(choice(tr("Chưa xong"), TaskFilter::Open))
+                .child(choice(tr("Hôm nay"), TaskFilter::Today))
+                .child(choice(tr("Tất cả"), TaskFilter::All))
                 .child(view().flex_1())
-                .child(ui::muted(
+                .child(ui::muted(tr(
                     "Ưu tiên 🔺⏫🔼🔽⏬ · hạn 📅 2027-01-31 · nhắc ⏰ 2027-01-31 09:00",
-                )),
+                ))),
         )
         .child(
             list(
@@ -272,7 +179,7 @@ pub fn tasks() -> impl IntoElement {
                         .gap_2()
                         .px_6()
                         .py_1()
-                        .child(ui::check(done, "Xong", move || {
+                        .child(ui::check(done, tr("Xong"), move || {
                             let Some(t) = task.get() else { return };
                             store.spawn(async move {
                                 if store
@@ -312,11 +219,11 @@ pub fn tasks() -> impl IntoElement {
                                         move || task.with(|t| t.as_ref().and_then(|t| t.priority));
                                     text(move || {
                                         SharedString::from(match level() {
-                                            Some(1) => "Khẩn",
-                                            Some(2) => "Cao",
-                                            Some(3) => "Vừa",
-                                            Some(4) => "Thấp",
-                                            Some(5) => "Rất thấp",
+                                            Some(1) => tr("Khẩn"),
+                                            Some(2) => tr("Cao"),
+                                            Some(3) => tr("Vừa"),
+                                            Some(4) => tr("Thấp"),
+                                            Some(5) => tr("Rất thấp"),
                                             _ => "",
                                         })
                                     })
@@ -352,7 +259,7 @@ pub fn tasks() -> impl IntoElement {
                                                     .as_ref()
                                                     .and_then(|t| t.due.clone())
                                                     .unwrap_or_default()),
-                                                if late() { " · quá hạn" } else { "" }
+                                                if late() { tr(" · quá hạn") } else { "" }
                                             ))
                                         })
                                         .style_with(move |s| {
@@ -401,22 +308,22 @@ pub fn tasks() -> impl IntoElement {
                                             SharedString::from(
                                                 match get(|t| t.remind.clone().unwrap_or_default())
                                                 {
-                                                    r if r.is_empty() => "Nhắc…".to_owned(),
+                                                    r if r.is_empty() => tr("Nhắc…").to_owned(),
                                                     r => r,
                                                 },
                                             )
                                         })),
                                 )
-                                .child(menu_row("Sau 10 phút", move || {
+                                .child(menu_row(tr("Sau 10 phút"), move || {
                                     snooze(Some(in_minutes(10)))
                                 }))
-                                .child(menu_row("Sau 1 giờ", move || {
+                                .child(menu_row(tr("Sau 1 giờ"), move || {
                                     snooze(Some(in_minutes(60)))
                                 }))
-                                .child(menu_row("Sáng mai 09:00", move || {
+                                .child(menu_row(tr("Sáng mai 09:00"), move || {
                                     snooze(Some(tomorrow()))
                                 }))
-                                .child(menu_row("Bỏ nhắc", move || snooze(None))),
+                                .child(menu_row(tr("Bỏ nhắc"), move || snooze(None))),
                         )
                 },
             )
@@ -428,9 +335,9 @@ pub fn tasks() -> impl IntoElement {
                 })
             })
             .estimated_item_size(px(36.0))
-            .empty(ui::empty(
+            .empty(ui::empty(tr(
                 "Không có việc nào. Viết “- [ ] việc cần làm” trong một note.",
-            ))
+            )))
             .flex_1(),
         )
 }
@@ -476,7 +383,10 @@ pub fn properties() -> impl IntoElement {
             return;
         };
         if !corvi_core::md::is_key(&to) || to == from {
-            store.say(format!("“{to}” không dùng được làm tên thuộc tính."), true);
+            store.say(
+                tf!("“{to}” không dùng được làm tên thuộc tính.", to = to),
+                true,
+            );
             return;
         }
         spawn(async move {
@@ -501,8 +411,8 @@ pub fn properties() -> impl IntoElement {
             reload();
         });
     };
-    page("Thuộc tính")
-        .child(ui::muted("Mọi tên thuộc tính trong frontmatter của kho. Đổi tên một thuộc tính sửa đúng khóa đó trong từng note, giữ nguyên giá trị.").px_6().pb_2())
+    page(tr("Thuộc tính"))
+        .child(ui::muted(tr("Mọi tên thuộc tính trong frontmatter của kho. Đổi tên một thuộc tính sửa đúng khóa đó trong từng note, giữ nguyên giá trị.")).px_6().pb_2())
         .child(when(
             move || last.with(Option::is_some),
             move || {
@@ -521,24 +431,24 @@ pub fn properties() -> impl IntoElement {
                         text(move || {
                             SharedString::from(last.with(|l| {
                                 l.as_ref()
-                                    .map(|l| format!("Đã đổi “{}” thành “{}” trong {} note.", l.from, l.to, l.changed.len()))
+                                    .map(|l| tf!("Đã đổi “{a}” thành “{b}” trong {c} note.", a = l.from, b = l.to, c = l.changed.len()))
                                     .unwrap_or_default()
                             }))
                         })
                         .text_sm()
                         .flex_1(),
                     )
-                    .child(ui::btn("Hoàn tác", Variant::Outline, Size::Sm, move || {
+                    .child(ui::btn(tr("Hoàn tác"), Variant::Outline, Size::Sm, move || {
                         let Some(r) = last.get_untracked() else { return };
                         last.set(None);
                         store.spawn(async move {
                             let (from, to) = (r.from.clone(), r.to.clone());
                             let n = store.undo_rename_key(r).await;
-                            store.say(format!("Đã trả “{to}” về “{from}” trong {n} note."), false);
+                            store.say(tf!("Đã trả “{to}” về “{from}” trong {n} note.", to = to, from = from, n = n), false);
                             reload();
                         });
                     }))
-                    .child(ui::icon_btn(ui::Icon::Close, "Đóng thông báo", move || last.set(None)))
+                    .child(ui::icon_btn(ui::Icon::Close, tr("Đóng thông báo"), move || last.set(None)))
             },
         ))
         .child(
@@ -563,7 +473,7 @@ pub fn properties() -> impl IntoElement {
                                     .child(ui::badge(move || SharedString::from(crate::editor_pane::kind_name(&k.with(|k| k.1.clone())))))
                                     .child(ui::muted(move || SharedString::from(format!("{} note", k.with(|k| k.2)))).w(px(72.0)).text_right())
                                     .child(
-                                        ui::btn("Đổi tên…", Variant::Ghost, Size::Sm, move || {
+                                        ui::btn(tr("Đổi tên…"), Variant::Ghost, Size::Sm, move || {
                                             new_name.set(key());
                                             plan.set(None);
                                             editing.set(Some(key()));
@@ -581,15 +491,15 @@ pub fn properties() -> impl IntoElement {
                                             .items_center()
                                             .gap_2()
                                             .child(
-                                                ui::field("Tên mới", new_name)
+                                                ui::field(tr("Tên mới"), new_name)
                                                     .test_id("prop-rename")
                                                     .auto_focus(true)
                                                     .flex_1()
                                                     .on_change(move |_: &str| plan.set(None))
                                                     .on_submit(move |_: &str| preview()),
                                             )
-                                            .child(ui::btn("Xem trước", Variant::Secondary, Size::Sm, preview))
-                                            .child(ui::btn("Hủy", Variant::Ghost, Size::Sm, move || {
+                                            .child(ui::btn(tr("Xem trước"), Variant::Secondary, Size::Sm, preview))
+                                            .child(ui::btn(tr("Hủy"), Variant::Ghost, Size::Sm, move || {
                                                 editing.set(None);
                                                 plan.set(None);
                                             })),
@@ -604,9 +514,9 @@ pub fn properties() -> impl IntoElement {
                                                     if change.len() > 5 {
                                                         names.push("…");
                                                     }
-                                                    let mut s = format!("Sẽ đổi trong {} note: {}.", change.len(), names.join(", "));
+                                                    let mut s = tf!("Sẽ đổi trong {a} note: {b}.", a = change.len(), b = names.join(", "));
                                                     if !skip.is_empty() {
-                                                        s.push_str(&format!(" Bỏ qua {} note đã có “{}”.", skip.len(), new_name.get_untracked().trim()));
+                                                        s.push_str(&tf!(" Bỏ qua {a} note đã có “{b}”.", a = skip.len(), b = new_name.get_untracked().trim()));
                                                     }
                                                     s
                                                 })
@@ -617,7 +527,7 @@ pub fn properties() -> impl IntoElement {
                                                 .gap_2()
                                                 .child(ui::muted(move || SharedString::from(summary())).flex_1())
                                                 .child(
-                                                    ui::btn("Xác nhận đổi tên", Variant::Primary, Size::Sm, apply)
+                                                    ui::btn(tr("Xác nhận đổi tên"), Variant::Primary, Size::Sm, apply)
                                                         .disabled(move || busy.get() || plan.with(|p| p.as_ref().is_none_or(|p| p.0.is_empty()))),
                                                 )
                                         },
@@ -627,7 +537,7 @@ pub fn properties() -> impl IntoElement {
                 )),
             ),
         )
-        .child(when(move || keys.with(Vec::is_empty), || ui::empty("Chưa note nào có frontmatter.")))
+        .child(when(move || keys.with(Vec::is_empty), || ui::empty(tr("Chưa note nào có frontmatter."))))
 }
 
 pub fn unresolved() -> impl IntoElement {
@@ -637,8 +547,8 @@ pub fn unresolved() -> impl IntoElement {
         let found = store.unresolved().await;
         rows.set(found);
     });
-    page("Liên kết chưa phân giải")
-        .child(ui::muted("Liên kết tới note chưa có, hoặc trùng tên với nhiều note. Corvi không đoán thay bạn.").px_6().pb_2())
+    page(tr("Liên kết chưa phân giải"))
+        .child(ui::muted(tr("Liên kết tới note chưa có, hoặc trùng tên với nhiều note. Corvi không đoán thay bạn.")).px_6().pb_2())
         .child(
             list(
                 move || rows.with(Vec::len),
@@ -648,8 +558,8 @@ pub fn unresolved() -> impl IntoElement {
                     let target = move || r.with(|r| r.as_ref().map(|r| r.1.clone()).unwrap_or_default());
                     let what = move || {
                         r.with(|r| match r.as_ref().map(|r| &r.3) {
-                            Some(Resolved::Ambiguous(ps)) => SharedString::from(format!("trùng: {}", ps.join(", "))),
-                            _ => "chưa có note".into(),
+                            Some(Resolved::Ambiguous(ps)) => SharedString::from(tf!("trùng: {a}", a = ps.join(", "))),
+                            _ => tr("chưa có note").into(),
                         })
                     };
                     view()
@@ -666,15 +576,14 @@ pub fn unresolved() -> impl IntoElement {
                                 .child(ui::muted(move || SharedString::from(src())).max_w(px(240.0)).number_of_lines(1)),
                         )
                         .child(when(move || r.with(|r| matches!(r.as_ref().map(|r| &r.3), Some(Resolved::Missing))), move || {
-                            ui::btn("Tạo note", Variant::Outline, Size::Sm, move || {
+                            ui::btn(tr("Tạo note"), Variant::Outline, Size::Sm, move || {
                                 store.create_note(String::new(), target());
-                                store.main.set(Main::Note);
                             })
                         }))
                 },
             )
             .estimated_item_size(px(36.0))
-            .empty(ui::empty("Mọi liên kết đều trỏ đúng một note."))
+            .empty(ui::empty(tr("Mọi liên kết đều trỏ đúng một note.")))
             .flex_1(),
         )
 }
