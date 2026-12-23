@@ -1,101 +1,120 @@
 # Corvi
 
-Ghi chú Markdown local-first viết bằng Rust và Native Shell (NSH 0.9). Mỗi note là một
-tệp `.md` trong thư mục của bạn; chỉ mục SQLite chỉ là cache, xóa đi sẽ được dựng lại.
+**English** · [Tiếng Việt](README.vi.md)
 
-Kế hoạch: [NSH-Notes-Plan.md](NSH-Notes-Plan.md) · Backlog và trạng thái: [NSH-Notes-Backlog.csv](NSH-Notes-Backlog.csv)
-· Thiết kế và motion: [app/DESIGN.md](app/DESIGN.md)
+Local-first Markdown notes, written in Rust on [Native Shell](https://nsh.dev) (NSH 0.9). Every note is a
+plain `.md` file in a folder you choose. The SQLite index is only a cache: delete it and Corvi rebuilds it.
 
-## Cấu trúc
+The app's interface is currently in Vietnamese.
 
-| Thư mục | Nội dung |
+## Features
+
+- Visual editor over plain Markdown files, with a switch to the Markdown source
+- `[[Links]]`, backlinks, tags, tasks and properties
+- Full-text search that ignores Vietnamese diacritics
+- Saved views of your notes: table, list, Kanban, calendar and gallery
+- Atomic writes, version history, trash, drafts and verified backups
+- Import from CSV, HTML, Markdown, PDF and Notion exports; export to HTML and CSV
+
+## Download
+
+Get the latest build from [Releases](https://github.com/MrGru/corvi/releases).
+
+| System | File |
 |---|---|
-| `core/` | `corvi-core`: kho (ghi nguyên tử, kiểm tra revision, khóa một phiên ghi, thùng rác, lịch sử, nháp, backup có manifest), parser Markdown giữ nguyên byte, chỉ mục FTS5 bỏ dấu tiếng Việt, liên kết/backlink/tag/task/thuộc tính, views. Kèm CLI `corvi`. |
-| `bench/` | `corvi-bench`: sinh kho cố định seed 42 (S/M/L, file dài), đo A (Rust thuần), kiểm tra manifest. Kết quả trong `bench-results/`. |
-| `app/` | Ứng dụng NSH (Rust mode): sidebar, editor trực quan kiểu Notion (tệp vẫn là Markdown; ⌘⇧M chuyển sang Markdown nguồn), inspector, tìm kiếm, Today, Inbox, views bảng/Kanban/lịch, lớp `ui` riêng. |
+| Windows 10 1809+ (64-bit) | `Corvi-<version>-windows-x64-setup.exe`, or the `.zip` to run without installing |
+| macOS 14+ (Apple silicon) | `Corvi-<version>-macos-arm64.zip` |
+| Linux x86_64 (Ubuntu 24.04 or newer, or glibc 2.39+ with GTK 4.14+) | `Corvi-<version>-linux-x64.deb`, or the `.tar.gz` |
 
-Trong kho, Corvi chỉ dùng thêm thư mục `.notes/` (views, templates, trash, history, drafts,
-favorites). Chỉ mục nằm trong thư mục cache của app, không nằm trong kho.
+Android and iOS builds will come later.
 
-## Chạy
+The builds are not signed with a developer certificate yet:
+
+- **macOS** blocks the first launch. Move Corvi to Applications, try to open it once, then choose
+  **Open Anyway** in System Settings → Privacy & Security.
+- **Windows** SmartScreen may warn about an unknown publisher. Choose **More info → Run anyway**.
+
+On Debian and Ubuntu, `apt` installs the libraries Corvi needs with it:
+
+```bash
+sudo apt install ./Corvi-<version>-linux-x64.deb
+```
+
+## Your files
+
+Inside your notes folder, Corvi keeps its own data (views, templates, trash, history, drafts, favorites) in
+`.notes/` and pasted or dropped files in `attachments/`. The index lives in the app's cache folder, outside your notes.
+
+## Shortcuts
+
+Use Ctrl instead of ⌘ on Windows and Linux. Shortcuts can be changed in the app.
+
+| Keys | Action |
+|---|---|
+| ⌘N | New note |
+| ⌘O | Quick open (works without diacritics) |
+| ⌘P | Command palette |
+| ⌘⇧F | Search all notes: words, `"a phrase"`, `-exclude`, `OR`, `tag:`, `path:`, `title:` |
+| ⌘F | Find and replace in the note |
+| ⌘[ / ⌘] | Back / forward |
+| ⌘⇧H | Home page |
+| ⌘⇧E | Reading ↔ editing |
+| ⌘⇧M | Visual editor ↔ Markdown source |
+| ⌘\ | Keep this note in a side pane |
+| ⌘W / ⌘⇧T | Close tab / reopen the last closed tab |
+| ⌘⇧V | Paste an image or file into `attachments/` |
+| ⌘-click | Open a `[[link]]` |
+| ⌘⇧S / ⌘⇧B | Show or hide the sidebar / details |
+| ⌘, | Display settings |
+
+## Development
+
+| Folder | Contents |
+|---|---|
+| `core/` | `corvi-core`: the vault, Markdown parser, index, search and views, plus the `corvi` command line |
+| `app/` | The NSH app. See [app/README.md](app/README.md) and [app/DESIGN.md](app/DESIGN.md) |
+| `bench/` | `corvi-bench`: fixed test vaults and measurements; results are in `bench-results/` |
+
+You need Rust and [NSH 0.9.0](https://nsh.dev/docs/installation). Building on Linux also needs
+`clang libgtk-4-dev`; on Windows, the Visual Studio C++ Build Tools.
+
+Run the tests:
 
 ```bash
 cargo test --workspace
 ```
 
+Run the app, from `app/`:
+
 ```bash
 nsh run
 ```
 
-(chạy trong `app/`). Đóng gói macOS:
+Package it for the system you are on (`macos`, `windows` or `linux`), also from `app/`. The result is in `app/.nsh/out`:
 
 ```bash
 nsh package --target macos
 ```
 
-CLI:
+Use the command line on a notes folder (run it without arguments to list every command):
 
 ```bash
-cargo run -p corvi-core --bin corvi -- search "<kho>" ke hoach
+cargo run -p corvi-core --bin corvi -- search "<folder>" meeting
 ```
 
-Bench (kho S, bản release):
+Performance numbers and what has been tested on each platform are in the
+[M0 report](docs/M0-report.md) (Vietnamese).
+
+## Releasing
+
+Push a version tag. [GitHub Actions](.github/workflows/release.yml) builds the Windows, macOS and Linux
+apps with that version and publishes them as a GitHub Release. A tag with a suffix, such as `v1.1.0-beta.1`,
+becomes a pre-release.
 
 ```bash
-cargo run -p corvi-bench --release -- gen S fixtures/S
-```
-
-```bash
-cargo run -p corvi-bench --release -- run fixtures/S bench-results/A-S.json
-```
-
-Đo B/C trong app (headless) và app macOS thật:
-
-```bash
-cargo test -p nsh-app-corvi --release --test perf -- --ignored --nocapture --test-threads=1
+git tag v1.0.1
 ```
 
 ```bash
-python3 bench/real_mac.py S M
+git push origin v1.0.1
 ```
-
-Đối chiếu một kho với bản sao/bản xuất của nó:
-
-```bash
-cargo run -p corvi-core --release --bin corvi -- compare <kho nguồn> <bản sao>
-```
-
-## Phím tắt (desktop)
-
-| Phím | Lệnh |
-|---|---|
-| ⌘O / Ctrl+O | Mở nhanh (gõ không dấu được; Enter khi không khớp sẽ tạo note, “Thư mục/Tên” tạo trong thư mục) |
-| ⌘P | Bảng lệnh (mọi lệnh, cùng mã với menu) |
-| ⌘⇧F | Tìm toàn kho: từ, `"cụm từ"`, `-loại`, `OR`, `tag:`, `path:`, `title:` |
-| ⌘F | Tìm và thay trong note |
-| ⌘⇧D / ⌘⇧I | Note hôm nay / Ghi nhanh vào Inbox |
-| ⌘[ / ⌘] | Lùi / tới |
-| ⌘⇧E | Chế độ đọc ↔ sửa |
-| ⌘⇧M | Soạn trực quan ↔ Markdown nguồn |
-| ⌘W / ⌘⇧T | Đóng tab / mở lại tab vừa đóng |
-| ⌘⇧V | Dán ảnh / tệp từ clipboard vào `attachments/` (kéo thả tệp vào note cũng được) |
-| ⌘-click (chạm đúp trên mobile) | Mở `[[liên kết]]` |
-| ⌘, | Cài đặt hiển thị |
-
-## Kiểm chứng
-
-Đã chạy trên máy tham chiếu (MacBook Pro M1, macOS); báo cáo đầy đủ ở [docs/M0-report.md](docs/M0-report.md):
-
-- `corvi-core`: 28 test (ghi nguyên tử, xung đột, đổi tên + sửa link, trùng tên không đoán, YAML lỗi, BOM/CRLF,
-  backup kèm `.obsidian`, đối chiếu bản sao, lập chỉ mục theo lô).
-- App: 10 test headless trên engine NSH thật (thêm: ghim tab, kéo thả ảnh vào `attachments/` với tên trùng).
-- Bench A (Rust thuần), B (NSH tối giản) và C (app đầy đủ, headless và app macOS thật) trong `bench-results/`.
-- Build cả năm đích: macOS, Windows (build chéo), Linux arm64 GTK 4 (Docker, test đạt, app mở dưới Xvfb),
-  iOS Simulator và Android emulator (mở, gõ, lưu, mở lại).
-
-Chưa kiểm chứng (cần làm tiếp, xem cột trạng thái trong backlog):
-
-- Android: nếu app bị kill khi IME còn đang ghép chữ ở editor trực quan, từ đó có thể mất (cần sửa ở nsh-base).
-- Chạy trên Windows; mọi máy thật iOS/Android.
-- Gõ tiếng Việt bằng bộ gõ thật (Telex/IME), VoiceOver/TalkBack, focus/clipboard thủ công, kéo thả trên AppKit thật.
-- Motion và checklist hoàn thiện giao diện trên ảnh chụp sáng/tối của app đang chạy.

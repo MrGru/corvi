@@ -1,0 +1,90 @@
+# Push a tag such as v1.0.1 to build the desktop apps and publish a GitHub Release.
+# The tag is the version: nothing to bump by hand. A suffix (v1.1.0-beta.1) makes a pre-release.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        include:
+          - { target: windows, os: windows-2025 }
+          - { target: macos, os: macos-15 } # Apple silicon runner
+          - { target: linux, os: ubuntu-24.04 } # its glibc is the oldest the app runs on
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: v0.9.0 # keep equal to the nsh-* crates in app/Cargo.toml
+
+      - name: Install Linux build packages
+        if: matrix.target == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libgtk-4-dev libwebkitgtk-6.0-dev
+
+      - name: Set the version from the tag
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          VERSION="${GITHUB_REF_NAME#v}" perl -pi -e 's/^version = ".*"/version = "$ENV{VERSION}"/' Cargo.toml
+          cargo update --workspace
+
+      - name: Package
+        working-directory: app
+        run: >-
+          nsh package --target ${{ matrix.target }}
+          --app-version "$VERSION" --build "$GITHUB_RUN_NUMBER"
+          ${{ matrix.target == 'linux' && '--format deb' || '' }}
+
+      - name: Collect the downloads
+        working-directory: app/.nsh/out
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          dist="$GITHUB_WORKSPACE/dist/Corvi-$VERSION"
+          case "${{ matrix.target }}" in
+            windows)
+              cp Corvi-setup.exe "$dist-windows-x64-setup.exe"
+              cp Corvi.zip "$dist-windows-x64.zip" ;;
+            macos)
+              ditto -c -k --keepParent Corvi.app "$dist-macos-arm64.zip" ;;
+            linux)
+              cp ./*.deb "$dist-linux-x64.deb"
+              cp Corvi.tar.gz "$dist-linux-x64.tar.gz" ;;
+          esac
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          args=(--verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"

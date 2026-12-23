@@ -1,6 +1,6 @@
 # Báo cáo M0 — Corvi trên NSH
 
-Ngày 2026-12-20. Theo bước 5 của "M0 theo thứ tự thực hiện" trong `NSH-Notes-Plan.md`: dữ liệu máy, kết quả từng đích,
+Ngày 2026-12-20. Gồm: dữ liệu máy, kết quả từng đích,
 số đo, lỗi tái hiện, quyết định về bộ nhập, phần bị chặn và việc M1.
 
 ## Máy và công cụ
@@ -151,7 +151,7 @@ Nếu lỗi nằm trong NSH, giữ ca tái hiện nhỏ độc lập và thử a
 
 ## Danh sách thủ công cho bạn
 
-Mỗi mục ghi kết quả vào cột trạng thái của backlog.
+Đánh dấu từng mục khi đã kiểm tra xong.
 
 - [ ] **Telex/VNI thật** (NT-005): trên macOS, gõ "Tiếng Việt có dấu, ươ ưở, Nguyễn" bằng bộ gõ hệ thống, cả khi đang lập chỉ mục kho M;
       thêm emoji 👍🏽 và ký tự tổ hợp; con trỏ không nhảy, tệp lưu đúng. Lặp lại trên iOS và Android máy thật.
