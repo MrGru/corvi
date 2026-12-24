@@ -47,11 +47,9 @@ Get the latest build from [Releases](https://github.com/MrGru/corvi/releases).
 
 Android and iOS builds will come later.
 
-The builds are not signed with a developer certificate yet:
-
-- **macOS** blocks the first launch. Move Corvi to Applications, try to open it once, then choose
-  **Open Anyway** in System Settings → Privacy & Security.
-- **Windows** SmartScreen may warn about an unknown publisher. Choose **More info → Run anyway**.
+The macOS app is signed with a Developer ID and notarized by Apple: unzip it, move Corvi to Applications and open it.
+The Windows build is not signed yet, so SmartScreen may warn about an unknown publisher. Choose
+**More info → Run anyway**.
 
 On Debian and Ubuntu, `apt` installs the libraries Corvi needs with it:
 
@@ -72,25 +70,26 @@ Inside your notes folder, Corvi keeps its own data (views, templates, trash, his
 
 ## Shortcuts
 
-Use Ctrl instead of ⌘ on Windows and Linux. Shortcuts can be changed in the app.
+Shortcuts can be changed in the app.
 
-| Keys | Action |
-|---|---|
-| ⌘N | New note |
-| ⌘O | Quick open (works without diacritics) |
-| ⌘P | Command palette |
-| ⌘⇧F | Search all notes: words, `"a phrase"`, `-exclude`, `OR`, `tag:`, `path:`, `title:` |
-| ⌘F | Find and replace in the note |
-| ⌘[ / ⌘] | Back / forward |
-| ⌘⇧H | Home page |
-| ⌘⇧E | Reading ↔ editing |
-| ⌘⇧M | Visual editor ↔ Markdown source |
-| ⌘\ | Keep this note in a side pane |
-| ⌘W / ⌘⇧T | Close tab / reopen the last closed tab |
-| ⌘⇧V | Paste an image or file into `attachments/` |
-| ⌘-click | Open a `[[link]]` |
-| ⌘⇧S / ⌘⇧B | Show or hide the sidebar / details |
-| ⌘, | Display settings |
+| macOS | Windows / Linux | Action |
+|---|---|---|
+| `⌘N` | `Ctrl+N` | New note |
+| `⌘O` | `Ctrl+O` | Quick open (works without diacritics) |
+| `⌘P` | `Ctrl+P` | Command palette |
+| `⌘⇧F` | `Ctrl+Shift+F` | Search all notes: words, `"a phrase"`, `-exclude`, `OR`, `tag:`, `path:`, `title:` |
+| `⌘F` | `Ctrl+F` | Find and replace in the note |
+| `⌘[` / `⌘]` | `Ctrl+[` / `Ctrl+]` | Back / forward |
+| `⌘⇧H` | `Ctrl+Shift+H` | Home page |
+| `⌘⇧E` | `Ctrl+Shift+E` | Reading ↔ editing |
+| `⌘⇧M` | `Ctrl+Shift+M` | Visual editor ↔ Markdown source |
+| `⌘\` | `Ctrl+\` | Keep this note in a side pane |
+| `⌘W` / `⌘⇧T` | `Ctrl+W` / `Ctrl+Shift+T` | Close tab / reopen the last closed tab |
+| Middle-click a tab | Middle-click a tab | Close that tab |
+| `⌘⇧V` | `Ctrl+Shift+V` | Paste an image or file into `attachments/` |
+| `⌘-click` | `Ctrl-click` | Open a `[[link]]` |
+| `⌘⇧S` / `⌘⇧B` | `Ctrl+Shift+S` / `Ctrl+Shift+B` | Show or hide the sidebar / details |
+| `⌘,` | `Ctrl+,` | Display settings |
 
 ## Development
 
@@ -138,6 +137,17 @@ becomes a pre-release, which installed apps are not offered.
 
 The release also carries `latest.json` and one archive per platform (`-macos-aarch64.tar.gz`,
 `-windows-x86_64.zip`, `-linux-x86_64.tar.gz`): installed apps update from them, so keep them there.
+
+The macOS app is signed and notarized with these repository secrets (Settings → Secrets and variables → Actions).
+Without them the release stops:
+
+| Secret | Value |
+|---|---|
+| `MACOS_CERTIFICATE` | The *Developer ID Application* certificate with its private key, exported as `.p12`, in base64 |
+| `MACOS_CERTIFICATE_PWD` | The password given when exporting the `.p12` |
+| `MACOS_NOTARY_API_KEY` | The App Store Connect **team** API key, `AuthKey_<Key ID>.p8`, in base64 |
+| `MACOS_NOTARY_API_KEY_ID` | Its Key ID |
+| `MACOS_NOTARY_API_ISSUER_ID` | The Issuer ID shown above the list of keys |
 
 ```bash
 git tag v1.0.1

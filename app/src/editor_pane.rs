@@ -1889,6 +1889,7 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
         })
     });
     view()
+        .test_id("tab")
         .group()
         .flex_row()
         .items_center()
@@ -1950,6 +1951,12 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                     .count()
             });
             store.move_tab(&me, to);
+        })
+        // As in a browser; a pinned tab stays and says why.
+        .on_mouse_up(move |e: &MouseEvent| {
+            if e.button == Some(MouseButton::Middle) {
+                store.close_tab(&path());
+            }
         })
         .child(
             nsh_base::button()

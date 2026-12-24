@@ -42,14 +42,74 @@ jobs:
           perl -pi -e 's/"version": ".*?"/"version": "$ENV{VERSION}"/' app/nsh.json
           cargo update --workspace
 
-      # macOS: signed ad hoc. NSH makes the archive the app updates from only of a signed app.
+      # A keychain for this job only, with the Developer ID certificate, and the key notarytool reads.
+      - name: Set up macOS signing
+        if: matrix.target == 'macos'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          MACOS_NOTARY_API_KEY: ${{ secrets.MACOS_NOTARY_API_KEY }}
+          MACOS_NOTARY_API_KEY_ID: ${{ secrets.MACOS_NOTARY_API_KEY_ID }}
+          MACOS_NOTARY_API_ISSUER_ID: ${{ secrets.MACOS_NOTARY_API_ISSUER_ID }}
+        run: |
+          for name in MACOS_CERTIFICATE MACOS_CERTIFICATE_PWD MACOS_NOTARY_API_KEY \
+                      MACOS_NOTARY_API_KEY_ID MACOS_NOTARY_API_ISSUER_ID; do
+            if [ -z "${!name}" ]; then echo "::error::The secret $name is not set"; exit 1; fi
+          done
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain" # else it locks again after 5 minutes
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          # Without this codesign waits for an "allow" dialog nobody can click.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          if ! security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" > /dev/null; then
+            echo "::error::MACOS_CERTIFICATE holds no valid Developer ID Application certificate with its key"
+            exit 1
+          fi
+          (umask 077; printf '%s' "$MACOS_NOTARY_API_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8")
+
       - name: Package
         working-directory: app
         run: >-
           nsh package --target ${{ matrix.target }}
           --app-version "$VERSION" --build "$GITHUB_RUN_NUMBER"
           ${{ matrix.target == 'linux' && '--format deb' || '' }}
-          ${{ matrix.target == 'macos' && '--sign -' || '' }}
+          ${{ matrix.target == 'macos' && '--sign "Developer ID Application"' || '' }}
+
+      # Before the downloads are collected: the ticket goes into the app, so both archives must be made after it.
+      - name: Notarize the macOS app
+        if: matrix.target == 'macos'
+        working-directory: app/.nsh/out
+        env:
+          KEY_ID: ${{ secrets.MACOS_NOTARY_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.MACOS_NOTARY_API_ISSUER_ID }}
+        run: |
+          auth=(--key "$RUNNER_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID")
+          ditto -c -k --keepParent Corvi.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" "${auth[@]}" --wait --timeout 60m \
+            | tee "$RUNNER_TEMP/notarize.txt" || true
+          # The status line decides, not the exit code: some versions exit 0 on a refusal.
+          if ! grep -q "status: Accepted" "$RUNNER_TEMP/notarize.txt"; then
+            xcrun notarytool log "$(awk '/ id: /{print $2; exit}' "$RUNNER_TEMP/notarize.txt")" "${auth[@]}"
+            echo "::error::Apple did not accept the app"
+            exit 1
+          fi
+          xcrun stapler staple Corvi.app
+          # NSH made the archive the app updates from before the ticket was there.
+          COPYFILE_DISABLE=1 tar -czf "Corvi-$VERSION-macos-aarch64.tar.gz" Corvi.app
+          codesign --verify --deep --strict Corvi.app
+          spctl --assess --type execute --verbose=4 Corvi.app
+
+      - name: Remove the signing keys
+        if: always() && matrix.target == 'macos'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
 
       - name: Collect the downloads
         working-directory: app/.nsh/out

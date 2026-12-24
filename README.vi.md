@@ -47,11 +47,9 @@ Tải bản mới nhất ở trang [Releases](https://github.com/MrGru/corvi/rel
 
 Bản Android và iOS sẽ có sau.
 
-Các bản này chưa được ký bằng chứng chỉ nhà phát triển:
-
-- **macOS** chặn lần mở đầu tiên. Chuyển Corvi vào Applications, mở thử một lần, rồi chọn **Open Anyway** (Vẫn mở)
-  trong System Settings → Privacy & Security.
-- **Windows** SmartScreen có thể cảnh báo nhà phát hành không xác định. Chọn **More info → Run anyway**.
+Bản macOS được ký bằng Developer ID và đã qua Apple notarize: giải nén, chuyển Corvi vào Applications rồi mở.
+Bản Windows chưa được ký nên SmartScreen có thể cảnh báo nhà phát hành không xác định. Chọn
+**More info → Run anyway**.
 
 Trên Debian và Ubuntu, `apt` cài luôn các thư viện Corvi cần:
 
@@ -72,25 +70,26 @@ tệp dán hoặc kéo thả ở `attachments/`. Chỉ mục nằm trong thư m�
 
 ## Phím tắt
 
-Trên Windows và Linux dùng Ctrl thay cho ⌘. Có thể đổi phím tắt trong app.
+Có thể đổi phím tắt trong app.
 
-| Phím | Lệnh |
-|---|---|
-| ⌘N | Note mới |
-| ⌘O | Mở nhanh (gõ không dấu được) |
-| ⌘P | Bảng lệnh |
-| ⌘⇧F | Tìm toàn kho: từ, `"cụm từ"`, `-loại`, `OR`, `tag:`, `path:`, `title:` |
-| ⌘F | Tìm và thay trong note |
-| ⌘[ / ⌘] | Lùi / tới |
-| ⌘⇧H | Trang chủ |
-| ⌘⇧E | Chế độ đọc ↔ sửa |
-| ⌘⇧M | Soạn trực quan ↔ Markdown nguồn |
-| ⌘\ | Giữ note này ở pane bên |
-| ⌘W / ⌘⇧T | Đóng tab / mở lại tab vừa đóng |
-| ⌘⇧V | Dán ảnh hoặc tệp vào `attachments/` |
-| ⌘-click | Mở `[[liên kết]]` |
-| ⌘⇧S / ⌘⇧B | Ẩn/hiện thanh bên / bảng chi tiết |
-| ⌘, | Cài đặt hiển thị |
+| macOS | Windows / Linux | Lệnh |
+|---|---|---|
+| `⌘N` | `Ctrl+N` | Note mới |
+| `⌘O` | `Ctrl+O` | Mở nhanh (gõ không dấu được) |
+| `⌘P` | `Ctrl+P` | Bảng lệnh |
+| `⌘⇧F` | `Ctrl+Shift+F` | Tìm toàn kho: từ, `"cụm từ"`, `-loại`, `OR`, `tag:`, `path:`, `title:` |
+| `⌘F` | `Ctrl+F` | Tìm và thay trong note |
+| `⌘[` / `⌘]` | `Ctrl+[` / `Ctrl+]` | Lùi / tới |
+| `⌘⇧H` | `Ctrl+Shift+H` | Trang chủ |
+| `⌘⇧E` | `Ctrl+Shift+E` | Chế độ đọc ↔ sửa |
+| `⌘⇧M` | `Ctrl+Shift+M` | Soạn trực quan ↔ Markdown nguồn |
+| `⌘\` | `Ctrl+\` | Giữ note này ở pane bên |
+| `⌘W` / `⌘⇧T` | `Ctrl+W` / `Ctrl+Shift+T` | Đóng tab / mở lại tab vừa đóng |
+| Bấm chuột giữa vào tab | Bấm chuột giữa vào tab | Đóng tab đó |
+| `⌘⇧V` | `Ctrl+Shift+V` | Dán ảnh hoặc tệp vào `attachments/` |
+| `⌘-click` | `Ctrl-click` | Mở `[[liên kết]]` |
+| `⌘⇧S` / `⌘⇧B` | `Ctrl+Shift+S` / `Ctrl+Shift+B` | Ẩn/hiện thanh bên / bảng chi tiết |
+| `⌘,` | `Ctrl+,` | Cài đặt hiển thị |
 
 ## Phát triển
 
@@ -137,6 +136,17 @@ và không được báo cho app đã cài.
 
 Release còn kèm `latest.json` và mỗi hệ điều hành một gói (`-macos-aarch64.tar.gz`, `-windows-x86_64.zip`,
 `-linux-x86_64.tar.gz`): app đã cài cập nhật từ đó, nên đừng xóa.
+
+App macOS được ký và notarize bằng các secret sau của repo (Settings → Secrets and variables → Actions).
+Thiếu secret thì bản phát hành dừng lại:
+
+| Secret | Giá trị |
+|---|---|
+| `MACOS_CERTIFICATE` | Chứng chỉ *Developer ID Application* kèm private key, xuất ra `.p12`, mã hoá base64 |
+| `MACOS_CERTIFICATE_PWD` | Mật khẩu đặt khi xuất `.p12` |
+| `MACOS_NOTARY_API_KEY` | API key loại **team** của App Store Connect, `AuthKey_<Key ID>.p8`, mã hoá base64 |
+| `MACOS_NOTARY_API_KEY_ID` | Key ID của key đó |
+| `MACOS_NOTARY_API_ISSUER_ID` | Issuer ID hiện phía trên danh sách key |
 
 ```bash
 git tag v1.0.1

@@ -3,7 +3,10 @@
 
 use std::{fs, path::PathBuf, time::Duration};
 
-use nsh_core::platform::{Idiom, Os};
+use nsh_core::{
+    EventKind, EventPayload, MouseButton, MouseEvent,
+    platform::{Idiom, Os},
+};
 use nsh_engine::{EngineConfig, Points, Root, Size};
 use nsh_testing::{Headless, MemoryStorage};
 
@@ -440,6 +443,50 @@ fn a_pinned_tab_survives_close_tab() -> Result<(), String> {
     app.wait_for("label:Bỏ ghim tab")?;
     app.press("label:Bỏ ghim tab")?;
     app.wait_for_gone("label:Bỏ ghim tab", LONG)?;
+    Ok(())
+}
+
+/// `button` released over the view `selector` names, as the desktop hosts
+/// report it (`Headless` has no step for the middle button).
+fn release(app: &Headless, selector: &str, button: MouseButton) -> Result<(), String> {
+    let id = app.screen().id(selector)?;
+    let e = MouseEvent::released(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        button,
+    );
+    app.engine()
+        .control()
+        .dispatch_event(id, EventKind::MouseUp, EventPayload::Mouse(e));
+    Ok(())
+}
+
+#[test]
+fn a_middle_click_closes_the_tab_under_it_unless_pinned() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let mut app = start(Some(&vault), true);
+    app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
+    app.wait_for_within("id:tab", LONG)?;
+    app.press_key("Meta+N")?;
+    app.wait_until("2 tabs", LONG, |s| s.count("id:tab") == Ok(2))?;
+    // The other tab, not the open one; the other buttons close nothing.
+    release(&app, "id:tab >> nth=0", MouseButton::Left)?;
+    release(&app, "id:tab >> nth=0", MouseButton::Right)?;
+    release(&app, "id:tab >> nth=0", MouseButton::Middle)?;
+    app.wait_until("1 tab", LONG, |s| s.count("id:tab") == Ok(1))?;
+    app.wait_for_gone("label:Chào mừng đến Corvi (mở tạm)", LONG)?;
+    app.wait_for("id:note-editor")?;
+    // Pinned: it stays and says why.
+    palette(&mut app, "ghim", "Ghim / bỏ ghim tab")?;
+    app.wait_for_within("label:Bỏ ghim tab", LONG)?;
+    release(&app, "id:tab", MouseButton::Middle)?;
+    app.wait_for_within("text:Tab đang ghim: bỏ ghim trước khi đóng.", LONG)?;
+    app.press("label:Bỏ ghim tab")?;
+    app.wait_for_gone("label:Bỏ ghim tab", LONG)?;
+    // The open one, the last.
+    release(&app, "id:tab", MouseButton::Middle)?;
+    app.wait_for_gone("id:tab", LONG)?;
     Ok(())
 }
 
