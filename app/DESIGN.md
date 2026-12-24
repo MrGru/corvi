@@ -77,6 +77,7 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | note switch / reading ↔ editing | instant swap: the text is the content, a fade would delay reading | — |
 | Note pane | WYSIWYG ↔ Markdown source (⌘⇧M, or find) | instant swap, same reason | — |
 | Tab bar | pin / unpin (pin ↔ close, tab moves to the pinned group at the front) | glyph swap + keyed re-order, instant: the tab's place is the feedback | — |
+| Tab bar | a note only looked at (one press in the sidebar, a link) has its title in italics and gives its tab to the next note; double press, typing, dragging or pinning keeps it | title italic ↔ upright, same box | instant |
 | Tab bar | tab dragged | `pan_values` + `bind_translate_x` follow the pointer 1:1, lifted fill + `shadow_md`; on drop the tabs re-order | direct manipulation |
 | Tab bar | tab hover / selected: full-height, square, a hairline between tabs; the open one takes the page's background and covers the bar's bottom line. Only colors change, never the box | `transition_colors` | `INSTANT` |
 | Tab bar | another note opens, its tab moves or grows, the strip narrows | strip scrolls just enough to show the tab; one in sight does not move | instant |

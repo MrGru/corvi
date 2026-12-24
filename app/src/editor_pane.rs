@@ -1242,20 +1242,66 @@ fn note_bar() -> impl IntoElement {
     )
 }
 
+/// What can be done with the note at `path`, in groups: the note's own menu
+/// and its row's in the sidebar share them.
+pub(crate) fn note_items(path: impl Fn() -> String + Copy + 'static) -> impl IntoElement {
+    use crate::views_ui::{icon_item, menu_rule};
+    let store = store();
+    let run = move |id: &'static str| move || commands::run_on(store, path(), id);
+    let act = move |glyph, label: &'static str, id: &'static str| {
+        icon_item(glyph, label, commands::keys_of(id), || false, run(id))
+    };
+    view()
+        .child(icon_item(
+            ui::Icon::Panel,
+            tr("Chi tiết & thuộc tính"),
+            commands::keys_of("toggle-inspector"),
+            move || store.inspector_open.get() && store.shows(&path()),
+            run("toggle-inspector"),
+        ))
+        .child(act(ui::Icon::Settings, tr("Cài đặt hiển thị…"), "settings"))
+        .child(act(ui::Icon::Search, tr("Tìm trong note"), "find"))
+        .child(menu_rule())
+        .child(act(ui::Icon::Text, tr("Đổi tên…"), "rename"))
+        .child(act(ui::Icon::Folder, tr("Chuyển vào thư mục…"), "move"))
+        .child(act(ui::Icon::Copy, tr("Nhân bản"), "duplicate"))
+        .child(icon_item(
+            ui::Icon::Pin,
+            tr("Ghim tab"),
+            None,
+            move || store.pinned.with(|t| t.contains(&path())),
+            run("pin-tab"),
+        ))
+        .child(icon_item(
+            ui::Icon::Lock,
+            move || {
+                SharedString::from(if !store.shows(&path()) {
+                    // Only the note in view is known to be locked or not.
+                    tr("Khoá / mở khoá trang")
+                } else if store.locked() {
+                    tr("Mở khoá")
+                } else {
+                    tr("Khoá trang")
+                })
+            },
+            None,
+            || false,
+            run("lock"),
+        ))
+        .child(menu_rule())
+        .child(act(ui::Icon::History, tr("Lịch sử phiên bản…"), "history"))
+        .child(act(ui::Icon::Download, tr("Xuất HTML…"), "export-html"))
+        .child(act(
+            ui::Icon::Trash,
+            tr("Chuyển vào thùng rác"),
+            "trash-note",
+        ))
+}
+
 /// How the note shows, its details, and what can be done with it.
 fn more_menu() -> impl IntoElement {
-    use crate::views_ui::{icon_item, popup};
+    use crate::views_ui::{icon_item, menu_rule, popup};
     let store = store();
-    let run = move |id: &'static str| move || commands::run(store, id);
-    let off = || false;
-    let rule = || {
-        view()
-            .h(px(1.0))
-            .my_1()
-            .mx_2()
-            .bg(move || theme().border)
-            .accessible(false)
-    };
     let mode = move |reading: bool, source: bool| {
         move || {
             batch(|| {
@@ -1264,9 +1310,6 @@ fn more_menu() -> impl IntoElement {
                 store.source.set(source);
             })
         }
-    };
-    let act = move |glyph, label: &'static str, id: &'static str| {
-        icon_item(glyph, label, commands::keys_of(id), off, run(id))
     };
     popup(nsh_base::menu().align(Align::End))
         .trigger(ui::icon_btn(ui::Icon::More, tr("Thêm"), || {}))
@@ -1295,55 +1338,11 @@ fn more_menu() -> impl IntoElement {
                         move || store.reading.get(),
                         move || store.reading.set(true),
                     ))
-                    .child(rule())
+                    .child(menu_rule())
             },
         ))
-        .child(icon_item(
-            ui::Icon::Panel,
-            tr("Chi tiết & thuộc tính"),
-            commands::keys_of("toggle-inspector"),
-            move || store.inspector_open.get(),
-            run("toggle-inspector"),
-        ))
-        .child(act(ui::Icon::Settings, tr("Cài đặt hiển thị…"), "settings"))
-        .child(act(ui::Icon::Search, tr("Tìm trong note"), "find"))
-        .child(rule())
-        .child(act(ui::Icon::Text, tr("Đổi tên…"), "rename"))
-        .child(act(ui::Icon::Folder, tr("Chuyển vào thư mục…"), "move"))
-        .child(act(ui::Icon::Copy, tr("Nhân bản"), "duplicate"))
-        .child(icon_item(
-            ui::Icon::Pin,
-            tr("Ghim tab"),
-            None,
-            move || {
-                store
-                    .open_path()
-                    .is_some_and(|p| store.pinned.with(|t| t.contains(&p)))
-            },
-            run("pin-tab"),
-        ))
-        .child(icon_item(
-            ui::Icon::Lock,
-            move || {
-                SharedString::from(if store.locked() {
-                    tr("Mở khoá")
-                } else {
-                    tr("Khoá trang")
-                })
-            },
-            None,
-            off,
-            run("lock"),
-        ))
-        .child(rule())
-        .child(act(ui::Icon::History, tr("Lịch sử phiên bản…"), "history"))
-        .child(act(ui::Icon::Download, tr("Xuất HTML…"), "export-html"))
-        .child(act(
-            ui::Icon::Trash,
-            tr("Chuyển vào thùng rác"),
-            "trash-note",
-        ))
-        .child(rule())
+        .child(note_items(move || store.open_path().unwrap_or_default()))
+        .child(menu_rule())
         .child(
             ui::muted(move || {
                 let c = store.words.get();
@@ -1624,6 +1623,8 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                 .with(|l| l.as_ref().is_some_and(|l| p.with(|p| *p == l.path)))
     };
     let pinned = move || store.pinned.with(|t| p.with(|p| t.contains(p)));
+    // Only looked at: in italics, the next note opened takes its place.
+    let temp = move || store.temp.with(|t| p.with(|p| t.as_ref() == Some(p)));
     let title = move || SharedString::from(store.title_of(&path()).unwrap_or_else(path));
     let x = animated_value(0.0);
     let dragged = signal(false);
@@ -1697,7 +1698,7 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
         })
         .child(
             nsh_base::button()
-                .on_press(move || store.open(path()))
+                .on_press(move || store.open_pressed(path()))
                 .selected(active)
                 .flex_row()
                 .items_center()
@@ -1715,9 +1716,16 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                         .outline_color(move || theme().ring)
                 })
                 .tooltip(ui::tip(move || SharedString::from(path())))
-                .accessibility_label(move || Some(title()))
+                .accessibility_label(move || {
+                    Some(if temp() {
+                        tf!("{a} (mở tạm)", a = title()).into()
+                    } else {
+                        title()
+                    })
+                })
                 .child(
                     text(title)
+                        .style_with(move |s| if temp() { s.italic() } else { s })
                         .number_of_lines(1)
                         .flex_shrink(1.0)
                         .min_w(px(0.0))

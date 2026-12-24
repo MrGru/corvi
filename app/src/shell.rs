@@ -42,6 +42,7 @@ pub fn shell() -> impl IntoElement {
     // The tabs, the panes and the carets for next time.
     effect(move || {
         store.tabs.with(|_| ());
+        store.temp.with(|_| ());
         store.loaded.with(|_| ());
         store.main.with(|_| ());
         store.side.with(|_| ());
@@ -421,7 +422,7 @@ fn tree_row(
     row: Memo<TreeRow>,
     on_note: impl Fn(&str) -> bool + Copy + 'static,
 ) -> impl IntoElement {
-    use crate::views_ui::{icon_item, popup_look};
+    use crate::views_ui::{icon_item, menu_rule, popup_look};
     let store = store();
     let key = move || row.with(|r| r.key.clone());
     let is_folder = move || row.with(|r| r.folder);
@@ -493,7 +494,7 @@ fn tree_row(
                 if is_folder() {
                     toggle();
                 } else {
-                    store.open(key());
+                    store.open_pressed(key());
                 }
             })
             .flex_1()
@@ -573,6 +574,14 @@ fn tree_row(
             || false,
             move || store.new_note(inside()),
         ))
+        .child(when(
+            move || !is_folder(),
+            move || {
+                view()
+                    .child(menu_rule())
+                    .child(editor_pane::note_items(key))
+            },
+        ))
         .child(when(is_folder, move || {
             view()
                 .child(icon_item(
@@ -637,7 +646,15 @@ fn favorites() -> impl IntoElement {
                             .loaded
                             .with(|l| l.as_ref().is_some_and(|l| p.with(|p| *p == l.path)))
                 },
-                move || store.open_bookmark(p.get()),
+                move || {
+                    let item = p.get();
+                    // A starred note answers as its row in the tree does.
+                    if item.starts_with('?') || item.ends_with('/') || item.contains('#') {
+                        store.open_bookmark(item);
+                    } else {
+                        store.open_pressed(item);
+                    }
+                },
             )
         },
     ))

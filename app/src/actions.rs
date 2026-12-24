@@ -187,7 +187,7 @@ impl Store {
             match r {
                 Ok(rel) => {
                     this.reindex().await;
-                    this.open(rel);
+                    this.open_kept(rel);
                 }
                 Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
             }
@@ -624,7 +624,7 @@ impl Store {
                     }
                     this.say(msg, false);
                     if let [one] = created.as_slice() {
-                        this.open(one.clone());
+                        this.open_kept(one.clone());
                     }
                 }
                 Err(e) => this.say(tf!("Không nhập được: {e}", e = e), true),
@@ -715,19 +715,21 @@ impl Store {
         }
     }
 
-    /// The open note as an HTML page, styled for screen and print.
-    pub fn export_html(&self) {
+    /// A note as an HTML page, styled for screen and print.
+    pub fn export_html(&self, path: String) {
         let this = *self;
         self.spawn(async move {
-            let Some(path) = this.open_path() else { return };
-            this.flush().await;
+            let Some(text) = this.note_text(path.clone()).await else {
+                this.say(tf!("Không đọc được “{path}”.", path = path), true);
+                return;
+            };
             let stem = path
                 .rsplit('/')
                 .next()
                 .unwrap_or(&path)
                 .trim_end_matches(".md")
                 .to_owned();
-            let html = convert::note_to_html(&this.current_text(), &stem);
+            let html = convert::note_to_html(&text, &stem);
             this.save_as(format!("{stem}.html"), "html", html.into_bytes())
                 .await;
         });
@@ -815,7 +817,7 @@ impl Store {
                     {
                         Ok(rel) => {
                             this.reindex().await;
-                            this.open(rel);
+                            this.open_kept(rel);
                         }
                         Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
                     }

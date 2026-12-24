@@ -337,7 +337,11 @@ pub fn run(store: Store, id: &str) {
         "tab-left" => store.shift_tab(-1),
         "tab-right" => store.shift_tab(1),
         "history" => store.overlay.set(Overlay::History),
-        "trash-note" => store.trash_open(),
+        "trash-note" => {
+            if let Some(p) = store.open_path() {
+                store.trash(p);
+            }
+        }
         "close-tab" => {
             if let Some(p) = store.open_path() {
                 store.close_tab(&p);
@@ -351,7 +355,11 @@ pub fn run(store: Store, id: &str) {
         }
         "favorite" => store.toggle_favorite(),
         "lock" => store.toggle_lock(),
-        "duplicate" => store.duplicate_open(),
+        "duplicate" => {
+            if let Some(p) = store.open_path() {
+                store.duplicate(p);
+            }
+        }
         "extract" => {
             store.extract_line.set(None);
             store.overlay.set(Overlay::Extract);
@@ -429,7 +437,11 @@ pub fn run(store: Store, id: &str) {
         "tasks" => store.show_page(Main::Tasks),
         "unresolved" => store.show_page(Main::Unresolved),
         "properties" => store.show_page(Main::Properties),
-        "export-html" => store.export_html(),
+        "export-html" => {
+            if let Some(p) = store.open_path() {
+                store.export_html(p);
+            }
+        }
         "import" => {
             store.spawn(async move {
                 let dialog = OpenDialog::files()
@@ -502,6 +514,24 @@ pub fn run(store: Store, id: &str) {
             },
         ),
         other => log::warn!("unknown command {other}"),
+    }
+}
+
+/// Runs the note command `id` on the note at `path`, open or not. What only
+/// works on the note in view opens it first.
+pub fn run_on(store: Store, path: String, id: &'static str) {
+    match id {
+        "pin-tab" => store.toggle_pin(path),
+        "duplicate" => store.duplicate(path),
+        "export-html" => store.export_html(path),
+        "trash-note" => store.trash(path),
+        "settings" => run(store, id),
+        _ if store.shows(&path) => run(store, id),
+        _ => store.open_then(path, move || match id {
+            // Asked of another note: its details show, never hide.
+            "toggle-inspector" => store.inspector_open.set(true),
+            _ => run(store, id),
+        }),
     }
 }
 

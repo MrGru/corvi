@@ -169,6 +169,8 @@ pub struct Spot {
 #[serde(default)]
 struct Session {
     tabs: Vec<String>,
+    /// The tab only looked at ([`Store::temp`]).
+    temp: Option<String>,
     open: Option<String>,
     /// The database view shown instead of the open note.
     view: Option<String>,
@@ -185,6 +187,7 @@ impl Default for Session {
     fn default() -> Self {
         Session {
             tabs: Vec::new(),
+            temp: None,
             open: None,
             view: None,
             side: None,
@@ -197,6 +200,9 @@ impl Default for Session {
         }
     }
 }
+
+/// Two presses on a note this close are a double one.
+const DOUBLE_PRESS_MS: f64 = 500.0;
 
 /// A stop of Back and Forward: a page, and the note open under it.
 type Place = (Main, Option<String>);
@@ -229,6 +235,11 @@ pub struct Store {
     pub updates: Updates,
     pub loaded: Signal<Option<Loaded>>,
     pub tabs: Signal<Vec<String>>,
+    /// The one tab only looked at: the next note opened takes its place,
+    /// unless [`Store::keep_tab`] made it stay.
+    pub temp: Signal<Option<String>>,
+    /// The note whose row or tab was pressed last, and when.
+    pressed: Stored<Option<(String, f64)>>,
     /// Tabs kept first and not closed by Close Tab (kept per vault).
     pub pinned: Signal<Vec<String>>,
     pub save_state: Signal<SaveState>,
@@ -426,6 +437,8 @@ impl Store {
             updates: Updates::new(),
             loaded: signal(None),
             tabs: signal(Vec::new()),
+            temp: signal(None),
+            pressed: stored(None),
             pinned: signal(Vec::new()),
             save_state: signal(SaveState::Saved),
             inspector: signal(Inspector::default()),
@@ -492,6 +505,14 @@ impl Store {
 
     pub fn open_path(&self) -> Option<String> {
         self.loaded.with(|l| l.as_ref().map(|l| l.path.clone()))
+    }
+
+    /// Whether the note at `path` is the page in view.
+    pub fn shows(&self, path: &str) -> bool {
+        self.main.with(|m| *m == Main::Note)
+            && self
+                .loaded
+                .with(|l| l.as_ref().is_some_and(|l| l.path == path))
     }
 
     /// What the note `path` is called now: as typed for the open one, else
@@ -639,6 +660,7 @@ impl Store {
             this.side.set(ws.side.filter(|p| exists(p)));
             this.main.set(Main::Note);
             this.tabs.set(tabs.clone());
+            this.temp.set(None);
             match ws
                 .open
                 .filter(|p| exists(p))
@@ -811,6 +833,7 @@ impl Store {
                 this.read_only.set(read_only);
                 this.loaded.set(None);
                 this.tabs.set(Vec::new());
+                this.temp.set(None);
                 this.pinned.set(Vec::new());
                 this.side.set(None);
                 this.main.set(Main::Note);
@@ -892,6 +915,7 @@ impl Store {
             v.into_iter().filter(|p| here.contains(p)).collect()
         };
         let tabs = keep(session.tabs);
+        let temp = session.temp.filter(|p| tabs.contains(p));
         let open = session
             .open
             .filter(|p| here.contains(p))
@@ -908,6 +932,9 @@ impl Store {
             self.source.set(session.source);
             self.collapsed.set(session.collapsed);
             // A note opened meanwhile keeps its tab.
+            if self.temp.with_untracked(Option::is_none) {
+                self.temp.set(temp);
+            }
             self.tabs.update(|t| {
                 let late = std::mem::replace(t, tabs);
                 for p in late {
@@ -1058,9 +1085,65 @@ impl Store {
 
     /// Opens a note in the editor (saving the current one first), and
     /// remembers the place it leaves for Back.
+    /// A note with no tab yet takes the temporary one.
     pub fn open(&self, path: String) {
+        self.open_then(path, || {});
+    }
+
+    /// [`Self::open`], then `then` once the note shows (never if another
+    /// note was opened meanwhile).
+    pub fn open_then(&self, path: String, then: impl FnOnce() + 'static) {
         self.leaving((Main::Note, Some(path.clone())));
-        self.go(path);
+        self.go(path, then);
+    }
+
+    /// Opens a note in a tab of its own that stays: one just made, or
+    /// brought back.
+    pub fn open_kept(&self, path: String) {
+        self.tabs.update(|t| {
+            if !t.contains(&path) {
+                t.push(path.clone());
+            }
+        });
+        self.keep_tab(&path);
+        self.open(path);
+    }
+
+    /// A press on a note's row or tab opens it; a double one keeps its tab.
+    // ponytail: buttons do not report click counts, so two presses within a
+    // fixed DOUBLE_PRESS_MS; use the system's interval once they do.
+    pub fn open_pressed(&self, path: String) {
+        let now = now_ms();
+        let last = self.pressed.replace(Some((path.clone(), now)));
+        self.open(path.clone());
+        if last.is_some_and(|(p, at)| p == path && now - at < DOUBLE_PRESS_MS) {
+            self.keep_tab(&path);
+        }
+    }
+
+    /// Gives `path` a tab if it has none: the temporary one's place, or a
+    /// new one at the end; either way it is now the temporary tab.
+    fn place_tab(&self, path: &str) {
+        if self.tabs.with_untracked(|t| t.iter().any(|p| p == path)) {
+            return;
+        }
+        let old = self.temp.get_untracked();
+        batch(|| {
+            self.tabs
+                .update(|t| match t.iter().position(|p| Some(p) == old.as_ref()) {
+                    Some(i) => t[i] = path.to_owned(),
+                    None => t.push(path.to_owned()),
+                });
+            self.temp.set(Some(path.to_owned()));
+        });
+    }
+
+    /// Makes the tab of `path` stay when other notes open.
+    pub fn keep_tab(&self, path: &str) {
+        self.place_tab(path);
+        if self.temp.with_untracked(|t| t.as_deref() == Some(path)) {
+            self.temp.set(None);
+        }
     }
 
     /// Shows a page of its own (a database view, the tasks), Back returning
@@ -1122,7 +1205,7 @@ impl Store {
         if let Some((page, path)) = place {
             to.with(|t| t.push(here));
             match (page, path) {
-                (Main::Note, Some(p)) => self.go(p),
+                (Main::Note, Some(p)) => self.go(p, || {}),
                 (Main::Note, None) => self.main.set(Main::Note),
                 (page, _) => {
                     self.nav.with(|n| *n += 1);
@@ -1134,8 +1217,8 @@ impl Store {
         self.nav_changed();
     }
 
-    /// Opens a note without touching Back and Forward.
-    fn go(&self, path: String) {
+    /// Opens a note without touching Back and Forward, then runs `then`.
+    fn go(&self, path: String, then: impl FnOnce() + 'static) {
         self.recent.update(|r| {
             r.retain(|p| *p != path);
             r.insert(0, path.clone());
@@ -1153,6 +1236,7 @@ impl Store {
             if let Some(a) = self.anchor.replace(None) {
                 self.jump_anchor(&a);
             }
+            then();
             return;
         }
         let nav = self.nav.get();
@@ -1160,7 +1244,10 @@ impl Store {
         self.spawn(async move {
             this.leave().await;
             if this.nav.get() == nav {
-                this.load(path, false, true).await;
+                this.load(path.clone(), false, true).await;
+                if this.nav.get() == nav && this.open_path() == Some(path) {
+                    then();
+                }
             }
         });
     }
@@ -1250,11 +1337,7 @@ impl Store {
                         self.show_editor.set(true);
                     }
                     if !reload {
-                        self.tabs.update(|t| {
-                            if !t.contains(&path) {
-                                t.push(path.clone());
-                            }
-                        });
+                        self.place_tab(&path);
                     }
                 });
                 log::info!("note shown: {path}");
@@ -1336,6 +1419,9 @@ impl Store {
             self.pinned.update(|p| p.retain(|x| *x != path));
             self.save_pinned();
         }
+        if self.temp.with_untracked(|t| t.as_ref() == Some(&path)) {
+            self.temp.set(None);
+        }
         self.closed.with(|c| c.push(path.clone()));
         let this = *self;
         self.spawn(async move {
@@ -1386,6 +1472,10 @@ impl Store {
     }
 
     fn mark_dirty(&self) {
+        // Written in, it is no longer only looked at.
+        if let Some(p) = self.open_path() {
+            self.keep_tab(&p);
+        }
         if !matches!(self.save_state.get_untracked(), SaveState::Conflict(_)) {
             self.save_state.set(SaveState::Dirty);
         }
@@ -1579,11 +1669,7 @@ impl Store {
                 }
                 None => p.push(path.clone()),
             });
-        self.tabs.update(|t| {
-            if !t.contains(&path) {
-                t.push(path);
-            }
-        });
+        self.keep_tab(&path);
         self.order_tabs();
         self.save_pinned();
     }
@@ -1596,6 +1682,7 @@ impl Store {
                 list.insert(to.min(list.len()), p);
             }
         };
+        self.keep_tab(path);
         self.tabs.update(|t| place(t, to));
         if self.pinned.with_untracked(|p| p.iter().any(|p| p == path)) {
             self.pinned.update(|p| place(p, to));
@@ -1705,7 +1792,7 @@ impl Store {
         };
         while let Some(p) = self.closed.with(Vec::pop) {
             if exists(&p) {
-                self.open(p);
+                self.open_kept(p);
                 return;
             }
         }
@@ -1787,6 +1874,7 @@ impl Store {
         });
         let session = Session {
             tabs,
+            temp: self.temp.get_untracked(),
             open: self.open_path(),
             view: match self.main.get_untracked() {
                 Main::View(f) => Some(f),
@@ -1978,6 +2066,7 @@ impl Store {
                 this.vault_root.set(None);
                 this.loaded.set(None);
                 this.tabs.set(Vec::new());
+                this.temp.set(None);
                 this.pinned.set(Vec::new());
                 this.notes.set(Vec::new());
                 this.folders.set(Vec::new());
@@ -1991,15 +2080,16 @@ impl Store {
         });
     }
 
-    /// A copy of the open note beside it, with an id of its own.
-    pub fn duplicate_open(&self) {
+    /// A copy of a note beside it, with an id of its own.
+    pub fn duplicate(&self, path: String) {
         let this = *self;
         self.spawn(async move {
-            let (Some(engine), Some(path)) = (this.engine(), this.open_path()) else {
+            let Some(engine) = this.engine() else { return };
+            this.flush().await;
+            let Some(text) = this.note_text(path.clone()).await else {
+                this.say(tf!("Không đọc được “{path}”.", path = path), true);
                 return;
             };
-            this.flush().await;
-            let text = this.current_text();
             let r = with_engine(engine, move |e| {
                 let (folder, file) = path.rsplit_once('/').unwrap_or(("", &path));
                 let rel = e.vault.unique_path(
@@ -2021,7 +2111,7 @@ impl Store {
             match r {
                 Ok(rel) => {
                     this.reindex().await;
-                    this.open(rel);
+                    this.open_kept(rel);
                 }
                 Err(e) => this.say(tf!("Không nhân bản được: {e}", e = e), true),
             }
@@ -2291,7 +2381,7 @@ impl Store {
             match with_engine(engine, move |e| e.vault.create_note(&folder, &t, "")).await {
                 Ok(rel) => {
                     this.reindex().await;
-                    this.open(rel);
+                    this.open_kept(rel);
                 }
                 Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
             }
@@ -2326,7 +2416,7 @@ impl Store {
                         this.reading.set(false);
                         this.finding.set(false);
                     });
-                    this.open(rel);
+                    this.open_kept(rel);
                 }
                 Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
             }
@@ -2357,17 +2447,19 @@ impl Store {
         });
     }
 
-    pub fn trash_open(&self) {
+    /// Moves a note, open or not, to the vault's trash.
+    pub fn trash(&self, path: String) {
         let this = *self;
         self.spawn(async move {
-            let (Some(engine), Some(path)) = (this.engine(), this.open_path()) else {
-                return;
-            };
+            let Some(engine) = this.engine() else { return };
             this.flush().await;
             let p = path.clone();
             match with_engine(engine, move |e| e.vault.trash(&p)).await {
                 Ok(_) => {
                     this.say(tf!("Đã chuyển “{path}” vào thùng rác.", path = path), false);
+                    if this.side.with_untracked(|s| s.as_ref() == Some(&path)) {
+                        this.side.set(None);
+                    }
                     this.close_note(&path);
                     this.reindex().await;
                 }
@@ -2391,7 +2483,7 @@ impl Store {
                 Ok(rel) => {
                     this.say(tf!("Đã khôi phục “{rel}”.", rel = rel), false);
                     this.reindex().await;
-                    this.open(rel);
+                    this.open_kept(rel);
                 }
                 Err(e) => this.say(tf!("Không khôi phục được: {e}", e = e), true),
             }
@@ -2574,6 +2666,7 @@ impl Store {
         };
         batch(|| {
             self.tabs.update(|t| t.iter_mut().for_each(fix));
+            self.temp.update(|t| t.iter_mut().for_each(fix));
             self.recent.update(|t| t.iter_mut().for_each(fix));
             self.side.update(|s| s.iter_mut().for_each(fix));
         });

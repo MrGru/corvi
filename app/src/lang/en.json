@@ -140,6 +140,8 @@
  "Chuyển vào thư mục…": "Move to a folder…",
  "Nhân bản": "Duplicate",
  "Ghim tab": "Pin tab",
+ "{a} (mở tạm)": "{a} (preview)",
+ "Không đọc được “{path}”.": "Could not read “{path}”.",
  "Mở khoá": "Unlock",
  "Khoá trang": "Lock page",
  "Xuất HTML…": "Export HTML…",

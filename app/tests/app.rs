@@ -231,9 +231,10 @@ fn a_session_comes_back() -> Result<(), String> {
     let (mut app, storage) = start_with(Some(&vault), true);
     // The first note opens by itself in a new vault.
     app.wait_for_within("id:note-editor", LONG)?;
-    open_note(&mut app, "Sao lưu và phục hồi")?;
+    keep_note(&mut app, "Chào mừng đến Corvi")?;
+    keep_note(&mut app, "Sao lưu và phục hồi")?;
     app.wait_for_within("text:Projects / Sao lưu và phục hồi", LONG)?;
-    open_note(&mut app, "Kế hoạch Corvi")?;
+    keep_note(&mut app, "Kế hoạch Corvi")?;
     app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
     app.press_key("Meta+N")?;
     app.wait_until("made", LONG, |_| untitled(&vault).is_some())?;
@@ -769,6 +770,14 @@ fn open_note(app: &mut Headless, title: &str) -> Result<(), String> {
     app.wait_for_within("id:note-editor", LONG)
 }
 
+/// Double-presses a note's row: its tab stays.
+fn keep_note(app: &mut Headless, title: &str) -> Result<(), String> {
+    let row = format!("text:{title} >> nth=0");
+    app.wait_for_within(&row, LONG)?;
+    app.press(&row)?;
+    app.press(&row)
+}
+
 fn file_has(app: &mut Headless, path: PathBuf, want: &str) -> Result<(), String> {
     let w = want.to_owned();
     // Writes queue behind indexing on the blocking pool the 30 parallel apps share.
@@ -1123,7 +1132,7 @@ fn a_second_pane_keeps_its_note_and_swaps() -> Result<(), String> {
 fn a_workspace_comes_back_without_its_lost_notes() -> Result<(), String> {
     let vault = note_vault("Tạm", "# Tạm\n\nsẽ bị xoá\n");
     let mut app = start(Some(&vault), true);
-    open_note(&mut app, "Tạm")?;
+    keep_note(&mut app, "Tạm")?;
     open_note(&mut app, "Kế hoạch Corvi")?;
     palette(&mut app, "luu workspace", "Lưu workspace…")?;
     app.type_text("id:workspace-name", "Viết bài")?;
@@ -1321,7 +1330,7 @@ fn many_tabs_keep_the_open_one_and_the_buttons_in_sight() -> Result<(), String> 
     let at = |s: &nsh_testing::Screen, what: &str| s.layout(what).unwrap().unwrap().bounds;
     let bar = "role:toolbar[Các note đang mở]";
     let (back, plus) = (format!("{bar} >> label:Lùi"), "label:Note mới (tab)");
-    let first = format!("{bar} >> label:Chào mừng đến Corvi");
+    let first = format!("{bar} >> label:Chào mừng đến Corvi (mở tạm)");
     app.wait_for_within(&first, LONG)?;
     let start = at(&app.screen(), &back);
     for n in 2..=14 {
@@ -1346,5 +1355,68 @@ fn many_tabs_keep_the_open_one_and_the_buttons_in_sight() -> Result<(), String> 
     );
     app.press("text:Chào mừng đến Corvi >> nth=0")?;
     app.wait_until("the first tab in sight", LONG, move |s| seen(s, &first))?;
+    Ok(())
+}
+
+/// One press only looks at a note: the next takes its tab. A double press
+/// or typing keeps it.
+#[test]
+fn a_note_only_looked_at_gives_its_tab_to_the_next() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let (mut app, storage) = start_with(Some(&vault), true);
+    app.wait_for_within("text:Sao lưu và phục hồi", LONG)?;
+    app.press("text:Sao lưu và phục hồi")?;
+    app.wait_for_within("label:Sao lưu và phục hồi (mở tạm)", LONG)?;
+    app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.wait_for_within("label:Kế hoạch Corvi (mở tạm)", LONG)?;
+    app.wait_for_gone("label:Sao lưu và phục hồi (mở tạm)", LONG)?;
+    app.wait_until("1 tabs", LONG, |s| s.count("label:Đóng tab") == Ok(1))?;
+    // Twice: it stays, and the next note gets a tab of its own.
+    app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.wait_for_gone("label:Kế hoạch Corvi (mở tạm)", LONG)?;
+    app.press("text:Sao lưu và phục hồi")?;
+    app.wait_for_within("label:Sao lưu và phục hồi (mở tạm)", LONG)?;
+    app.wait_until("2 tabs", LONG, |s| s.count("label:Đóng tab") == Ok(2))?;
+    // Which one is temporary outlives the run.
+    app.wait_until("session kept", LONG, |_| {
+        storage
+            .entries()
+            .iter()
+            .any(|(k, v)| k.contains("session") && v.contains("\"temp\":\"Projects/Sao lưu"))
+    })?;
+    // Written in, it stays too.
+    app.type_text("id:note-editor", "Thêm chữ")?;
+    app.wait_for_gone("label:Sao lưu và phục hồi (mở tạm)", LONG)?;
+    app.press("text:Chào mừng đến Corvi")?;
+    app.wait_for_within("label:Chào mừng đến Corvi (mở tạm)", LONG)?;
+    app.wait_until("3 tabs", LONG, |s| s.count("label:Đóng tab") == Ok(3))?;
+    Ok(())
+}
+
+/// The sidebar's menu acts on the note it was asked for, not the open one.
+#[test]
+fn a_notes_row_has_the_more_menu() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let mut app = start(Some(&vault), true);
+    app.wait_for_within("text:Kế hoạch Corvi >> nth=0", LONG)?;
+    app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
+    // Renaming needs the note open: it opens first.
+    app.right_click("text:Sao lưu và phục hồi")?;
+    app.press("text:Đổi tên…")?;
+    app.wait_for_within("id:rename-field", LONG)?;
+    app.wait_for("text:Projects / Sao lưu và phục hồi")?;
+    app.press("text:Hủy")?;
+    app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
+    // Deleting does not leave the open one.
+    app.right_click("text:Sao lưu và phục hồi")?;
+    app.press("text:Chuyển vào thùng rác")?;
+    app.wait_until("trashed", LONG, |_| {
+        !vault.join("Projects/Sao lưu và phục hồi.md").exists()
+    })?;
+    app.wait_for("text:Projects / Kế hoạch Corvi")?;
+    assert!(vault.join("Projects/Kế hoạch Corvi.md").exists());
     Ok(())
 }

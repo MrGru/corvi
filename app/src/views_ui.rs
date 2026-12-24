@@ -1873,6 +1873,16 @@ fn day_cell(
         ))
 }
 
+/// The line between two groups of a menu.
+pub(crate) fn menu_rule() -> impl IntoElement {
+    view()
+        .h(px(1.0))
+        .my_1()
+        .mx_2()
+        .bg(move || theme().border)
+        .accessible(false)
+}
+
 /// [`item`] with its icon, its keys, and whether it is on (a mode).
 pub(crate) fn icon_item(
     glyph: ui::Icon,
