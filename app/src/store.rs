@@ -88,8 +88,13 @@ pub struct Settings {
     /// The interface's language, one of `lang::LANGUAGES`.
     pub language: String,
     pub font_size: f32,
-    /// A narrow column of text, or the whole pane.
+    /// The whole pane, or a narrow column of text in its middle. Kept as
+    /// `full_width`: the runs before it was the default kept `wide: false`
+    /// without anyone choosing it.
+    #[serde(rename = "full_width")]
     pub wide: bool,
+    /// Line numbers beside the text, in both editors.
+    pub line_numbers: bool,
     pub wrap: bool,
     /// The system's spelling corrections while writing prose (never in
     /// code blocks or the Markdown source). Off by default: they can fight
@@ -104,7 +109,8 @@ impl Default for Settings {
             theme: "corvi".into(),
             language: "vi".into(),
             font_size: 16.0,
-            wide: false,
+            wide: true,
+            line_numbers: true,
             wrap: true,
             spellcheck: false,
         }

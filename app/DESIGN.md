@@ -32,7 +32,11 @@ soft lavender-on-night in dark mode.
 - Type: 16 pt note text (user setting 11–28), line height 1.6×; UI text `text_sm`;
   section headers `text_xs` medium, muted.
 - Tree: 26 pt rows, 12 pt indent per level, one 16 pt slot for the chevron or the file icon.
-- Reading width: 46 em of the note font unless “Toàn khung” is chosen.
+- Reading width: the whole pane, or 46 em of the note font in its middle (“Vừa đọc”). Either
+  way the editor fills the pane, with its scroll bar at the pane's edge (`side_room`).
+- Line numbers (“Số dòng”, shown unless hidden): 0.75× the note text, muted, right-aligned in the
+  room left of the text, before the block grip. The Markdown source counts the file's lines, the
+  visual editor the lines as they read (`rich::lines`); a line a fold hides keeps its number.
 - Motion (`ui::motion`): `INSTANT` 120 ms (hover, press), `FAST` 180 ms (popups, state
   dots), `BASE` 240 ms (notices); press scale 0.97, icon press 0.95. Ease-out in.
   With reduced motion: fades only, no scale or travel.
@@ -75,6 +79,7 @@ controls directly; palettes and menus get their classes from one place
 | Sidebar footer | update downloading | its percent on a line above the footer (tabular figures), the button disabled meanwhile | instant |
 | Sidebar footer | indexing progress | its own line above the footer, which stays put | instant |
 | Note pane | note switch / reading ↔ editing | instant swap: the text is the content, a fade would delay reading | — |
+| Note pane | line numbers shown / hidden (Settings), a line added or removed | keyed rows in the layer that scrolls with the text; the text moves over to make room | instant |
 | Note pane | WYSIWYG ↔ Markdown source (⌘⇧M, or find) | instant swap, same reason | — |
 | Tab bar | pin / unpin (pin ↔ close, tab moves to the pinned group at the front) | glyph swap + keyed re-order, instant: the tab's place is the feedback | — |
 | Tab bar | a note only looked at (one press in the sidebar, a link) has its title in italics and gives its tab to the next note; double press, typing, dragging or pinning keeps it | title italic ↔ upright, same box | instant |
@@ -104,6 +109,7 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | `/` typed → block menu by the caret (above it when there is no room below); ↑↓ move the choice and keep it in view | `bind_motion` entering (`ui::motion::popup_enter`), selected row `transition_colors` | `FAST` / `INSTANT`; fade with reduced motion |
 | Note pane | block chosen / Escape | menu removed; the block's new look is the feedback | instant |
 | Note pane | caret enters / leaves a table → table bar (+/− row, column, align) | bar enters with `popup_enter`, leaves instantly | `FAST` |
+| Note pane | pointer over a code block → its language (menu to change it) and copy at the corner | opacity 0 → 1 with `group_hover`; also shown by keyboard focus, while the menu is open, and always on touch | `INSTANT` |
 | Note pane | callout `> [!kind]`, `==highlight==`, footnote `[^1]` | styled by node / mark classes as typed; footnote press scrolls to its note and back | instant (scroll is the feedback) |
 | Note pane | `[[note#heading]]`, `[[note#^id]]` followed; bookmark `note#heading` opened | note opens, then caret + scroll to the heading or block (120 ms after it shows) | the scroll is the feedback |
 | Reading mode | `![[note#section]]`, `![[view:Name]]`, `![[query:…]]` | quoted block filled in when read off the UI thread (text first, embeds a moment later) | instant swap |

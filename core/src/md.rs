@@ -963,8 +963,9 @@ pub fn block_id(line: &str) -> Option<&str> {
 }
 
 /// The note as plain Markdown for a reader: `[[t|a]]` becomes a link to
-/// `wiki:t` (and `![[x]]` one to `x`); code blocks stay as they are. The
-/// frontmatter is left out: the properties panel shows it.
+/// `wiki:t` (and `![[x]]` one to `x`); code blocks stay as they are, but one
+/// that names no language gets the one its code seems to be in, to be colored.
+/// The frontmatter is left out: the properties panel shows it.
 pub fn for_reading(src: &str) -> String {
     wiki_to_links(split_frontmatter(src).1, false)
 }
@@ -1184,7 +1185,9 @@ fn intraword_underscores(line: &str) -> String {
 fn wiki_to_links(src: &str, keep_embeds: bool) -> String {
     let mut out = String::with_capacity(src.len() + 64);
     let mut fence: Option<&str> = None;
+    let mut next = 0;
     for line in src.split_inclusive('\n') {
+        next += line.len();
         let t = line.trim_start();
         if let Some(f) = fence {
             if t.starts_with(f) {
@@ -1195,7 +1198,17 @@ fn wiki_to_links(src: &str, keep_embeds: bool) -> String {
         }
         if t.starts_with("```") || t.starts_with("~~~") {
             fence = Some(&t[..3]);
-            out.push_str(line);
+            let named = line.trim_end();
+            out.push_str(named);
+            // Never for the editor: it would write the guess to the file.
+            if !keep_embeds && t[3..].trim().is_empty() {
+                let code: String = src[next..]
+                    .split_inclusive('\n')
+                    .take_while(|l| !l.trim_start().starts_with(&t[..3]))
+                    .collect();
+                out.push_str(crate::code::guess_language(&code).unwrap_or_default());
+            }
+            out.push_str(&line[named.len()..]);
             continue;
         }
         // Inline code (between backticks) stays as it is.
@@ -1539,6 +1552,10 @@ mod tests {
             "Xem [đây](<wiki:Kế hoạch>) và [ảnh.png](<wiki:ảnh.png>)\n```\n[[giữ]]\n```\n[A](<wiki:A#B>)\n"
         );
         assert_eq!(for_reading("---\nicon: x\n---\n# T\n"), "# T\n");
+        // A guessed language is for reading only, and never over a named one.
+        let code = "```\nfn a() {}\n```\n~~~js\nfn a() {}\n~~~\n";
+        assert_eq!(for_reading(code), code.replacen("```", "```rust", 1));
+        assert_eq!(to_rich(code), code);
         assert_eq!(block_id("Một ý ^ab-12"), Some("ab-12"));
         assert_eq!(parse("# Tin [[Kế hoạch]] và [[a/b|B]]\n", "x").title, "Tin Kế hoạch và B");
         assert_eq!(block_id("^ab"), None);

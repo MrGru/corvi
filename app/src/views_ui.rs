@@ -51,9 +51,10 @@ fn update_view(file: &str, f: impl FnOnce(&mut ViewDef)) {
 
 /// The look of every menu's popup, a menu button's or a context menu's.
 macro_rules! popup_look {
-    ($menu:expr) => {
+    ($menu:expr $(, $style:ident($value:expr))*) => {
         $menu.popup_style(|s| {
-            s.p_1()
+            s$(.$style($value))*
+                .p_1()
                 .rounded_lg()
                 .bg(move || nsh_base::theme().popover)
                 .border_1()
@@ -1914,6 +1915,28 @@ pub(crate) fn icon_item(
             keys.filter(|_| is_desktop())
                 .map(|k| ui::kbd(&k).into_element()),
         )
+}
+
+/// One of a menu's choices, ticked while it is the one in use.
+pub(crate) fn pick_item(
+    label: impl IntoReactive<SharedString>,
+    on: impl Fn() -> bool + Copy + 'static,
+    on_select: impl Fn() + 'static,
+) -> impl IntoElement {
+    menu_item()
+        .on_select(on_select)
+        .checked(move || Some(on()))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(px(30.0))
+        .min_w(px(180.0))
+        .px_2()
+        .rounded_md()
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.bg(move || theme().accent))
+        .child(text(label).text_sm().flex_1())
+        .child(when(on, || ui::icon(ui::Icon::Tick).size(px(16.0))))
 }
 
 pub(crate) fn item(

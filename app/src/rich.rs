@@ -8,7 +8,9 @@ use std::sync::{Arc, OnceLock};
 use nsh_base::rich_editor::{
     commands::{BoxCommand, set_block_type, wrap_in, wrap_in_list},
     extensions::{
-        Extension, ExtensionManager, GlobalAttributes, kit,
+        Extension, ExtensionManager, GlobalAttributes,
+        code_block::CodeBlockHighlightOptions,
+        kit,
         link::{LinkOptions, link},
         markdown::markdown,
         suggestion::{
@@ -18,8 +20,8 @@ use nsh_base::rich_editor::{
     formats::{DocFormat, MarkdownFormat},
     model::{AttrSpec, Fragment, Node, Schema, Slice},
     state::{
-        ADD_TO_HISTORY, Decoration, DecorationSet, EditorState, EditorStateConfig, PluginKey,
-        PluginSpec, PluginState, TextSelection, Transaction,
+        ADD_TO_HISTORY, Decoration, DecorationKind, DecorationSet, EditorState, EditorStateConfig,
+        PluginKey, PluginSpec, PluginState, TextSelection, Transaction,
     },
     tables::{commands::insert_table, is_in_table, selected_rect},
     view::{EditorSession, NodeViews},
@@ -37,7 +39,16 @@ fn manager() -> &'static ExtensionManager {
         let starter = kit::starter_kit().configure(json!({
             "underline": false, "highlight": false, "subscript": false, "superscript": false,
             "textStyle": false, "textAlign": false, "typography": false,
+            "codeBlockHighlight": false,
         }));
+        // Code blocks are colored by their language; one that names none (the
+        // `/` menu's) by the one its code seems to be in, which is only shown,
+        // never written to the note.
+        let mut highlight = CodeBlockHighlightOptions::default();
+        highlight.detect_language = Some(Arc::new(|code| {
+            corvi_core::code::guess_language(code).map(str::to_owned)
+        }));
+        let highlight = kit::code_block_highlight_with(highlight);
         // A table column's alignment (`:--:`) is its cells' paragraphs'
         // `textAlign`; with no keys, so other paragraphs (which Markdown
         // cannot align) never get one.
@@ -52,9 +63,7 @@ fn manager() -> &'static ExtensionManager {
                 GlobalAttributes::new(vec!["blockquote".into()], vec![("callout".into(), callout)]),
             ]
         });
-        // The starter kit colors code blocks by language already
-        // (`codeBlockHighlight`).
-        ExtensionManager::with_core(vec![starter, kit::table_kit(), cell_align])
+        ExtensionManager::with_core(vec![starter, kit::table_kit(), cell_align, highlight])
             .expect("the kits resolve")
     })
 }
@@ -423,6 +432,27 @@ pub fn align_columns(session: &EditorSession, align: Option<&str>) {
     let _ = session.dispatch(tr);
 }
 
+/// The language a code block names, if it does.
+pub fn code_language(block: &Node) -> Option<String> {
+    block
+        .attrs()
+        .get("language")
+        .and_then(|l| l.as_str())
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Names the language of the code block at `pos`, or none.
+pub fn set_code_language(session: &EditorSession, pos: usize, language: Option<&str>) {
+    let mut tr = session.state().tr();
+    if tr
+        .set_node_attribute(pos, "language", json!(language))
+        .is_ok()
+    {
+        let _ = session.dispatch(tr);
+    }
+}
+
 /// A callout's family, from its first line's `[!kind]`: what its look is
 /// keyed by (`blockquote[callout=tip]`).
 fn callout_family(quote: &Node) -> Option<&'static str> {
@@ -578,6 +608,75 @@ impl PluginSpec for Folds {
         });
         Some(DecorationSet::create(doc, decos))
     }
+}
+
+/// A line of the note as it reads: a paragraph, a heading, a list item, a
+/// line of a code block, a table's row, a rule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line {
+    pub number: usize,
+    /// Where it starts.
+    pub at: usize,
+    /// Text, with a caret at `at`; otherwise a block drawn as a whole.
+    pub text: bool,
+    /// The top-level block it is in: its index and position.
+    pub block: (usize, usize),
+}
+
+/// The note's lines. Those a fold hides are counted and left out.
+pub fn lines(state: &EditorState) -> Vec<Line> {
+    fn walk(n: &Node, at: usize, block: (usize, usize), out: &mut Vec<Line>) {
+        let mut push = |at, text| {
+            let number = out.len() + 1;
+            out.push(Line {
+                number,
+                at,
+                text,
+                block,
+            });
+        };
+        if n.is_textblock() {
+            push(at + 1, true);
+            n.for_each(&mut |c, offset, _| {
+                let at = at + 1 + offset;
+                if c.ty().name() == "hardBreak" {
+                    push(at + 1, true);
+                } else if let Some(t) = c.text().filter(|t| t.contains('\n')) {
+                    // Positions count UTF-16 units.
+                    for (i, _) in t.encode_utf16().enumerate().filter(|(_, u)| *u == 10) {
+                        push(at + i + 1, true);
+                    }
+                }
+            });
+        } else if n.is_leaf() {
+            push(at, false);
+        } else if n.ty().name() == "tableRow" {
+            // One line, at the text of its first cell.
+            let mut cells = Vec::new();
+            n.for_each(&mut |c, offset, _| walk(c, at + 1 + offset, block, &mut cells));
+            if let Some(first) = cells.first() {
+                push(first.at, first.text);
+            }
+        } else {
+            n.for_each(&mut |c, offset, _| walk(c, at + 1 + offset, block, out));
+        }
+    }
+    let mut out = Vec::new();
+    state
+        .doc()
+        .for_each(&mut |n, at, i| walk(n, at, (i, at), &mut out));
+    if let Some(folds) = Folds.decorations(state) {
+        let hidden: std::collections::HashSet<_> = folds
+            .iter()
+            .filter(|d| match &d.kind {
+                DecorationKind::Node { attrs } => attrs.get("class") == Some(&json!("hidden")),
+                _ => false,
+            })
+            .map(|d| d.from)
+            .collect();
+        out.retain(|l| !hidden.contains(&l.block.1));
+    }
+    out
 }
 
 fn folds_of(state: &EditorState) -> Vec<String> {
@@ -920,6 +1019,28 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(heading_key("**Ghi** chú", &mut seen), "ghi chu");
         assert_eq!(heading_key("Ghi chú", &mut seen), "ghi chu#1");
+    }
+
+    #[test]
+    fn lines_count_as_they_read_and_keep_their_number_past_a_fold() {
+        let s = session(
+            "# A\n\nmột\n\n- x\n- y\n  - z\n\n```\nâ1\n2\n```\n\n| a | b |\n|---|---|\n| c | d |\n\n---\n\n# B\n\nhai",
+            |_, _| {},
+        );
+        let all = lines(&s.state());
+        let numbers: Vec<_> = all.iter().map(|l| l.number).collect();
+        // A, một, x, y, z, â1, 2, two rows, the rule, B, hai.
+        assert_eq!(numbers, (1..=12).collect::<Vec<_>>(), "{all:?}");
+        let doc = s.state().doc().clone();
+        let at = |n: usize| doc.resolve(all[n - 1].at).unwrap();
+        assert_eq!(at(5).parent().text_content(), "z");
+        assert_eq!(at(7).parent().text_content(), "â1\n2");
+        assert_eq!(all[6].at - all[5].at, 3);
+        assert_eq!(at(9).parent().text_content(), "c");
+        assert!(!all[9].text);
+        set_folds(&s, &["a".into()]);
+        let left: Vec<_> = lines(&s.state()).iter().map(|l| l.number).collect();
+        assert_eq!(left, [1, 11, 12]);
     }
 
     #[test]

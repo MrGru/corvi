@@ -14,13 +14,17 @@ use nsh_base::{
     rich_editor::view::{RichEditorChange, RichEditorClasses, RichEditorSelection, rich_editor},
     text_view, theme,
 };
-use nsh_core::{platform::SizeClass, prelude::*};
+use nsh_core::{
+    element::{Style, StyleRefinement},
+    platform::SizeClass,
+    prelude::*,
+};
 
 use corvi_core::{index::Resolved, md};
 
 use crate::{
     commands, rich,
-    store::{FileEdit, Main, Overlay, SaveState, Spot, Store, stem_of, store},
+    store::{FileEdit, Main, Overlay, SaveState, Settings, Spot, Store, stem_of, store},
     ui::{self, Size, Variant},
 };
 
@@ -141,6 +145,7 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
     }
     let text_now = signal(initial.clone());
     let heads = signal(heading_lines(&initial));
+    let width = signal(0.0_f32);
     editor()
         .default_value(Some(SharedString::from(initial)))
         .language("md")
@@ -158,7 +163,7 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
             store.set_fold_keys(&fold_path, keys);
         })
         .soft_wrap(move || store.settings.with(|s| s.wrap))
-        .line_numbers(false)
+        .line_numbers(move || store.settings.with(|s| s.line_numbers))
         .font_size(move || px(store.settings.with(|s| s.font_size)))
         .line_height(move || px(store.settings.with(|s| (s.font_size * 1.6).round())))
         .search(move || {
@@ -259,15 +264,204 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
         .accessibility_label(tr("Nội dung note"))
         .flex_1()
         .w_full()
-        .max_w(move || {
-            px(if store.settings.with(|s| s.wide) {
-                10_000.0
-            } else {
-                store.settings.with(|s| s.font_size) * 46.0
-            })
+        .styles({
+            let room = move || px(store.settings.with(|s| side_room(width.get(), s)));
+            let mut styles = nsh_base::EditorStyles::default();
+            styles.gutter = Some(Style::from(StyleRefinement::default().pl(room)).into());
+            styles.content = Some(Style::from(StyleRefinement::default().pr(room)).into());
+            styles
         })
-        .self_center()
-        .px_6()
+        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+}
+
+/// The room at each side of the text in an editor `width` wide. The editor
+/// itself fills the pane, so its scroll bar is at the pane's edge and a
+/// press beside a narrow column still lands in the text.
+fn side_room(width: f32, s: &Settings) -> f32 {
+    let column = if s.wide { width } else { s.font_size * 46.0 };
+    ((width - column) / 2.0).max(0.0) + 24.0
+}
+
+/// A line number as shown: its number, top and height.
+type Mark = (usize, f32, f32);
+
+/// The lines between `from` and `to` (points of the text) that are laid
+/// out, each with where it is. `near` is a line that was in view last time,
+/// and comes back as one that is now.
+fn marks(
+    session: &nsh_base::rich_editor::view::EditorSession,
+    lines: &[rich::Line],
+    from: f32,
+    to: f32,
+    near: &mut usize,
+) -> Vec<Mark> {
+    // The top and bottom of a line's block, when it reaches into the range.
+    let place = |i: usize| {
+        let r = session.node_rect(lines[i].block.1)?;
+        let (top, bottom) = (r.origin.y.0, r.origin.y.0 + r.size.height.0);
+        (bottom >= from && top <= to).then_some((top, bottom))
+    };
+    let block = |i: usize| lines[i].block.0;
+    // The lines around `at` whose blocks follow one another in the range,
+    // and the height they take. A long note lays out only the blocks near
+    // the view; the others answer with where they last were.
+    let run = |at: usize| {
+        let (top, bottom) = place(at)?;
+        let (mut start, mut end) = (at, at + 1);
+        let (mut above, mut below) = (top, bottom);
+        while start > 0 {
+            if block(start - 1) != block(start) {
+                match place(start - 1) {
+                    Some((top, bottom)) if bottom <= above + 1.0 => above = top,
+                    _ => break,
+                }
+            }
+            start -= 1;
+        }
+        while end < lines.len() {
+            if block(end) != block(end - 1) {
+                match place(end) {
+                    Some((top, bottom)) if top + 1.0 >= below => below = bottom,
+                    _ => break,
+                }
+            }
+            end += 1;
+        }
+        Some((start..end, above, below))
+    };
+    // Scrolling and typing stay near the last lines; a jump looks at all.
+    let (view_top, view_bottom) = (from + (to - from) / 3.0, to - (to - from) / 3.0);
+    let last = lines.len().saturating_sub(1);
+    let found = (!lines.is_empty())
+        .then(|| run((*near).min(last)))
+        .flatten()
+        .filter(|(r, above, below)| {
+            (*above <= view_top || r.start == 0) && (*below >= view_bottom || r.end == lines.len())
+        })
+        .or_else(|| {
+            let mut best = None::<(std::ops::Range<usize>, f32, f32)>;
+            let mut i = 0;
+            while i < lines.len() {
+                let Some(r) = run(i) else {
+                    i += 1;
+                    continue;
+                };
+                i = r.0.end;
+                if best.as_ref().is_none_or(|b| r.2 - r.1 > b.2 - b.1) {
+                    best = Some(r);
+                }
+            }
+            best
+        });
+    let Some((range, ..)) = found else {
+        return Vec::new();
+    };
+    *near = (range.start + range.end) / 2;
+    let mark = |l: &rich::Line| {
+        let r = if l.text {
+            session.coords_at_pos(l.at)
+        } else {
+            session.node_rect(l.at)
+        }?;
+        Some((l.number, r.origin.y.0, r.size.height.0))
+    };
+    // Lines go down the page, and one block can be thousands of them.
+    let lines = &lines[range];
+    let start = lines.partition_point(|l| mark(l).is_none_or(|m| m.1 + m.2 < from));
+    lines[start..]
+        .iter()
+        .map_while(mark)
+        .take_while(|m| m.1 <= to)
+        .collect()
+}
+
+/// The numbers of the lines, in the room left of the text; they scroll with
+/// it. `ask` counts what may have moved them.
+fn line_numbers(
+    session: nsh_base::rich_editor::view::EditorSession,
+    ask: Signal<u64>,
+    view_at: Signal<(f32, f32)>,
+    digits: Signal<usize>,
+    room: Memo<f32>,
+) -> impl IntoElement {
+    use nsh_base::rich_editor::view::SessionEventKind;
+    let store = store();
+    let shown = signal(Vec::<Mark>::new());
+    let edits = signal(0_u64);
+    let sub = session.on(
+        SessionEventKind::Transaction,
+        std::sync::Arc::new(move |_| edits.update(|n| *n += 1)),
+    );
+    let (off, s) = (session.clone(), session);
+    cleanup(move || off.off(sub));
+    // The lines, and the document and folds they are of.
+    let lines = stored((None, Vec::<rich::Line>::new()));
+    let near = stored(0_usize);
+    let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+    let owner = Owner::current();
+    effect(move || {
+        edits.get();
+        ask.get();
+        view_at.get();
+        room.get();
+        if pending.replace(true) {
+            return;
+        }
+        let (s, pending) = (s.clone(), pending.clone());
+        // Once a frame, after what moved is laid out.
+        owner.run(|| {
+            spawn(async move {
+                next_frame().await;
+                pending.set(false);
+                let now = Some((s.state().doc().clone(), rich::folds(&s)));
+                if lines.with(|l| l.0 != now) {
+                    let all = rich::lines(&s.state());
+                    let last = all.last().map_or(1, |l| l.number);
+                    lines.replace((now, all));
+                    digits.set(last.ilog10() as usize + 1);
+                }
+                let (top, height) = view_at.get_untracked();
+                let mut at = near.get();
+                let next =
+                    lines.with(|l| marks(&s, &l.1, top - height, top + height * 2.0, &mut at));
+                near.replace(at);
+                if shown.with_untracked(|was| *was != next) {
+                    shown.set(next);
+                }
+            })
+        });
+    });
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::None)
+        .accessibility_elements_hidden(true)
+        .child(each(
+            move || shown.get(),
+            |m: &Mark| m.0,
+            move |m, _| {
+                view()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(move || px(m.get().1))
+                    .h(move || px(m.get().2))
+                    .w(move || px(room.get() - 24.0))
+                    .justify_center()
+                    .child(
+                        text(m.get_untracked().0.to_string())
+                            .test_id(&format!("line-{}", m.get_untracked().0))
+                            .text_right()
+                            .tabular_nums()
+                            .text_size(move || px(number_size(store)))
+                            .text_color(move || theme().muted_foreground),
+                    )
+            },
+        ))
+}
+
+/// The size of the line numbers, smaller than the text.
+fn number_size(store: Store) -> f32 {
+    (store.settings.with(|s| s.font_size) * 0.75).round()
 }
 
 /// What `[[…]]` names the note at `path` by: its file's name, or its whole
@@ -303,7 +497,11 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         &initial,
         move |href, pos| open_href(store, href, pos),
         nsh_base::rich_editor::view::NodeViews::new()
-            .with("paragraph", std::sync::Arc::new(EmbedParagraph)),
+            .with("paragraph", std::sync::Arc::new(EmbedParagraph))
+            .with(
+                "codeBlock",
+                std::sync::Arc::new(crate::code_block::CodeBlock),
+            ),
     );
     let folded = store.fold_keys(&path);
     if !folded.is_empty() {
@@ -349,7 +547,33 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
     let room = signal(600.0_f32);
     let slash = slash_menu(&session, room);
     let links = link_menu(&session, room);
-    let grip = block_grip(&session);
+    // The room beside the text, with the line numbers in it when shown.
+    let (width, digits) = (signal(0.0_f32), signal(2_usize));
+    let (ask, view_at) = (signal(0_u64), signal((0.0_f32, 1000.0_f32)));
+    // The places of the lines are those of the pane made last: with the same
+    // note in the side pane too, they are not this one's.
+    let numbered = computed(move || {
+        store.settings.with(|s| s.line_numbers) && store.side.get() != store.open_path()
+    });
+    let side = computed(move || {
+        let room = store.settings.with(|s| side_room(width.get(), s));
+        if numbered.get() {
+            // The digits, 8 points before them and the grip's 24 after.
+            room.max(digits.get().max(2) as f32 * number_size(store) * 0.65 + 32.0)
+        } else {
+            room
+        }
+    });
+    let numbers = session.clone();
+    let layer = view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(when(
+            move || numbered.get(),
+            move || line_numbers(numbers.clone(), ask, view_at, digits, side),
+        ))
+        .child(block_grip(&session, side));
     let table = session.clone();
     let editor = rich_editor()
         .editor(session.clone())
@@ -360,15 +584,30 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             at.with(|p| store.set_spot(p, |o| o.rich = Some(caret)));
         })
         .on_scroll(move |e: &nsh_base::rich_editor::view::RichEditorEvent| {
-            if let nsh_base::rich_editor::view::RichEditorEvent::Scroll(o, ..) = e {
+            if let nsh_base::rich_editor::view::RichEditorEvent::Scroll(o, _, size) = e {
                 at.with(|p| store.set_spot(p, |s| s.scroll = o.y.0));
+                view_at.set((o.y.0, size.height.0));
             }
+        })
+        .on_content_size_change(move |_: &nsh_base::rich_editor::view::RichEditorEvent| {
+            ask.update(|n| *n += 1);
         })
         .placeholder(tr("Viết gì đó, hoặc gõ / để chèn khối"))
         .auto_focus(is_desktop())
-        .classes(rich_classes())
+        .classes({
+            // `px-6` would win over the bound room below.
+            let mut classes = rich_classes();
+            classes.content = Some("pt-6 pb-24 gap-2".into());
+            classes
+        })
+        .styles({
+            let room = StyleRefinement::default().px(move || px(side.get()));
+            let mut styles = nsh_base::rich_editor::view::RichEditorStyles::default();
+            styles.content = Some(Style::from(room).into());
+            styles
+        })
         .auto_correct(move || store.settings.with(|s| s.spellcheck))
-        .content_layer(grip)
+        .content_layer(layer)
         // The Markdown is made when the text is read (a save, the word
         // count), not per key: a 1 MB note takes ~15 ms to write.
         .on_change(move |_: &RichEditorChange| store.rich_edited())
@@ -384,15 +623,10 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             .flex_1()
             .w_full()
             // Around the menus too: they are placed in the editor's space.
-            .max_w(move || {
-                px(if store.settings.with(|s| s.wide) {
-                    10_000.0
-                } else {
-                    store.settings.with(|s| s.font_size) * 46.0
-                })
+            .on_layout(move |b: &Bounds<Points>| {
+                room.set(b.size.height.0);
+                width.set(b.size.width.0);
             })
-            .self_center()
-            .on_layout(move |b: &Bounds<Points>| room.set(b.size.height.0))
             .child(editor)
             .child(slash)
             .child(links),
@@ -402,7 +636,10 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
 /// A grip beside the block the caret is in: dragged, the block (a list
 /// item with what is nested in it) moves to where it is let go. By
 /// keyboard: Alt+Shift+↑/↓ (Chuyển khối lên/xuống).
-fn block_grip(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoElement {
+fn block_grip(
+    session: &nsh_base::rich_editor::view::EditorSession,
+    room: Memo<f32>,
+) -> impl IntoElement {
     use nsh_base::rich_editor::view::SessionEventKind;
     let at = signal(None::<(usize, f32)>);
     let listen = session.clone();
@@ -431,7 +668,7 @@ fn block_grip(session: &nsh_base::rich_editor::view::EditorSession) -> impl Into
         move || {
             view()
                 .absolute()
-                .left(px(2.0))
+                .left(move || px(room.get() - 22.0))
                 .top(move || px(at.get().map_or(0.0, |a| a.1) + 2.0))
                 .size(px(20.0))
                 .items_center()

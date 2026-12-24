@@ -1248,6 +1248,19 @@ fn settings() -> impl IntoElement {
                     )),
             )
             .child(
+                row(tr("Số dòng"))
+                    .child(choice(
+                        tr("Hiện"),
+                        Box::new(move || s.with(|s| s.line_numbers)),
+                        Box::new(move || store.set_settings(|s| s.line_numbers = true)),
+                    ))
+                    .child(choice(
+                        tr("Ẩn"),
+                        Box::new(move || s.with(|s| !s.line_numbers)),
+                        Box::new(move || store.set_settings(|s| s.line_numbers = false)),
+                    )),
+            )
+            .child(
                 row(tr("Xuống dòng"))
                     .child(choice(
                         tr("Tự xuống dòng"),

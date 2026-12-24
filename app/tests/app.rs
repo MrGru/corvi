@@ -344,9 +344,8 @@ fn reading_mode_keeps_typed_text_and_favorites_persist() -> Result<(), String> {
     app.wait_for_within("text:/Dòng mới/", LONG)?;
     app.press("label:Đánh dấu yêu thích")?;
     app.wait_for_within("text:Yêu thích", LONG)?;
-    app.wait_until("favorites file", LONG * 3, |_| {
-        fs::read_to_string(vault.join(".notes/favorites.json"))
-            .is_ok_and(|t| t.contains("Projects/Kế hoạch Corvi.md"))
+    wait_file(&vault.join(".notes/favorites.json"), |t| {
+        t.contains("Projects/Kế hoạch Corvi.md")
     })?;
     app.wait_until("typed text saved", LONG, |_| {
         fs::read_to_string(vault.join("Projects/Kế hoạch Corvi.md"))
@@ -810,6 +809,63 @@ fn the_slash_menu_turns_a_line_into_a_block() -> Result<(), String> {
     Ok(())
 }
 
+/// Code is colored in the editor and in reading mode, its language named or
+/// not, and a guessed language is never written to the file.
+#[test]
+fn code_blocks_are_colored() -> Result<(), String> {
+    let text = "```rust\nfn named() {}\n```\n\n```\nfn guessed() {}\n```\n\n```\nchữ thường\n```\n";
+    let vault = note_vault("Mã", text);
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Mã")?;
+    let colored = |app: &mut Headless| {
+        app.wait_until("code colored", LONG, |s| {
+            let color = |t: &str| s.span_style(&format!("text:{t}")).map(|s| s.color).ok();
+            let plain = color("chữ thường");
+            plain.is_some()
+                && ["fn named", "fn guessed"]
+                    .iter()
+                    .all(|t| color(t).is_some_and(|c| Some(c) != plain))
+        })
+    };
+    colored(&mut app)?;
+    app.type_text("id:note-editor", "Mở đầu ")?;
+    file_has(&mut app, vault.join("Mã.md"), "Mở đầu")?;
+    file_has(&mut app, vault.join("Mã.md"), "```\nfn guessed")?;
+    more(&mut app, "Đọc")?;
+    app.wait_for_gone("id:note-editor", LONG)?;
+    colored(&mut app)
+}
+
+/// A code block shows the language it is colored as, guessed or named, and
+/// a choice in its menu is the fence's in the file.
+#[test]
+fn a_code_blocks_language_is_shown_and_chosen() -> Result<(), String> {
+    let vault = note_vault("Mã", "```\nfn main() {}\n```\n");
+    let file = vault.join("Mã.md");
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Mã")?;
+    app.wait_for_within("role:button[Ngôn ngữ: Rust]", LONG)?;
+    let faded = |app: &mut Headless| {
+        let style = app.screen().view_style("id:code-bar").unwrap();
+        style.is_some_and(|s| s.opacity == 0.0)
+    };
+    assert!(faded(&mut app), "hidden until the pointer comes");
+    app.hover("id:code-block")?;
+    assert!(!faded(&mut app), "shown under the pointer");
+    app.press("role:button[Ngôn ngữ: Rust]")?;
+    app.wait_for_within("role:menuitemcheckbox[SQL]", LONG)?;
+    app.press("role:menuitemcheckbox[SQL]")?;
+    app.wait_for_within("role:button[Ngôn ngữ: SQL]", LONG)?;
+    file_has(&mut app, file.clone(), "```sql\nfn main() {}\n```")?;
+    app.press("role:button[Ngôn ngữ: SQL]")?;
+    app.wait_for_within("role:menuitemcheckbox[Tự nhận diện]", LONG)?;
+    app.press("role:menuitemcheckbox[Tự nhận diện]")?;
+    app.wait_for_within("role:button[Ngôn ngữ: Rust]", LONG)?;
+    file_has(&mut app, file, "```\nfn main() {}\n```")?;
+    app.press("role:button[Chép mã]")?;
+    app.wait_for_within("text:Đã chép mã.", LONG)
+}
+
 #[test]
 fn a_table_from_the_slash_menu_grows_and_aligns() -> Result<(), String> {
     let vault = note_vault("Bảng", "x\n");
@@ -1009,7 +1065,8 @@ fn a_section_splits_off_and_a_note_merges_back() -> Result<(), String> {
     app.wait_for_within("text:• Trỏ.md", LONG)?;
     app.press("text:Tách")?;
     file_has(&mut app, vault.join("Chi tiết.md"), "phần riêng")?;
-    file_has(&mut app, vault.join("Gốc.md"), "[[Chi tiết]]\n## Cuối")?;
+    // As the editor writes it: the text before that is there for a moment only.
+    file_has(&mut app, vault.join("Gốc.md"), "[[Chi tiết]]\n\n## Cuối")?;
     file_has(&mut app, vault.join("Trỏ.md"), "Xem [[Chi tiết]].")?;
     assert!(
         !fs::read_to_string(vault.join("Gốc.md"))
@@ -1019,6 +1076,7 @@ fn a_section_splits_off_and_a_note_merges_back() -> Result<(), String> {
 
     palette(&mut app, "gop note", "Gộp note khác vào đây…")?;
     app.type_text("text:Gộp note nào vào note này?", "Chi tiết")?;
+    app.wait_for_within("role:option[Chi tiết]", LONG)?;
     app.press("role:option[Chi tiết]")?;
     app.wait_for_within("text:• Gốc.md", LONG)?;
     app.wait_for_within("text:• Trỏ.md", LONG)?;
@@ -1454,4 +1512,125 @@ fn panes_keep_clear_of_the_window_buttons() -> Result<(), String> {
     app.press("label:Đóng pane bên")?;
     details(&mut app)?;
     clear(&mut app, "label:Ẩn bảng chi tiết")
+}
+
+/// Where `selector` is: its left, top, width and height.
+fn frame(app: &Headless, selector: &str) -> (f32, f32, f32, f32) {
+    let l = app
+        .screen()
+        .layout(selector)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{selector}"))
+        .bounds;
+    (l.origin.x.0, l.origin.y.0, l.size.width.0, l.size.height.0)
+}
+
+/// Waits until line `n`'s number is left of `text`, on its line.
+fn numbered(app: &mut Headless, n: usize, text: &str) -> Result<(), String> {
+    let (number, text) = (
+        format!("id:line-{n}"),
+        format!("id:note-editor >> text:{text}"),
+    );
+    let seen = std::cell::Cell::new(None);
+    app.wait_until("the number is by its line", LONG, |s| {
+        let at = |sel: &str| s.layout(sel).ok().flatten().map(|l| l.bounds);
+        seen.set(Some((at(&number), at(&text))));
+        let Some((Some(n), Some(t))) = seen.get() else {
+            return false;
+        };
+        let middle = n.origin.y.0 + n.size.height.0 / 2.0;
+        middle > t.origin.y.0
+            && middle < t.origin.y.0 + t.size.height.0
+            && n.origin.x.0 + n.size.width.0 <= t.origin.x.0
+    })
+    .map_err(|e| format!("{e}: {number} {text} {:?}", seen.get()))
+}
+
+#[test]
+fn the_editor_fills_the_pane_and_numbers_its_lines() -> Result<(), String> {
+    let vault = note_vault("Dòng", "# Đầu trang\n\ndòng hai\n\n- mục ba\n");
+    let (mut app, storage) = start_with(Some(&vault), true);
+    open_note(&mut app, "Dòng")?;
+    numbered(&mut app, 1, "Đầu trang")?;
+    numbered(&mut app, 2, "dòng hai")?;
+    numbered(&mut app, 3, "mục ba")?;
+    // The scroll bar is the editor's: it reaches the window's edge.
+    let whole = |app: &Headless| {
+        let (x, _, w, _) = frame(app, "id:note-editor");
+        assert_eq!((x, x + w), (240.0, 1280.0));
+    };
+    whole(&app);
+    // A new line above moves the numbers of those under it.
+    app.press("id:note-editor >> text:Đầu trang")?;
+    app.press_key("End")?;
+    app.press_key("Enter")?;
+    numbered(&mut app, 4, "mục ba")?;
+
+    // A narrow column keeps the editor, and its scroll bar, as wide.
+    let left = frame(&app, "text:dòng hai").0;
+    app.press_key("Meta+,")?;
+    app.wait_for_within("text:Vừa đọc", LONG)?;
+    app.press("text:Vừa đọc")?;
+    app.wait_until("a narrow column", LONG, |s| {
+        s.layout("text:dòng hai")
+            .ok()
+            .flatten()
+            .is_some_and(|l| l.bounds.origin.x.0 > left + 50.0)
+    })?;
+    whole(&app);
+    numbered(&mut app, 4, "mục ba")?;
+    app.press("text:Ẩn")?;
+    app.wait_for_gone("id:line-1", LONG)?;
+    let kept = storage.entries()["corvi.settings"].clone();
+    assert!(
+        kept.contains("\"line_numbers\":false") && kept.contains("\"full_width\":false"),
+        "{kept}"
+    );
+    app.press("text:Hiện")?;
+    numbered(&mut app, 4, "mục ba")?;
+    app.press("label:Đóng")?;
+
+    // The source has numbers of its own, for the file's lines.
+    more(&mut app, "Markdown")?;
+    app.wait_for_gone("id:line-1", LONG)?;
+    app.wait_for_within("id:note-editor >> text:/^\\s*5\\s*$/", LONG)?;
+    whole(&app);
+    Ok(())
+}
+
+/// A long note lays out only what is near the view: the numbers keep to
+/// their lines wherever it is scrolled.
+#[test]
+fn a_long_note_keeps_its_line_numbers_while_it_scrolls() -> Result<(), String> {
+    let text: String = (1..=400)
+        .map(|i| format!("đoạn {i}.{}\n\n", " chữ".repeat(i % 7 * 60)))
+        .collect();
+    let vault = note_vault("Dài", &text);
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Dài")?;
+    numbered(&mut app, 1, "/^đoạn 1\\./")?;
+    for by in [6000.0, 9000.0, -7000.0] {
+        app.wheel(
+            "id:note-editor",
+            nsh_engine::Point::new(Points(0.0), Points(by)),
+        )?;
+        app.idle(Duration::from_millis(100))?;
+        let shown: Vec<usize> = (1..=400)
+            .filter(|i| {
+                app.screen()
+                    .layout(&format!("id:note-editor >> text:/^đoạn {i}\\./"))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|l| {
+                        let y = l.bounds.origin.y.0;
+                        !l.hidden && (100.0..700.0).contains(&y)
+                    })
+            })
+            .collect();
+        assert!(!shown.is_empty(), "nothing in view after {by}");
+        for i in shown {
+            numbered(&mut app, i, &format!("/^đoạn {i}\\./"))?;
+        }
+    }
+    Ok(())
 }
