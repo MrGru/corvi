@@ -72,6 +72,38 @@ fn relaunch(storage: std::sync::Arc<MemoryStorage>, wide: bool) -> Headless {
 
 const LONG: Duration = Duration::from_secs(10);
 
+trait OnDisk {
+    fn wait_on_disk(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        done: impl Fn() -> bool,
+    ) -> Result<(), String>;
+}
+
+impl OnDisk for Headless {
+    /// Waits for what the screen does not show: a file, the storage.
+    /// `wait_until` looks again only when the app draws, and would sit out
+    /// its timeout on a write that lands after the last frame.
+    fn wait_on_disk(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        done: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let end = std::time::Instant::now() + timeout;
+        while !done() {
+            if std::time::Instant::now() >= end {
+                let what = format!("{what} (waited {timeout:?})");
+                return self.wait_until(&what, Duration::ZERO, |_| done());
+            }
+            self.idle(Duration::from_millis(20))?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
 /// Waits until the file at `path` reads as `ok` wants, without the app:
 /// for writes that finish off the UI thread after the screen has settled.
 fn wait_file(path: &std::path::Path, ok: impl Fn(&str) -> bool) -> Result<(), String> {
@@ -107,7 +139,7 @@ fn typing_saves_to_the_file() -> Result<(), String> {
     app.type_text("id:note-editor", "Ghi thêm một dòng")?;
     app.wait_for_within("label:Đã lưu", LONG)?;
     // The debounce is 300 ms; wait for the write itself.
-    app.wait_until("file written", LONG, |_| {
+    app.wait_on_disk("file written", LONG, || {
         fs::read_to_string(vault.join("Chào mừng.md"))
             .is_ok_and(|t| t.contains("Ghi thêm một dòng"))
     })?;
@@ -212,7 +244,7 @@ fn a_note_made_in_a_folder_lives_there() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Projects", LONG)?;
     app.press("label:Note mới trong thư mục >> nth=0")?;
-    app.wait_until("made in the folder", LONG, |_| {
+    app.wait_on_disk("made in the folder", LONG, || {
         untitled(&vault.join("Projects")).is_some()
     })?;
     // A folder of the user's own, empty until a note comes.
@@ -237,7 +269,7 @@ fn a_session_comes_back() -> Result<(), String> {
     keep_note(&mut app, "Kế hoạch Corvi")?;
     app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
     app.press_key("Meta+N")?;
-    app.wait_until("made", LONG, |_| untitled(&vault).is_some())?;
+    app.wait_on_disk("made", LONG, || untitled(&vault).is_some())?;
     app.wait_for_within("text:/Viết gì đó, hoặc gõ/", LONG)?;
     app.type_text("id:note-editor", "Chưa có thư mục")?;
     file_has(&mut app, untitled(&vault).unwrap(), "Chưa có thư mục")?;
@@ -250,7 +282,7 @@ fn a_session_comes_back() -> Result<(), String> {
             .map(|(_, v)| serde_json::from_str::<serde_json::Value>(&v).unwrap())
     };
     let st = storage.clone();
-    app.wait_until("session kept", LONG, move |_| {
+    app.wait_on_disk("session kept", LONG, move || {
         saved(&st).is_some_and(|v| v["open"] == "Projects/Kế hoạch Corvi.md")
     })?;
     let before = saved(&storage).unwrap()["tabs"].clone();
@@ -322,7 +354,7 @@ fn kanban_moves_a_card_by_editing_status() -> Result<(), String> {
     app.wait_for_within("text:Chuyển sang… >> nth=0", LONG)?;
     app.press("text:Chuyển sang… >> nth=0")?;
     app.press("text:Xong")?;
-    app.wait_until("status written", LONG, |_| {
+    app.wait_on_disk("status written", LONG, || {
         ["Projects/Đo bộ nhập liệu.md", "Projects/Kế hoạch Corvi.md"]
             .iter()
             .any(|p| fs::read_to_string(vault.join(p)).is_ok_and(|t| t.contains("status: done")))
@@ -347,7 +379,7 @@ fn reading_mode_keeps_typed_text_and_favorites_persist() -> Result<(), String> {
     wait_file(&vault.join(".notes/favorites.json"), |t| {
         t.contains("Projects/Kế hoạch Corvi.md")
     })?;
-    app.wait_until("typed text saved", LONG, |_| {
+    app.wait_on_disk("typed text saved", LONG, || {
         fs::read_to_string(vault.join("Projects/Kế hoạch Corvi.md"))
             .is_ok_and(|t| t.contains("Dòng mới"))
     })?;
@@ -364,11 +396,11 @@ fn rename_into_a_folder_moves_the_file_and_fixes_links() -> Result<(), String> {
     more(&mut app, "Đổi tên…")?;
     app.clear("id:rename-field")?;
     app.type_text("id:rename-field", "Lưu trữ/Đo nhập liệu\n")?;
-    app.wait_until("moved", LONG, |_| {
+    app.wait_on_disk("moved", LONG, || {
         vault.join("Lưu trữ/Đo nhập liệu.md").exists()
     })?;
     assert!(!vault.join("Projects/Đo bộ nhập liệu.md").exists());
-    app.wait_until("link fixed", LONG, |_| {
+    app.wait_on_disk("link fixed", LONG, || {
         fs::read_to_string(vault.join("Projects/Kế hoạch Corvi.md"))
             .is_ok_and(|t| t.contains("[[Đo nhập liệu]]"))
     })?;
@@ -425,17 +457,17 @@ fn a_dropped_image_is_copied_into_attachments_and_linked() -> Result<(), String>
     app.wait_for_within("id:note-editor", LONG)?;
     let url = nsh_core::platform::clipboard::file_url(&png.to_string_lossy());
     app.drop_files("id:note-editor", vec![url])?;
-    app.wait_until("copied", LONG, |_| {
+    app.wait_on_disk("copied", LONG, || {
         vault.join("attachments/sơ đồ.png").exists()
     })?;
-    app.wait_until("linked", LONG, |_| {
+    app.wait_on_disk("linked", LONG, || {
         fs::read_to_string(vault.join("Projects/Kế hoạch Corvi.md"))
             .is_ok_and(|t| t.contains("![sơ đồ](<../attachments/sơ đồ.png>)"))
     })?;
     // The same name again gets a number, never overwrites.
     let url = nsh_core::platform::clipboard::file_url(&png.to_string_lossy());
     app.drop_files("id:note-editor", vec![url])?;
-    app.wait_until("second copy", LONG, |_| {
+    app.wait_on_disk("second copy", LONG, || {
         vault.join("attachments/sơ đồ 2.png").exists()
     })?;
     Ok(())
@@ -454,10 +486,10 @@ fn inspector_edits_adds_and_removes_properties() -> Result<(), String> {
     app.wait_for_within("id:prop-status", LONG)?;
     app.clear("id:prop-status")?;
     app.type_text("id:prop-status", "done\n")?;
-    app.wait_until("status written", LONG, |_| read().contains("status: done"))?;
+    app.wait_on_disk("status written", LONG, || read().contains("status: done"))?;
     app.type_text("id:prop-new-key", "priority")?;
     app.type_text("id:prop-new-value", "2\n")?;
-    app.wait_until("property added", LONG, |_| {
+    app.wait_on_disk("property added", LONG, || {
         read().contains("priority: 2\n---")
     })?;
     // A number property refuses text and leaves the file alone.
@@ -467,7 +499,7 @@ fn inspector_edits_adds_and_removes_properties() -> Result<(), String> {
     app.wait_for_within("text:/cần số/", LONG)?;
     app.wait_for_gone("text:cao", LONG)?;
     app.press("label:Xóa thuộc tính due")?;
-    app.wait_until("property removed", LONG, |_| !read().contains("due:"))?;
+    app.wait_on_disk("property removed", LONG, || !read().contains("due:"))?;
     let text = read();
     assert!(
         text.contains("priority: 2") && text.contains("tags: [rust, nsh]"),
@@ -493,7 +525,7 @@ fn table_cells_edit_one_field_and_show_totals() -> Result<(), String> {
     app.wait_for("text:3 có giá trị")?;
     // Typing goes at the end of what the cell holds; return writes it.
     app.type_text("text:doing", "-blocked\n")?;
-    app.wait_until("cell written", LONG, |_| {
+    app.wait_on_disk("cell written", LONG, || {
         read().contains("status: doing-blocked")
     })?;
     assert_eq!(
@@ -529,7 +561,7 @@ fn view_filters_bulk_edits_and_new_records() -> Result<(), String> {
     // A new record gets what the filter asks for, so it shows in the view.
     app.press("text:Note mới")?;
     app.type_text("id:view-new-title", "Việc mới\n")?;
-    app.wait_until("record created", LONG, |_| {
+    app.wait_on_disk("record created", LONG, || {
         read("Projects/Việc mới.md").contains("status: doing")
     })?;
     // The new record opens (off the UI thread): go back to the view after.
@@ -544,7 +576,7 @@ fn view_filters_bulk_edits_and_new_records() -> Result<(), String> {
     app.wait_for_within("text:4 đã chọn", LONG)?;
     app.type_text("id:bulk-key", "priority")?;
     app.type_text("id:bulk-value", "2\n")?;
-    app.wait_until("bulk written", LONG, |_| {
+    app.wait_on_disk("bulk written", LONG, || {
         [
             "Projects/Kế hoạch Corvi.md",
             "Projects/Đo bộ nhập liệu.md",
@@ -575,7 +607,7 @@ fn a_property_renames_across_the_vault_and_back() -> Result<(), String> {
     app.type_text("id:prop-rename", "deadline\n")?;
     app.wait_for_within("text:/Sẽ đổi trong 3 note/", LONG)?;
     app.press("text:Xác nhận đổi tên")?;
-    app.wait_until("renamed", LONG, |_| {
+    app.wait_on_disk("renamed", LONG, || {
         read("Projects/Đo bộ nhập liệu.md").contains("deadline: 2027-01-20")
     })?;
     assert_eq!(
@@ -584,7 +616,7 @@ fn a_property_renames_across_the_vault_and_back() -> Result<(), String> {
     );
     app.wait_for_within("text:/Đã đổi “due” thành “deadline” trong 3 note/", LONG)?;
     app.press("text:Hoàn tác")?;
-    app.wait_until("undone", LONG, |_| {
+    app.wait_on_disk("undone", LONG, || {
         read("Projects/Đo bộ nhập liệu.md") == before
     })?;
     Ok(())
@@ -612,7 +644,7 @@ fn tasks_have_priorities_today_and_reminders() -> Result<(), String> {
     // Moving the reminder edits that line only.
     app.press(&format!("text:{today} 08:00"))?;
     app.press("text:Bỏ nhắc")?;
-    app.wait_until("reminder cleared", LONG, |_| {
+    app.wait_on_disk("reminder cleared", LONG, || {
         fs::read_to_string(&note)
             .is_ok_and(|t| t.contains(&format!("- [ ] Gọi An ⏫ 📅 {today}\n- [ ] Sau này")))
     })?;
@@ -635,7 +667,7 @@ fn inspector_offers_used_values_and_file_times() -> Result<(), String> {
     // status is a select: the values other notes use are offered.
     app.press("label:Chọn giá trị đã dùng cho status")?;
     app.press("text:/^\\s*todo$/")?;
-    app.wait_until("chosen", LONG, |_| read().contains("status: todo\n"))?;
+    app.wait_on_disk("chosen", LONG, || read().contains("status: todo\n"))?;
     Ok(())
 }
 
@@ -655,7 +687,7 @@ fn kanban_drags_a_card_and_keeps_column_limits() -> Result<(), String> {
         nsh_engine::Point::new(Points(272.0), Points(0.0)),
         Default::default(),
     )?;
-    app.wait_until("dragged", LONG, |_| {
+    app.wait_on_disk("dragged", LONG, || {
         fs::read_to_string(&file).is_ok_and(|t| t.contains("status: doing"))
     })?;
     assert_eq!(
@@ -696,7 +728,7 @@ fn corvi_links_open_and_ask_before_writing() -> Result<(), String> {
     app.wait_for_within("text:Cho phép liên kết corvi://?", LONG)?;
     assert!(!vault.join("Từ link.md").exists());
     app.press("text:Cho phép")?;
-    app.wait_until("created", LONG, |_| {
+    app.wait_on_disk("created", LONG, || {
         fs::read_to_string(vault.join("Từ link.md"))
             .is_ok_and(|t| t.contains("# Từ link\n\nxin chào"))
     })?;
@@ -780,7 +812,7 @@ fn keep_note(app: &mut Headless, title: &str) -> Result<(), String> {
 fn file_has(app: &mut Headless, path: PathBuf, want: &str) -> Result<(), String> {
     let w = want.to_owned();
     // Writes queue behind indexing on the blocking pool the 30 parallel apps share.
-    app.wait_until(&format!("{want:?} written"), LONG * 3, move |_| {
+    app.wait_on_disk(&format!("{want:?} written"), LONG * 3, move || {
         fs::read_to_string(&path).is_ok_and(|t| t.contains(&w))
     })
 }
@@ -1054,7 +1086,7 @@ fn queries_and_headings_can_be_bookmarked() -> Result<(), String> {
         app.press("label:Đánh dấu tiêu đề >> nth=0")?;
         let f = fav.clone();
         if app
-            .wait_until("starred", Duration::from_secs(3), move |_| {
+            .wait_on_disk("starred", Duration::from_secs(3), move || {
                 fs::read_to_string(&f).is_ok_and(|t| t.contains("Đích.md#Đích"))
             })
             .is_ok()
@@ -1086,7 +1118,7 @@ fn a_locked_page_reads_only_until_unlocked() -> Result<(), String> {
     assert!(!app.shows("Trực quan"), "no edit toggle while locked");
     app.press("text:Mở khoá")?;
     app.wait_for_gone("label:Trang đang khoá, chỉ đọc", LONG)?;
-    app.wait_until("unlocked on disk", LONG, |_| {
+    app.wait_on_disk("unlocked on disk", LONG, || {
         fs::read_to_string(vault.join("Khoá.md")).is_ok_and(|t| t == "# Khoá\nnội dung\n")
     })?;
     Ok(())
@@ -1139,7 +1171,7 @@ fn the_title_column_can_be_pinned() -> Result<(), String> {
     // Saved with the view; the shift itself (a transform) is checked on screenshots,
     // as layout bounds here leave transforms out.
     let views = vault.join(".notes/views");
-    app.wait_until("pin saved", LONG, move |_| {
+    app.wait_on_disk("pin saved", LONG, move || {
         fs::read_dir(&views)
             .unwrap()
             .flatten()
@@ -1183,7 +1215,7 @@ fn a_section_splits_off_and_a_note_merges_back() -> Result<(), String> {
     app.press("text:Gộp")?;
     file_has(&mut app, vault.join("Gốc.md"), "phần riêng")?;
     file_has(&mut app, vault.join("Trỏ.md"), "Xem [[Gốc]].")?;
-    app.wait_until("merged note trashed", LONG, |_| {
+    app.wait_on_disk("merged note trashed", LONG, || {
         !vault.join("Chi tiết.md").exists()
     })?;
     Ok(())
@@ -1238,7 +1270,7 @@ fn a_block_moves_up_in_one_step() -> Result<(), String> {
         palette(&mut app, "chuyen khoi len", "Chuyển khối lên")?;
         let f = file.clone();
         if app
-            .wait_until("khối chuyển lên", LONG, move |_| {
+            .wait_on_disk("khối chuyển lên", LONG, move || {
                 fs::read_to_string(&f).is_ok_and(|t| t.contains("hai\n\nmột"))
             })
             .is_ok()
@@ -1338,7 +1370,7 @@ fn a_subpage_nests_under_its_note_which_can_be_home() -> Result<(), String> {
     app.wait_for_within("text:📘 Gốc", LONG)?;
     open_note(&mut app, "📘 Gốc")?;
     palette(&mut app, "trang con", "Tạo trang con")?;
-    app.wait_until("trang con trong thư mục Gốc/", LONG, |_| {
+    app.wait_on_disk("trang con trong thư mục Gốc/", LONG, || {
         fs::read_dir(vault.join("Gốc")).is_ok_and(|mut d| d.next().is_some())
     })?;
     // The subpage is listed (the tree's unit test checks where it nests).
@@ -1365,7 +1397,7 @@ fn a_block_and_a_folder_can_be_bookmarked() -> Result<(), String> {
         palette(&mut app, "danh dau khoi", "Đánh dấu khối ở con trỏ")?;
         let f = file.clone();
         if app
-            .wait_until("id added", LONG, move |_| {
+            .wait_on_disk("id added", LONG, move || {
                 fs::read_to_string(&f).is_ok_and(|t| t.contains("đoạn được đánh dấu ^"))
             })
             .is_ok()
@@ -1537,7 +1569,7 @@ fn a_note_only_looked_at_gives_its_tab_to_the_next() -> Result<(), String> {
     app.wait_for_within("label:Sao lưu và phục hồi (mở tạm)", LONG)?;
     app.wait_until("2 tabs", LONG, |s| s.count("label:Đóng tab") == Ok(2))?;
     // Which one is temporary outlives the run.
-    app.wait_until("session kept", LONG, |_| {
+    app.wait_on_disk("session kept", LONG, || {
         storage
             .entries()
             .iter()
@@ -1571,7 +1603,7 @@ fn a_notes_row_has_the_more_menu() -> Result<(), String> {
     // Deleting does not leave the open one.
     app.right_click("text:Sao lưu và phục hồi")?;
     app.press("text:Chuyển vào thùng rác")?;
-    app.wait_until("trashed", LONG, |_| {
+    app.wait_on_disk("trashed", LONG, || {
         !vault.join("Projects/Sao lưu và phục hồi.md").exists()
     })?;
     app.wait_for("text:Projects / Kế hoạch Corvi")?;
