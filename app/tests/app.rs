@@ -888,8 +888,8 @@ fn a_table_from_the_slash_menu_grows_and_aligns() -> Result<(), String> {
     app.wait_for_within("role:menuitem[Căn giữa]", LONG)?;
     app.press("text:Căn giữa")?;
     palette(&mut app, "menu hàng", "Menu hàng của bảng")?;
-    app.wait_for_within("role:menuitem[Màu]", LONG)?;
-    app.press("text:Màu")?;
+    app.wait_for_within("role:menuitem[Màu nền]", LONG)?;
+    app.press("text:Màu nền")?;
     app.wait_for_within("label:Đỏ: nền", LONG)?;
     app.press("label:Đỏ: nền")?;
     let file = vault.join("Bảng.md");

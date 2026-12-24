@@ -328,14 +328,10 @@ impl Controls {
                 )
                 .into_element()
             }))
-            .child(
-                submenu()
-                    .trigger(sub_row(ui::Icon::Paint, tr("Màu")))
-                    .child(colors(&self.session)),
-            )
+            .child(colors(&self.session))
             .children(column.then(|| {
                 submenu()
-                    .trigger(sub_row(ui::Icon::AlignLeft, tr("Căn lề")))
+                    .trigger(sub_row(sub_icon(ui::Icon::AlignLeft), tr("Căn lề")))
                     .child(aligns(&self.session))
                     .into_element()
             }))
@@ -406,6 +402,13 @@ impl Controls {
                         }
                     })
                 };
+                // Built again as the selection's colors change: a drag starts
+                // the toolbar at its first cell.
+                let (of, painted) = (stored(s.clone()), s.clone());
+                let paints = computed(move || {
+                    rev.get();
+                    of.with(|s| vec![[INK, TINT].map(|key| tables::paint_of(s, key))])
+                });
                 let plain = s.clone();
                 ui::popup_surface()
                     .flex_row()
@@ -418,7 +421,7 @@ impl Controls {
                     .child(
                         popup(menu())
                             .trigger(ui::icon_btn(ui::Icon::Paint, tr("Màu ô"), || {}))
-                            .child(colors(s)),
+                            .child(each(paints, |p| p.clone(), move |_, _| colors(&painted))),
                     )
                     .child(mark(ui::Icon::Bold, tr("Đậm"), "bold"))
                     .child(mark(ui::Icon::Italic, tr("Nghiêng"), "italic"))
@@ -459,7 +462,7 @@ fn pick<T>(column: bool, row: T, col: T) -> T {
 }
 
 /// The row that opens a submenu, as `icon_item` looks.
-fn sub_row(glyph: ui::Icon, label: &'static str) -> impl IntoElement {
+fn sub_row(lead: impl IntoElement, label: &'static str) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -470,17 +473,15 @@ fn sub_row(glyph: ui::Icon, label: &'static str) -> impl IntoElement {
         .rounded_md()
         .hover(|s| s.bg(move || theme().accent))
         .focus(|s| s.bg(move || theme().accent))
-        .child(
-            ui::icon(glyph)
-                .size(px(16.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(lead)
         .child(text(label).text_sm().flex_1())
-        .child(
-            ui::icon(ui::Icon::Chevron)
-                .size(px(16.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(sub_icon(ui::Icon::Chevron))
+}
+
+fn sub_icon(glyph: ui::Icon) -> impl IntoElement {
+    ui::icon(glyph)
+        .size(px(16.0))
+        .text_color(move || theme().muted_foreground)
 }
 
 fn aligns(s: &EditorSession) -> impl IntoElement {
@@ -495,15 +496,18 @@ fn aligns(s: &EditorSession) -> impl IntoElement {
         .child(item(ui::Icon::Clear, tr("Bỏ căn lề"), None))
 }
 
-/// The text and background colors of the selected cells.
-fn colors(s: &EditorSession) -> impl IntoElement {
-    let list = |key: &'static str, default: &'static str| {
-        let now = tables::paint_of(s, key);
+/// The text and background colors of the selected cells: a submenu each, as
+/// both lists in one are taller than a small window.
+fn colors(s: &EditorSession) -> impl IntoElement + use<> {
+    let list = |key: &'static str, title: &'static str| {
+        let now = tables::paint_of(s, key).unwrap_or_default();
+        let all = || std::iter::once(("", "Mặc định")).chain(COLORS);
+        let lead = all().find(|(id, _)| *id == now).map_or("", |(id, _)| id);
         let s = s.clone();
-        std::iter::once(("", default))
-            .chain(COLORS)
-            .map(move |(id, name)| {
-                let (s, on) = (s.clone(), now.as_deref().unwrap_or("") == id);
+        submenu()
+            .trigger(sub_row(swatch(key, lead).size(px(16.0)), title))
+            .child(view().children(all().map(move |(id, name)| {
+                let (s, on) = (s.clone(), now == id);
                 let kind = if key == INK { tr("chữ") } else { tr("nền") };
                 menu_item()
                     .on_select(move || tables::paint(&s, key, (!id.is_empty()).then_some(id)))
@@ -522,14 +526,11 @@ fn colors(s: &EditorSession) -> impl IntoElement {
                     .child(text(tr(name)).text_sm().flex_1())
                     .children(on.then(|| ui::icon(ui::Icon::Tick).size(px(16.0)).into_element()))
                     .into_element()
-            })
+            })))
     };
     view()
-        .child(ui::section(tr("Màu chữ")).pt_1p5())
-        .children(list(INK, "Mặc định"))
-        .child(menu_rule())
-        .child(ui::section(tr("Màu nền")).pt_1p5())
-        .children(list(TINT, "Mặc định"))
+        .child(list(INK, tr("Màu chữ")))
+        .child(list(TINT, tr("Màu nền")))
 }
 
 fn swatch(key: &'static str, id: &'static str) -> View {
@@ -621,6 +622,10 @@ fn read_table(source: &str) -> impl IntoElement {
     );
     let mut classes = rich_classes();
     classes.content = None;
+    // No bar to add a row here, so no room for one.
+    if let Some(nodes) = &mut classes.nodes {
+        nodes.remove("table");
+    }
     rich_editor()
         .editor(session)
         .editable(false)

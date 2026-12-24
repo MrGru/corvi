@@ -111,7 +111,7 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | block chosen / Escape | menu removed; the block's new look is the feedback | instant |
 | Note pane | caret in a table, or its right / bottom edge hovered → `ui::add_bar` | bar fades in and out; `accent` wash on hover | `INSTANT` |
 | Note pane | caret or selection moves between table cells → `primary` frame | the frame moves at once: it follows the caret | instant |
-| Note pane | table grip pressed → the row's or column's menu | grip turns `primary`; menu grows from it (`popup`), Color and Align open as submenus | the menu's own |
+| Note pane | table grip pressed → the row's or column's menu | grip turns `primary`; menu grows from it (`popup`), colors and Align open as submenus | the menu's own |
 | Note pane | text or cells selected in a table → toolbar over them | enters with `popup_enter`, leaves instantly | `FAST` |
 | Note pane | pointer over a code block → its language (menu to change it) and copy at the corner | opacity 0 → 1 with `group_hover`; also shown by keyboard focus, while the menu is open, and always on touch | `INSTANT` |
 | Note pane | callout `> [!kind]`, `==highlight==`, footnote `[^1]` | styled by node / mark classes as typed; footnote press scrolls to its note and back | instant (scroll is the feedback) |
