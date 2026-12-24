@@ -1175,6 +1175,9 @@ pub(crate) fn rich_classes() -> RichEditorClasses {
             "blockquote[callout=danger]",
             "border-destructive bg-destructive/10 text-foreground rounded-r-md py-2 pr-4",
         ),
+        // A table column's `:---:` and `---:`, on its cells' paragraphs.
+        ("paragraph[textAlign=center]", "text-center"),
+        ("paragraph[textAlign=right]", "text-right"),
         (
             "codeBlock",
             "bg-muted rounded-lg px-4 py-3 font-mono text-sm",
