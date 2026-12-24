@@ -404,41 +404,49 @@ fn line_numbers(
     // The lines, and the document and folds they are of.
     let lines = stored((None, Vec::<rich::Line>::new()));
     let near = stored(0_usize);
-    let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+    let left = std::rc::Rc::new(std::cell::Cell::new(0_u8));
+    let layer = element_ref();
     let owner = Owner::current();
     effect(move || {
         edits.get();
         ask.get();
         view_at.get();
         room.get();
-        if pending.replace(true) {
+        // A block scrolled into view is laid out in one commit and tells
+        // where its text is in a later one. Often the note's height stays
+        // the same, so nothing asks again: look until those have passed.
+        if left.replace(3) > 0 {
             return;
         }
-        let (s, pending) = (s.clone(), pending.clone());
-        // Once a frame, after what moved is laid out.
+        let (s, left) = (s.clone(), left.clone());
         owner.run(|| {
             spawn(async move {
-                next_frame().await;
-                pending.set(false);
-                let now = Some((s.state().doc().clone(), rich::folds(&s)));
-                if lines.with(|l| l.0 != now) {
-                    let all = rich::lines(&s.state());
-                    let last = all.last().map_or(1, |l| l.number);
-                    lines.replace((now, all));
-                    digits.set(last.ilog10() as usize + 1);
-                }
-                let (top, height) = view_at.get_untracked();
-                let mut at = near.get();
-                let next =
-                    lines.with(|l| marks(&s, &l.1, top - height, top + height * 2.0, &mut at));
-                near.replace(at);
-                if shown.with_untracked(|was| *was != next) {
-                    shown.set(next);
+                while left.get() > 0 {
+                    // Once a frame, and after a commit's layout however late.
+                    next_frame().await;
+                    layer.measure().await;
+                    left.set(left.get() - 1);
+                    let now = Some((s.state().doc().clone(), rich::folds(&s)));
+                    if lines.with(|l| l.0 != now) {
+                        let all = rich::lines(&s.state());
+                        let last = all.last().map_or(1, |l| l.number);
+                        lines.replace((now, all));
+                        digits.set(last.ilog10() as usize + 1);
+                    }
+                    let (top, height) = view_at.get_untracked();
+                    let mut at = near.get();
+                    let next =
+                        lines.with(|l| marks(&s, &l.1, top - height, top + height * 2.0, &mut at));
+                    near.replace(at);
+                    if shown.with_untracked(|was| *was != next) {
+                        shown.set(next);
+                    }
                 }
             })
         });
     });
     view()
+        .element_ref(&layer)
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::None)

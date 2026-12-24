@@ -1761,6 +1761,8 @@ fn a_long_note_keeps_its_line_numbers_while_it_scrolls() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Dài")?;
     numbered(&mut app, 1, "/^đoạn 1\\./")?;
+    // What opening the note still had to say does not renumber it later.
+    app.idle(Duration::from_millis(100))?;
     for by in [6000.0, 9000.0, -7000.0] {
         app.wheel(
             "id:note-editor",
