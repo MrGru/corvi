@@ -1061,14 +1061,13 @@ pub fn side_pane() -> View {
         let p = store.side.get().unwrap_or_default();
         store.title_of(&p).unwrap_or(p)
     };
-    let bar = view()
+    let row = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .gap_1()
-        .h(px(40.0))
-        .px_3()
-        .border_b_1()
-        .border_color(move || theme().border)
+        .px_1()
         .role(AccessibilityRole::Toolbar)
         .label(tr("Pane bên"))
         .child(ui::row_label(move || SharedString::from(title())).flex_1())
@@ -1097,7 +1096,12 @@ pub fn side_pane() -> View {
         .min_w(px(0.0))
         .bg(move || theme().background)
         .test_id("side-pane")
-        .child(bar)
+        .child(
+            ui::top_bar(row)
+                .h(px(ui::TOP_BAR))
+                .border_b_1()
+                .border_color(move || theme().border),
+        )
         .child(note_view(store.side))
 }
 
@@ -2331,30 +2335,34 @@ fn prop_row(
 pub fn inspector() -> View {
     let store = store();
     let i = store.inspector;
-    view().bg(move || theme().background).child(
+    // Above the scroll, not in it: the system's window buttons may be over
+    // this corner, and nothing may scroll under them.
+    let head = ui::top_bar(
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .pl_3()
+            .child(
+                text(tr("Chi tiết"))
+                    .flex_1()
+                    .number_of_lines(1)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .role(AccessibilityRole::Header),
+            )
+            .child(ui::icon_btn(
+                ui::Icon::Close,
+                tr("Ẩn bảng chi tiết"),
+                move || store.inspector_open.set(false),
+            )),
+    );
+    view().bg(move || theme().background).child(head).child(
         scroll().flex_1().child(
             view()
                 .px_3()
                 .pb_6()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .h_12()
-                        .px_2()
-                        .child(
-                            text(tr("Chi tiết"))
-                                .flex_1()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .role(AccessibilityRole::Header),
-                        )
-                        .child(ui::icon_btn(
-                            ui::Icon::Close,
-                            tr("Ẩn bảng chi tiết"),
-                            move || store.inspector_open.set(false),
-                        )),
-                )
                 .child(ui::section(tr("THUỘC TÍNH")).pt_2())
                 .child(properties())
                 .child(ui::section("MỤC LỤC"))

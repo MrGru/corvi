@@ -1420,3 +1420,38 @@ fn a_notes_row_has_the_more_menu() -> Result<(), String> {
     assert!(vault.join("Projects/Kế hoạch Corvi.md").exists());
     Ok(())
 }
+
+/// Windows draws its buttons over the window's top right corner: whichever
+/// pane is there keeps its own buttons left of them.
+#[test]
+fn panes_keep_clear_of_the_window_buttons() -> Result<(), String> {
+    let vault = note_vault("Bên", "# Bên\n\nnội dung pane bên\n");
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Bên")?;
+    // As Windows reports them, to the window: the first node on screen.
+    let window = app.screen().layout_nodes()[0].id;
+    app.engine().control().dispatch_event(
+        window,
+        nsh_core::EventKind::Window,
+        nsh_core::EventPayload::Window(Box::new(nsh_core::desktop::WindowEvent::TitleBar(
+            nsh_core::Edges {
+                top: Points(40.0),
+                right: Points(138.0),
+                ..Default::default()
+            },
+        ))),
+    );
+    let clear = |app: &mut Headless, button: &str| {
+        app.wait_until("left of the window's buttons", LONG, |s| {
+            s.layout(button).ok().flatten().is_some_and(|l| {
+                let right = l.bounds.origin.x.0 + l.bounds.size.width.0;
+                l.bounds.origin.y.0 < 40.0 && right <= 1280.0 - 138.0
+            })
+        })
+    };
+    palette(&mut app, "chia doi", "Chia đôi: giữ note này ở pane bên")?;
+    clear(&mut app, "label:Đóng pane bên")?;
+    app.press("label:Đóng pane bên")?;
+    details(&mut app)?;
+    clear(&mut app, "label:Ẩn bảng chi tiết")
+}

@@ -11,7 +11,7 @@ soft lavender-on-night in dark mode.
 
 | Family | Layout | Input |
 |---|---|---|
-| Desktop (macOS reference, Windows, Linux) | Sidebar 240 pt · tab bar over the note · details 272 pt (closed until asked for, ≥ 980 pt wide). The tab bar and the sidebar head are the title bar (`ui::top_bar`, 40 pt) | Pointer, full keyboard, menu bar with the same commands |
+| Desktop (macOS reference, Windows, Linux) | Sidebar 240 pt · tab bar over the note · details 272 pt (closed until asked for, ≥ 980 pt wide). The tab bar and the heads of the sidebar, the side pane and the details are the title bar (`ui::top_bar`, 40 pt) | Pointer, full keyboard, menu bar with the same commands |
 | Mobile (iOS, Android), compact width < 600 pt | One page at a time: list → note, “‹ Danh sách” back, palette button | Touch, 44 pt rows; double tap follows a `[[link]]` |
 
 ## Tokens
