@@ -150,8 +150,9 @@ impl Store {
     }
 
     /// A new note for a view: in its folder, from its template, with the
-    /// values its `is` filters ask for, so it shows in the view at once.
-    pub fn new_record(&self, def: ViewDef, title: String) {
+    /// values the view asks for, so it shows in the view at once. `open`
+    /// goes on to write in it.
+    pub fn new_record(&self, def: ViewDef, title: String, open: bool) {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
@@ -174,7 +175,7 @@ impl Store {
                     .vault
                     .create_note(&folder, &title, body)
                     .map_err(|e| e.to_string())?;
-                for (k, v) in def.new_record_props() {
+                for (k, v) in def.new_record_props(&today) {
                     let value = md::parse_input("null", &v).unwrap_or(md::Value::Text(v));
                     let rev = e.vault.read(&rel).map_err(|e| e.to_string())?.rev;
                     e.vault
@@ -187,7 +188,9 @@ impl Store {
             match r {
                 Ok(rel) => {
                     this.reindex().await;
-                    this.open_kept(rel);
+                    if open {
+                        this.open_kept(rel);
+                    }
                 }
                 Err(e) => this.say(tf!("Không tạo được note: {e}", e = e), true),
             }

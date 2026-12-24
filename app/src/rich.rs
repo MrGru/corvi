@@ -28,7 +28,7 @@ use nsh_base::rich_editor::{
 };
 use serde_json::json;
 
-use corvi_core::md;
+use corvi_core::{md, views::Layout};
 
 use crate::tables;
 
@@ -172,13 +172,16 @@ pub enum Block {
     Callout,
     Code,
     Table,
+    /// The note's subpages as a table, a board or a calendar
+    /// (`Store::embed_view`).
+    View(Layout),
     Divider,
     Footnote,
 }
 
 /// The `/` menu: each block, its label, the words it is found by (accents
 /// and case aside, `text::fold`) and what it makes.
-pub const BLOCKS: [(Block, &str, &str, &str); 13] = [
+pub const BLOCKS: [(Block, &str, &str, &str); 16] = [
     (
         Block::Text,
         "Văn bản",
@@ -234,6 +237,24 @@ pub const BLOCKS: [(Block, &str, &str, &str); 13] = [
         "Bảng",
         "table",
         "Bảng 3 × 3, thêm hàng và cột sau",
+    ),
+    (
+        Block::View(Layout::Kanban),
+        "Kanban",
+        "board project du an trang thai",
+        "Trang con xếp cột theo trạng thái",
+    ),
+    (
+        Block::View(Layout::Calendar),
+        "Lịch",
+        "calendar project du an ngay",
+        "Trang con xếp theo ngày hạn",
+    ),
+    (
+        Block::View(Layout::Table),
+        "Bảng dữ liệu",
+        "database project du an",
+        "Trang con và thuộc tính của chúng",
     ),
     (
         Block::Divider,
@@ -319,9 +340,14 @@ pub fn apply_link(session: &EditorSession, target: &str, label: &str) {
     session.run(&replace_suggestion(WIKI, content));
 }
 
+/// Takes the `/query` out of the text.
+pub fn clear_slash(session: &EditorSession) {
+    session.run(&replace_suggestion(SLASH, Fragment::empty()));
+}
+
 /// Replaces the `/query` with `block`, the caret inside it.
 pub fn apply_block(session: &EditorSession, block: Block) {
-    session.run(&replace_suggestion(SLASH, Fragment::empty()));
+    clear_slash(session);
     let ty = |n: &str| schema().node_type(n).expect("the kit has it");
     let run = |c: BoxCommand| session.run(&c);
     match block {
@@ -363,6 +389,8 @@ pub fn apply_block(session: &EditorSession, block: Block) {
             }
             true
         }
+        // Its view is saved first, off the UI thread: the menu asks the store.
+        Block::View(_) => return,
         Block::Divider => {
             insert(session, "---\n");
             true

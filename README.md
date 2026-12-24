@@ -30,7 +30,7 @@ The app's interface is in Vietnamese and English.
 - Visual editor over plain Markdown files, with a switch to the Markdown source
 - `[[Links]]`, backlinks, tags, tasks and properties
 - Full-text search that ignores Vietnamese diacritics
-- Saved views of your notes: table, list, Kanban, calendar and gallery
+- Saved views of your notes: table, list, Kanban, calendar and gallery; type `/` to put a board, a calendar or a database in a note
 - Atomic writes, version history, trash, drafts and verified backups
 - Updates itself: a button appears when a new version is out
 - Import from CSV, HTML, Markdown, PDF and Notion exports; export to HTML and CSV

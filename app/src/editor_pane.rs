@@ -753,6 +753,7 @@ fn block_icon(b: rich::Block) -> ui::Icon {
         Block::Callout => ui::Icon::Callout,
         Block::Code => ui::Icon::Code,
         Block::Table => ui::Icon::Table,
+        Block::View(l) => crate::views_ui::layout_icon(l),
         Block::Divider => ui::Icon::Divider,
         Block::Footnote => ui::Icon::Footnote,
     }
@@ -818,7 +819,10 @@ fn slash_menu(
     effect(move || {
         if let Some(b) = chosen.get() {
             chosen.set(None);
-            rich::apply_block(&run, b);
+            match b {
+                rich::Block::View(layout) => store().embed_view(&run, layout),
+                b => rich::apply_block(&run, b),
+            }
         }
     });
     // With nothing to pick, Enter and the arrows go back to the text.
@@ -1061,9 +1065,9 @@ fn unquote_embed(expanded: &str) -> String {
 }
 
 /// Paragraphs as the editor draws them; one that holds only
-/// `![[view:Name]]` or `![[query:…]]` also shows the view's rows or the
-/// query's notes under it, read again whenever the index changes, so they
-/// follow edits made anywhere.
+/// `![[view:Name]]` or `![[query:…]]` also shows the view itself, to work
+/// in, or the query's notes under it, read again whenever the index
+/// changes, so they follow edits made anywhere.
 struct EmbedParagraph;
 
 impl nsh_base::rich_editor::view::NodeView for EmbedParagraph {
@@ -1075,7 +1079,11 @@ impl nsh_base::rich_editor::view::NodeView for EmbedParagraph {
         let content = cx.take_content();
         let node = cx.node();
         // Kept across edits (`update`): the embed follows the node.
-        let target = computed(move || rich::embedded(&node.get()));
+        let embed = computed(move || rich::embedded(&node.get()));
+        let name = computed(move || {
+            embed.with(|t| Some(t.as_ref()?.strip_prefix("view:")?.trim().to_owned()))
+        });
+        let target = computed(move || embed.get().filter(|t| t.starts_with("query:")));
         let store = store();
         let source = signal(None::<String>);
         effect(move || {
@@ -1113,6 +1121,10 @@ impl nsh_base::rich_editor::view::NodeView for EmbedParagraph {
                         .test_id("embed-live")
                 },
             ))
+            .child(dynamic(move || match name.get() {
+                Some(n) => crate::views_ui::embedded_view(n).into_element(),
+                None => view().into_element(),
+            }))
             .into_element()
     }
 

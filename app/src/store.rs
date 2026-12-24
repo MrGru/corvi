@@ -2713,6 +2713,13 @@ impl Store {
     /// Opens `[[target]]`; `target#heading` and `target#^block` go on to
     /// that place, `#heading` alone stays in the open note.
     pub fn follow(&self, target: String) {
+        if let Some(file) = target
+            .strip_prefix("view:")
+            .and_then(|n| untracked(|| self.view_named(n)))
+        {
+            self.show_page(Main::View(file));
+            return;
+        }
         let (target, anchor) = match target.split_once('#') {
             Some((t, a)) => (t.to_owned(), Some(a.to_owned()).filter(|a| !a.is_empty())),
             None => (target, None),
@@ -2966,7 +2973,11 @@ impl Store {
         })
         .await;
         match r {
-            Ok(_) => true,
+            Ok(_) => {
+                // The other views on screen show the note too.
+                self.index_rev.update(|r| *r += 1);
+                true
+            }
             Err(e) => {
                 self.say(
                     tf!("Không sửa được “{path}”: {e}", path = path, e = e),
@@ -2991,6 +3002,52 @@ impl Store {
             self.edited(&new);
             self.flush().await;
         }
+    }
+
+    /// The file of the view called `name`, as `![[view:name]]` finds it.
+    pub fn view_named(&self, name: &str) -> Option<String> {
+        let want = corvi_core::text::fold(name.trim());
+        self.views.with(|v| {
+            v.iter()
+                .find(|(_, d)| {
+                    d.as_ref()
+                        .is_ok_and(|d| corvi_core::text::fold(&d.name) == want)
+                })
+                .map(|(f, _)| f.clone())
+        })
+    }
+
+    /// Puts a table, a board or a calendar of the open note's subpages (the
+    /// folder of its name) where the `/query` was typed, as
+    /// `![[view:Name]]`; its view is made the first time.
+    pub fn embed_view(
+        &self,
+        session: &nsh_base::rich_editor::view::EditorSession,
+        layout: views::Layout,
+    ) {
+        crate::rich::clear_slash(session);
+        let (this, session) = (*self, session.clone());
+        self.spawn(async move {
+            let (Some(engine), Some(path)) = (this.engine(), this.open_path()) else {
+                return;
+            };
+            let folder = path.strip_suffix(".md").unwrap_or(&path).to_owned();
+            let title = this
+                .title_of(&path)
+                .unwrap_or_else(|| stem_of(&path).to_owned());
+            let label = crate::views_ui::layout_name(layout);
+            match with_engine(engine, move |e| {
+                views::ensure(&e.vault, &folder, &title, layout, label)
+            })
+            .await
+            {
+                Ok(name) => {
+                    this.refresh_lists().await;
+                    crate::rich::insert(&session, &format!("![[view:{name}]]\n"));
+                }
+                Err(e) => this.say(tf!("Không lưu được view: {e}", e = e), true),
+            }
+        });
     }
 
     pub fn save_view(&self, file: String, def: ViewDef) {

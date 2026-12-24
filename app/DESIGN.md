@@ -134,7 +134,8 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | `cover:` band | `image` `fade_duration(150)` as the picture arrives | 150 ms fade |
 | Desktop | vault / note in a new window | native window open | platform |
 | Note pane | `[[` typed → note menu by the caret; ↑↓ move the choice; Enter/Tab links | as the `/` menu (`popup_enter`, row `transition_colors`) | `FAST` / `INSTANT` |
-| Note pane | `![[query:…]]` / `![[view:…]]` line → results box under it, refreshed when the index changes | box inserted; contents swap in place | instant |
+| Note pane | `![[query:…]]` line → results box under it, refreshed when the index changes | box inserted; contents swap in place | instant |
+| Note pane | `![[view:…]]` line (`/kanban`, `/calendar`, `/database`) → the view itself under it, over the note's subpages: cards drag, “+ Note mới” adds one and stays in the note | box inserted; the rest as Kanban / Calendar / Table | instant; as those rows |
 | Sidebar | block (¶) / folder (▤) bookmark added | keyed row inserted; a folder bookmark opens the tree to it | instant |
 
 Verified in the running app: the M5/M6 rows above were checked on macOS screenshots in

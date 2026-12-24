@@ -80,6 +80,151 @@ pub(crate) fn layout_icon(l: Layout) -> ui::Icon {
     }
 }
 
+/// What a layout is called, in the language in use.
+pub(crate) fn layout_name(l: Layout) -> &'static str {
+    LAYOUTS
+        .iter()
+        .find(|(x, _)| *x == l)
+        .map_or("", |(_, label)| tr(label))
+}
+
+/// The view called `name` inside a note: its rows, to work in as on its own
+/// page, a new note for it and the way to that page (filters and columns are
+/// there).
+pub(crate) fn embedded_view(name: String) -> impl IntoElement {
+    let store = store();
+    let name = stored(name);
+    let file = computed(move || name.with(|n| store.view_named(n)));
+    let def = computed(move || {
+        let f = file.get()?;
+        store.views.with(|v| {
+            v.iter()
+                .find(|(n, _)| *n == f)
+                .and_then(|(_, d)| d.as_ref().ok().cloned())
+        })
+    });
+    let records = signal(Vec::<Record>::new());
+    effect(move || {
+        store.index_rev.get();
+        let Some(d) = def.get() else { return };
+        spawn(async move {
+            let r = store.records(d).await;
+            records.set(r);
+        });
+    });
+    let naming = signal(false);
+    let title = signal(String::new());
+    let create = move || {
+        let t = title.get_untracked().trim().to_owned();
+        let Some(d) = def.get_untracked().filter(|_| !t.is_empty()) else {
+            return;
+        };
+        naming.set(false);
+        title.set(String::new());
+        store.new_record(d, t, false);
+    };
+    let bar = move || {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(move || theme().border)
+            .child(ui::muted(move || {
+                SharedString::from(tf!("{a} ghi chú", a = records.with(Vec::len)))
+            }))
+            .child(view().flex_1())
+            .child(ui::btn(
+                tr("Mở view"),
+                Variant::Ghost,
+                Size::Sm,
+                move || {
+                    if let Some(f) = file.get_untracked() {
+                        store.show_page(crate::store::Main::View(f));
+                    }
+                },
+            ))
+            .child(
+                ui::btn_icon(
+                    ui::Icon::Plus,
+                    tr("Note mới"),
+                    Variant::Outline,
+                    Size::Sm,
+                    move || naming.update(|n| *n = !*n),
+                )
+                .disabled(move || store.read_only.get()),
+            )
+    };
+    view()
+        .w_full()
+        .overflow_hidden()
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .test_id("embed-view")
+        // The editor around it takes every drag to select text: the ones that
+        // start in here are the view's, and its cards still pan.
+        .claim_touches(TouchClaim::on_start().block_native(false))
+        .keep_touches(true)
+        .child(when(move || def.with(Option::is_some), bar))
+        .child(when(
+            move || naming.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .child(
+                        ui::field(tr("Tên note mới"), title)
+                            .test_id("embed-new-title")
+                            .auto_focus(true)
+                            .flex_1()
+                            .on_submit(move |_: &str| create()),
+                    )
+                    .child(ui::btn(tr("Tạo"), Variant::Primary, Size::Sm, create))
+            },
+        ))
+        .child(dynamic(move || {
+            let (Some(f), Some(d)) = (file.get(), def.get()) else {
+                return ui::muted(move || {
+                    // Nothing to say before the vault's views are read.
+                    SharedString::from(if store.index_rev.get() == 0 {
+                        String::new()
+                    } else {
+                        tf!("Không thấy view “{a}” trong kho.", a = name.get())
+                    })
+                })
+                .p_3()
+                .into_element();
+            };
+            // In a note there is no page to fill: what scrolls inside gets a
+            // height of its own, a board is as tall as its cards.
+            let rows = move |most: f32| {
+                view().h(move || px((records.with(Vec::len) as f32 * 44.0 + 96.0).min(most)))
+            };
+            match d.layout {
+                Layout::Table => rows(440.0).child(table(f, d, records)).into_element(),
+                Layout::List | Layout::Gallery => {
+                    view().h(px(320.0)).child(cards(d, records)).into_element()
+                }
+                Layout::Kanban => kanban(f, d, records).into_element(),
+                Layout::Calendar => view()
+                    .pt_2()
+                    .h(px(match d.span {
+                        Span::Month => 660.0,
+                        Span::Week => 450.0,
+                        Span::Day => 490.0,
+                    }))
+                    .child(calendar(f, d, records))
+                    .into_element(),
+            }
+        }))
+}
+
 pub fn view_page(file: String) -> impl IntoElement {
     let store = store();
     let def = {
@@ -297,7 +442,7 @@ fn toolbar(
         }
         naming.set(false);
         new_title.set(String::new());
-        store.new_record(def.get_untracked(), t);
+        store.new_record(def.get_untracked(), t, true);
     };
     let layout = move || def.with(|d| d.layout);
     let chip = |label: Box<dyn Fn() -> String>,
@@ -556,7 +701,10 @@ fn toolbar(
                             .on_submit(move |_: &str| create()),
                     )
                     .child(ui::muted(move || {
-                        let props = def.with(|d| d.new_record_props());
+                        let props = {
+                            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                            def.with(|d| d.new_record_props(&today))
+                        };
                         SharedString::from(if props.is_empty() {
                             tr("Tạo trong thư mục của view.").to_owned()
                         } else {
@@ -1301,10 +1449,9 @@ fn kanban(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl Into
     let names =
         computed(move || groups.with(|g| g.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()));
     let dragging = signal(None::<String>);
-    scroll()
-        .horizontal()
-        .flex_1()
-        .child(view().flex_row().gap_3().p_4().items_start().child(each(
+    // Fills its page; in a note, which gives it no height, as tall as its cards.
+    scroll().horizontal().flex_grow(1.0).flex_shrink(1.0).child(
+        view().flex_row().gap_3().p_4().items_start().child(each(
             move || names.get(),
             |n| n.clone(),
             move |name, _| {
@@ -1562,7 +1709,8 @@ fn kanban(file: String, def: ViewDef, records: Signal<Vec<Record>>) -> impl Into
                         },
                     ))
             },
-        )))
+        )),
+    )
 }
 
 /// A month, week or day by `date_field` (default `due`). A card moves to

@@ -866,6 +866,61 @@ fn a_code_blocks_language_is_shown_and_chosen() -> Result<(), String> {
     app.wait_for_within("text:Đã chép mã.", LONG)
 }
 
+/// `/kanban` puts a board of the note's subpages in the note: cards are made
+/// and moved there, and the file keeps one `![[view:…]]` line.
+#[test]
+fn the_slash_menu_puts_a_board_and_a_calendar_in_a_note() -> Result<(), String> {
+    let vault = note_vault("Nhà mới", "Mở đầu\n\n");
+    let note = vault.join("Nhà mới.md");
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Nhà mới")?;
+    app.press_key("Meta+ArrowDown")?;
+    app.press_key("Enter")?;
+    app.type_text("id:note-editor", "/kanban")?;
+    app.wait_for_within("role:menuitem[Kanban]", LONG)?;
+    app.press_key("Enter")?;
+    file_has(&mut app, note.clone(), "![[view:Nhà mới · Kanban]]")?;
+    assert!(!fs::read_to_string(&note).unwrap().contains("/kanban"));
+    app.wait_for_within("id:embed-view >> text:Cần làm", LONG)?;
+    // A card made here lands in the first column, and the note stays open.
+    app.press("id:embed-view >> text:Note mới")?;
+    app.wait_for_within("id:embed-new-title", LONG)?;
+    app.type_text("id:embed-new-title", "Sơn tường")?;
+    app.press("id:embed-view >> text:Tạo")?;
+    let card = vault.join("Nhà mới/Sơn tường.md");
+    file_has(&mut app, card.clone(), "status: todo")?;
+    app.wait_for_within("id:embed-view >> text:Sơn tường", LONG * 3)?;
+    let (tall, card_y) = (
+        frame(&app, "id:embed-view"),
+        frame(&app, "id:embed-view >> text:Sơn tường"),
+    );
+    assert!(
+        card_y.1 + card_y.3 <= tall.1 + tall.3,
+        "the board shows its cards: {tall:?} {card_y:?}"
+    );
+    app.wait_for("id:note-editor")?;
+    app.drag(
+        "id:embed-view >> text:Sơn tường",
+        nsh_engine::Point::new(Points(272.0), Points(0.0)),
+        Default::default(),
+    )?;
+    file_has(&mut app, card, "status: doing")?;
+    // What was typed for the card never reached the note.
+    let text = fs::read_to_string(&note).unwrap();
+    assert!(text.contains("Mở đầu") && !text.contains("Sơn"), "{text}");
+    // A calendar goes in another note the same way.
+    open_note(&mut app, "Chào mừng đến Corvi")?;
+    app.wait_for_within("text:Bắt đầu", LONG)?;
+    app.type_text("id:note-editor", "/calendar")?;
+    app.wait_for_within("role:menuitem[Lịch]", LONG)?;
+    app.press_key("Enter")?;
+    app.wait_for_within("id:embed-view >> text:Hôm nay", LONG)?;
+    // The full page is one press away.
+    app.press("id:embed-view >> text:Mở view")?;
+    app.wait_for_gone("id:note-editor", LONG)?;
+    app.wait_for_within("text:Hôm nay", LONG)
+}
+
 #[test]
 fn a_table_from_the_slash_menu_grows_and_aligns() -> Result<(), String> {
     let vault = note_vault("Bảng", "x\n");

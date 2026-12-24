@@ -30,7 +30,7 @@ Giao diện của app có tiếng Việt và tiếng Anh.
 - Soạn thảo trực quan trên tệp Markdown thuần, chuyển sang Markdown nguồn bất cứ lúc nào
 - `[[Liên kết]]`, backlink, tag, việc cần làm và thuộc tính
 - Tìm toàn văn, gõ không dấu vẫn ra
-- Lưu các cách xem note: bảng, danh sách, Kanban, lịch và thư viện
+- Lưu các cách xem note: bảng, danh sách, Kanban, lịch và thư viện; gõ `/` để đặt Kanban, lịch hay bảng dữ liệu ngay trong note
 - Ghi tệp nguyên tử, lịch sử phiên bản, thùng rác, bản nháp và sao lưu có kiểm tra
 - Tự cập nhật: có bản mới là hiện nút
 - Nhập từ CSV, HTML, Markdown, PDF và bản xuất Notion; xuất ra HTML và CSV

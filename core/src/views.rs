@@ -123,10 +123,12 @@ impl ViewDef {
     }
 
     /// The properties a new record gets so it shows in this view: the
-    /// values its `is` filters ask for.
-    pub fn new_record_props(&self) -> Vec<(String, String)> {
+    /// values its `is` filters ask for, a board's first column, `today` on a
+    /// calendar.
+    pub fn new_record_props(&self, today: &str) -> Vec<(String, String)> {
         let first = self.filters.first().map_or(0, |f| f.group);
-        self.filters
+        let mut props: Vec<(String, String)> = self
+            .filters
             .iter()
             .filter(|f| {
                 f.group == first
@@ -136,7 +138,21 @@ impl ViewDef {
                     && f.key != "path"
             })
             .map(|f| (f.key.clone(), f.value.clone()))
-            .collect()
+            .collect();
+        let placed = match self.layout {
+            Layout::Kanban => self
+                .groups
+                .first()
+                .map(|g| (self.group_by.as_deref().unwrap_or("status"), g.as_str())),
+            Layout::Calendar => Some((self.date_field.as_deref().unwrap_or("due"), today)),
+            _ => None,
+        };
+        if let Some((k, v)) =
+            placed.filter(|(k, v)| !v.is_empty() && !props.iter().any(|(p, _)| p == k))
+        {
+            props.push((k.to_owned(), v.to_owned()));
+        }
+        props
     }
 }
 
@@ -276,6 +292,60 @@ pub fn save(vault: &Vault, file: &str, def: &ViewDef) -> std::io::Result<()> {
         &dir.join(format!("{file}.json")),
         serde_json::to_string_pretty(def)?.as_bytes(),
     )
+}
+
+/// The name of the plain view of `folder` in `layout` (a table, a board or a
+/// calendar), saved now when the vault has none: what a note embeds for its
+/// own subpages. A new one is called “`title` · `label`”.
+pub fn ensure(
+    vault: &Vault,
+    folder: &str,
+    title: &str,
+    layout: Layout,
+    label: &str,
+) -> std::io::Result<String> {
+    let saved = load(vault);
+    let known = || saved.iter().filter_map(|(_, d)| d.as_ref().ok());
+    if let Some(d) = known().find(|d| {
+        d.layout == layout
+            && d.folder.as_deref() == Some(folder)
+            && d.tag.is_none()
+            && d.filters.is_empty()
+    }) {
+        return Ok(d.name.clone());
+    }
+    // Embeds find a view by its name, so the name is its own and has none of
+    // the characters a `[[link]]` gives a meaning.
+    let title: String = crate::vault::sanitize_name(title)
+        .chars()
+        .take(80)
+        .collect();
+    let fold = crate::text::fold;
+    let name = (1..)
+        .map(|n| match n {
+            1 => format!("{title} · {label}"),
+            n => format!("{title} · {label} {n}"),
+        })
+        .find(|name| {
+            !known().any(|d| fold(&d.name) == fold(name))
+                && !saved
+                    .iter()
+                    .any(|(f, _)| fold(f) == fold(&format!("{name}.json")))
+        })
+        .expect("some number is free");
+    let def = ViewDef {
+        name: name.clone(),
+        folder: Some(folder.to_owned()),
+        // Reading mode shows any view as a table of these.
+        columns: vec!["status".into(), "due".into()],
+        ..starter_views()
+            .into_iter()
+            .map(|(_, d)| d)
+            .find(|d| d.layout == layout)
+            .unwrap_or_default()
+    };
+    save(vault, &name, &def)?;
+    Ok(name)
 }
 
 /// The view's rows: filtered and sorted.
@@ -628,11 +698,37 @@ mod tests {
             (180.0, DEFAULT_WIDTH, 260.0)
         );
         assert_eq!(
-            back.new_record_props(),
+            back.new_record_props("2026-12-24"),
             [("status".to_string(), "doing".to_string())]
         );
         // An old file without the new keys still reads.
         let old: ViewDef = serde_json::from_str(r#"{"version":1,"name":"a"}"#).unwrap();
         assert_eq!(old.span, Span::Month);
+    }
+
+    #[test]
+    fn a_notes_own_views_are_made_once_and_place_new_records() {
+        let dir = std::env::temp_dir().join(format!("corvi-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = Vault::open(&dir).unwrap();
+        let make = |folder: &str, layout| ensure(&v, folder, "Nhà #1 [mới]", layout, "X").unwrap();
+        let board = make("Nhà", Layout::Kanban);
+        assert_eq!(board, "Nhà 1 mới · X");
+        assert_eq!(make("Nhà", Layout::Kanban), board);
+        // Another layout or folder under a taken name gets a name of its own.
+        assert_eq!(make("Nhà", Layout::Calendar), "Nhà 1 mới · X 2");
+        assert_eq!(make("Khác/Nhà", Layout::Kanban), "Nhà 1 mới · X 3");
+        let saved = load(&v);
+        assert_eq!(saved.len(), 3);
+        let props = |name: &str| {
+            let d = saved.iter().filter_map(|(_, d)| d.as_ref().ok());
+            let d = d.into_iter().find(|d| d.name == name).unwrap();
+            d.new_record_props("2026-12-24")
+        };
+        let pair = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+        assert_eq!(props(&board), pair("status", "todo"));
+        assert_eq!(props("Nhà 1 mới · X 2"), pair("due", "2026-12-24"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
