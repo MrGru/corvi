@@ -305,7 +305,8 @@ fn inline(s: &str) -> String {
 /// A note as a standalone HTML page, styled for screen and print.
 pub fn note_to_html(src: &str, fallback_title: &str) -> String {
     let note = md::parse(src, fallback_title);
-    let (_, body) = md::split_frontmatter(src);
+    // ponytail: the page keeps a table's cells, not its colors.
+    let body = md::without_table_looks(md::split_frontmatter(src).1);
     let mut out = String::new();
     let mut list: Option<&str> = None;
     let mut para: Vec<&str> = Vec::new();

@@ -151,6 +151,8 @@ pub const ALL: &[Cmd] = &[
         Some("alt+shift+down"),
         true,
     ),
+    cmd("table-column", "Menu cột của bảng", "Ghi chú", None, true),
+    cmd("table-row", "Menu hàng của bảng", "Ghi chú", None, true),
     cmd("merge", "Gộp note khác vào đây…", "Ghi chú", None, true),
     cmd("template", "Chèn mẫu…", "Ghi chú", None, true),
     cmd("attach", "Chèn tệp đính kèm…", "Ghi chú", None, true),
@@ -354,6 +356,8 @@ pub fn run(store: Store, id: &str) {
             }
         }
         "favorite" => store.toggle_favorite(),
+        "table-column" => store.table_menu.set(Some(true)),
+        "table-row" => store.table_menu.set(Some(false)),
         "lock" => store.toggle_lock(),
         "duplicate" => {
             if let Some(p) = store.open_path() {

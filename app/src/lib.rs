@@ -14,6 +14,8 @@ mod rich;
 pub mod sample;
 mod shell;
 mod store;
+mod table_ui;
+mod tables;
 mod ui;
 mod updates;
 mod views_ui;

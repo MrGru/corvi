@@ -970,6 +970,126 @@ pub fn for_reading(src: &str) -> String {
     wiki_to_links(split_frontmatter(src).1, false)
 }
 
+/// What Markdown cannot say of a table (colors, a header column) is kept in a
+/// comment after it, which other apps ignore:
+/// `<!-- corvi:table header-col c2:bg=red r1:text=blue -->`.
+const TABLE_LOOK: &str = "<!-- corvi:table ";
+
+/// Around a table's look while it travels at the start of the table's first
+/// cell (private-use characters, so never a note's own text).
+pub const LOOK_MARKS: (char, char) = ('\u{E000}', '\u{E001}');
+
+/// A line's quote marks and indent, and the rest.
+fn quoted(line: &str) -> (&str, &str) {
+    let body = line.trim_start_matches([' ', '\t', '>']);
+    (&line[..line.len() - body.len()], body)
+}
+
+/// The look a comment line holds.
+fn table_look(line: &str) -> Option<&str> {
+    let look = quoted(line)
+        .1
+        .trim_end()
+        .strip_prefix(TABLE_LOOK)?
+        .strip_suffix("-->")?
+        .trim();
+    look.chars()
+        .all(|c| c.is_ascii_alphanumeric() || " :=-".contains(c))
+        .then_some(look)
+}
+
+/// Moves each table's look from the comment after it into its first cell
+/// (between [`LOOK_MARKS`]), so whoever reads the table has it at hand.
+pub fn fold_table_looks(src: &str) -> String {
+    if !src.contains(TABLE_LOOK) {
+        return src.to_owned();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut fence: Option<&str> = None;
+    // The first line of the table just above, and whether it has ended.
+    let mut table: Option<(usize, bool)> = None;
+    for line in src.split_inclusive('\n') {
+        let body = quoted(line).1;
+        if let Some(f) = fence {
+            if body.starts_with(f) {
+                fence = None;
+            }
+        } else if body.starts_with("```") || body.starts_with("~~~") {
+            (fence, table) = (Some(&body[..3]), None);
+        } else if let (Some(look), Some((at, _))) = (table_look(line), table) {
+            let bar = out[at].find('|').map_or(0, |i| i + 1);
+            out[at].insert_str(bar, &format!(" {}{look}{} ", LOOK_MARKS.0, LOOK_MARKS.1));
+            table = None;
+            continue;
+        } else if body.starts_with('|') {
+            table = match table {
+                Some((at, false)) => Some((at, false)),
+                _ => Some((out.len(), false)),
+            };
+        } else if body.trim().is_empty() {
+            table = table.map(|(at, _)| (at, true));
+        } else {
+            table = None;
+        }
+        out.push(line.to_owned());
+    }
+    out.concat()
+}
+
+/// Writes the looks [`fold_table_looks`] moved back as comments.
+pub fn unfold_table_looks(src: &str) -> String {
+    if !src.contains(LOOK_MARKS.0) {
+        return src.to_owned();
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut pending: Option<(String, String)> = None;
+    let write = |out: &mut String, (quote, look): (String, String)| {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{}\n{quote}{TABLE_LOOK}{look} -->\n",
+            quote.trim_end()
+        ));
+    };
+    for line in src.split_inclusive('\n') {
+        let (quote, body) = quoted(line);
+        if !body.starts_with('|') {
+            if let Some(p) = pending.take() {
+                write(&mut out, p);
+            }
+        }
+        let marks = line
+            .split_once(LOOK_MARKS.0)
+            .and_then(|(a, b)| b.split_once(LOOK_MARKS.1).map(|(look, b)| (a, look, b)));
+        match marks {
+            Some((before, look, after)) => {
+                out.push_str(before);
+                out.push_str(after.strip_prefix(' ').unwrap_or(after));
+                if body.starts_with('|') {
+                    pending = Some((quote.to_owned(), look.to_owned()));
+                }
+            }
+            None => out.push_str(line),
+        }
+    }
+    if let Some(p) = pending {
+        write(&mut out, p);
+    }
+    out
+}
+
+/// `src` without the tables' look comments: what a person reads or searches.
+pub fn without_table_looks(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains(TABLE_LOOK) {
+        return src.into();
+    }
+    src.split_inclusive('\n')
+        .filter(|l| table_look(l).is_none())
+        .collect::<String>()
+        .into()
+}
+
 /// The frontmatter block (with its closing `---` line) and the body after it.
 pub fn split_frontmatter(src: &str) -> (&str, &str) {
     src.split_at(frontmatter(src).range.map_or(0, |r| r.end))
@@ -1798,6 +1918,30 @@ mod tests {
             "corvi.dev",
         ] {
             assert_eq!(link_of(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn a_tables_look_travels_in_its_first_cell() {
+        let src = "> | a | b |\n> | --- | --- |\n> | c | d |\n>\n> <!-- corvi:table header-col c2:bg=red -->\n\nsau\n";
+        let folded = fold_table_looks(src);
+        assert!(!folded.contains("<!--"), "{folded}");
+        assert!(folded.starts_with("> | \u{E000}header-col c2:bg=red\u{E001}  a | b |"));
+        // What the writer gives back: one space after the marks.
+        let written = folded
+            .replace("\u{E001}  a", "\u{E001} a")
+            .replace("|\n>\n", "|\n");
+        assert_eq!(unfold_table_looks(&written), src);
+        assert_eq!(
+            without_table_looks(src),
+            "> | a | b |\n> | --- | --- |\n> | c | d |\n>\n\nsau\n"
+        );
+        // No table above, or shown as code: left as it is.
+        for s in [
+            "x\n\n<!-- corvi:table c1:bg=red -->\n",
+            "| a |\n| - |\n\n```\n<!-- corvi:table c1:bg=red -->\n```\n",
+        ] {
+            assert_eq!(fold_table_looks(s), s);
         }
     }
 }

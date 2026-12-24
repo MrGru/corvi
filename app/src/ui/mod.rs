@@ -53,6 +53,14 @@ pub fn mark_foreground() -> AdaptiveColor {
         .unwrap_or(theme().foreground)
 }
 
+/// A table color by name (`tables::COLORS`): its text (`ink`) or background
+/// (`tint`) token.
+pub fn paint(kind: &str, name: &str) -> AdaptiveColor {
+    theme()
+        .color(&format!("{kind}-{name}"))
+        .unwrap_or(theme().foreground)
+}
+
 /// What dims the window behind a dialog.
 pub fn scrim() -> AdaptiveColor {
     theme()
@@ -244,6 +252,41 @@ pub fn icon_btn(
             b.active(|s| s.scale(motion::ICON_PRESS_SCALE))
         })
         .child(shown)
+}
+
+/// The bar along a table's edge that adds a row or column: drawn while
+/// `shown`, hovered or focused.
+pub fn add_bar(
+    label: &'static str,
+    shown: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button()
+        .on_press(on_press)
+        .accessibility_label(label)
+        .tooltip(tip(label))
+        .items_center()
+        .justify_center()
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().muted)
+        .text_color(move || theme().muted_foreground)
+        .opacity(move || if shown() { 1.0_f32 } else { 0.0 })
+        .transition_all()
+        .duration(motion::INSTANT)
+        .ease_out()
+        .hover(|s| {
+            s.opacity(1.0)
+                .bg(move || theme().accent)
+                .text_color(move || theme().foreground)
+        })
+        .focus_visible(|s| {
+            s.opacity(1.0)
+                .outline(px(2.0))
+                .outline_color(move || theme().ring)
+        })
+        .child(icon(Icon::Plus).size(px(12.0)))
 }
 
 /// The hint over an icon-only control (desktops, after the pointer rests).

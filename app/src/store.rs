@@ -289,6 +289,9 @@ pub struct Store {
     pub index_rev: Signal<u64>,
     /// The second pane under the first instead of beside it.
     pub side_below: Signal<bool>,
+    /// Asks the visual editor for the menu of the caret's table column
+    /// (true) or row.
+    pub table_menu: Signal<Option<bool>>,
     back: Stored<Vec<Place>>,
     /// `#heading` or `#^block` to go to once the note being opened shows.
     anchor: Stored<Option<String>>,
@@ -351,7 +354,7 @@ pub struct Workspace {
 /// Words and characters of the body (frontmatter left out); a character is
 /// what a person sees, so line breaks and tabs do not count.
 pub fn counts(text: &str) -> Counts {
-    let body = md::split_frontmatter(text).1;
+    let body = md::without_table_looks(md::split_frontmatter(text).1);
     Counts {
         words: body
             .split_whitespace()
@@ -475,6 +478,7 @@ impl Store {
             side: signal(None),
             index_rev: signal(0),
             side_below: signal(false),
+            table_menu: signal(None),
             back: stored(Vec::new()),
             anchor: stored(None),
             forward: stored(Vec::new()),

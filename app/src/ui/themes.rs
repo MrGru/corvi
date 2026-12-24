@@ -73,6 +73,13 @@ mod tests {
                     let v = t[mode].get(name).unwrap_or(&base["cssVars"][mode][name]);
                     light(v.as_str().unwrap())
                 };
+                let inks: Vec<_> = crate::tables::COLORS
+                    .iter()
+                    .map(|c| (format!("ink-{}", c.0), format!("tint-{}", c.0)))
+                    .collect();
+                let painted = inks
+                    .iter()
+                    .flat_map(|(i, t)| [(i.as_str(), "background"), ("foreground", t.as_str())]);
                 for (text, on) in [
                     ("foreground", "background"),
                     ("foreground", "sidebar-accent"),
@@ -84,7 +91,10 @@ mod tests {
                     ("primary-foreground", "primary"),
                     ("accent-surface-foreground", "accent-surface"),
                     ("destructive", "background"),
-                ] {
+                ]
+                .into_iter()
+                .chain(painted)
+                {
                     let (a, b) = (color(text), color(on));
                     let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
                     if ratio < 4.5 {

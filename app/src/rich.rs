@@ -23,12 +23,14 @@ use nsh_base::rich_editor::{
         ADD_TO_HISTORY, Decoration, DecorationKind, DecorationSet, EditorState, EditorStateConfig,
         PluginKey, PluginSpec, PluginState, TextSelection, Transaction,
     },
-    tables::{commands::insert_table, is_in_table, selected_rect},
+    tables::commands::insert_table,
     view::{EditorSession, NodeViews},
 };
 use serde_json::json;
 
 use corvi_core::md;
+
+use crate::tables;
 
 /// The starter kit without what Markdown cannot store (underline, colors,
 /// alignment, sub/superscript) or would rewrite as typed (smart quotes),
@@ -63,7 +65,12 @@ fn manager() -> &'static ExtensionManager {
                 GlobalAttributes::new(vec!["blockquote".into()], vec![("callout".into(), callout)]),
             ]
         });
-        ExtensionManager::with_core(vec![starter, kit::table_kit(), cell_align, highlight])
+        // As wide as the text: a new table has room to write in.
+        let table_kit = kit::table_kit().configure(json!({
+            "table": { "fullWidth": true, "cellMinWidth": 64 },
+        }));
+        let looks = tables::extension();
+        ExtensionManager::with_core(vec![starter, table_kit, cell_align, looks, highlight])
             .expect("the kits resolve")
     })
 }
@@ -73,15 +80,16 @@ fn schema() -> &'static Schema {
 }
 
 fn parse(body: &str) -> Node {
-    let src = md::to_rich(body);
-    MarkdownFormat::default()
+    let src = md::to_rich(&md::fold_table_looks(body));
+    let doc = MarkdownFormat::default()
         .parse(schema(), &src)
         .unwrap_or_else(|e| {
             log::warn!("Markdown not read: {e}");
             MarkdownFormat::default()
                 .parse(schema(), "")
                 .expect("an empty document")
-        })
+        });
+    tables::read(doc)
 }
 
 /// An editor over the body of `text`. `open` gets a link's target and its
@@ -136,6 +144,7 @@ pub fn session_with(
     plugins.extend(manager().plugins());
     plugins.extend(link(links));
     plugins.push(Arc::new(Callouts));
+    plugins.push(Arc::new(tables::Tables));
     plugins.push(Arc::new(Folds));
     let config = EditorStateConfig::new(schema().clone())
         .doc(parse(md::split_frontmatter(text).1))
@@ -399,37 +408,6 @@ fn add_footnote(session: &EditorSession) {
             .scroll_into_view();
         let _ = session.dispatch(tr);
     }
-}
-
-/// Whether the caret is in a table (its row and column commands apply).
-pub fn in_table(session: &EditorSession) -> bool {
-    is_in_table(&session.state())
-}
-
-/// Aligns the selected columns' cells: `left`, `center`, `right`, or
-/// `None` for the default (`| --- |`).
-pub fn align_columns(session: &EditorSession, align: Option<&str>) {
-    let state = session.state();
-    let Some(r) = selected_rect(&state) else {
-        return;
-    };
-    let mut whole = r.rect;
-    whole.top = 0;
-    whole.bottom = r.map.height;
-    let value = align.map_or(serde_json::Value::Null, serde_json::Value::from);
-    let mut tr = state.tr();
-    for cell in r.map.cells_in_rect(whole) {
-        let at = r.table_start + cell;
-        let Some(node) = state.doc().node_at(at) else {
-            continue;
-        };
-        node.for_each(&mut |child, offset, _| {
-            if child.ty().name() == "paragraph" {
-                let _ = tr.set_node_attribute(at + 1 + offset, "textAlign", value.clone());
-            }
-        });
-    }
-    let _ = session.dispatch(tr);
 }
 
 /// The language a code block names, if it does.
@@ -793,9 +771,10 @@ pub fn paste_plain(session: &EditorSession, text: &str) {
 pub fn body(session: &EditorSession) -> String {
     let md = md::from_rich(
         &MarkdownFormat::default()
-            .serialize(session.state().doc())
+            .serialize(&tables::write(schema(), session.state().doc()))
             .unwrap_or_default(),
     );
+    let md = md::unfold_table_looks(&md);
     let md = md.trim_end();
     if md.is_empty() {
         String::new()
@@ -836,8 +815,12 @@ pub fn set_body(session: &EditorSession, body: &str) {
 /// Inserts Markdown at the selection (a template, links to attachments).
 pub fn insert(session: &EditorSession, markdown: &str) {
     let state = session.state();
-    let Ok(content) = MarkdownFormat::default().parse_fragment(schema(), &md::to_rich(markdown))
-    else {
+    let content = if md::fold_table_looks(markdown) != markdown {
+        parse(markdown).content().clone()
+    } else if let Ok(c) = MarkdownFormat::default().parse_fragment(schema(), &md::to_rich(markdown))
+    {
+        c
+    } else {
         return;
     };
     let mut tr = state.tr();

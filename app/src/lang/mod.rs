@@ -137,6 +137,7 @@ mod tests {
         for (_, label, _, about) in crate::rich::BLOCKS {
             texts.extend([label.to_owned(), about.to_owned()]);
         }
+        texts.extend(crate::tables::COLORS.map(|c| c.1.to_owned()));
         texts.extend(
             crate::ui::themes::all()
                 .iter()

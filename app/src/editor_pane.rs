@@ -11,8 +11,13 @@ use nsh_base::{
         EditorCommand, EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest,
         EditorSearch, EditorSearchResult, EditorTextPressEvent,
     },
-    rich_editor::view::{RichEditorChange, RichEditorClasses, RichEditorSelection, rich_editor},
-    text_view, theme,
+    rich_editor::view::{
+        RichEditorChange, RichEditorClasses, RichEditorEvent, RichEditorSelection,
+        RichEditorTableMenu, rich_editor,
+    },
+    text_view,
+    text_view::MarkdownPlugins,
+    theme,
 };
 use nsh_core::{
     element::{Style, StyleRefinement},
@@ -25,6 +30,8 @@ use corvi_core::{index::Resolved, md};
 use crate::{
     commands, rich,
     store::{FileEdit, Main, Overlay, SaveState, Settings, Spot, Store, stem_of, store},
+    table_ui,
+    tables::{self, Line},
     ui::{self, Size, Variant},
 };
 
@@ -564,6 +571,21 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             room
         }
     });
+    let tables = table_ui::Controls::new(&session);
+    // The keyboard's way to a row's or column's menu (`commands`).
+    let by_key = tables.clone();
+    effect(move || {
+        if let Some(column) = store.table_menu.get() {
+            store.table_menu.set(None);
+            untracked(|| by_key.open_menu_at_caret(column));
+        }
+    });
+    let (grown, scrolled, resized, pressed) = (
+        tables.clone(),
+        tables.clone(),
+        tables.clone(),
+        tables.clone(),
+    );
     let numbers = session.clone();
     let layer = view()
         .absolute()
@@ -573,8 +595,8 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             move || numbered.get(),
             move || line_numbers(numbers.clone(), ask, view_at, digits, side),
         ))
-        .child(block_grip(&session, side));
-    let table = session.clone();
+        .child(block_grip(&session, side))
+        .child(tables.layer());
     let editor = rich_editor()
         .editor(session.clone())
         .editable(move || !store.read_only.get())
@@ -583,14 +605,15 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             let caret = (s.anchor as u32, s.head as u32);
             at.with(|p| store.set_spot(p, |o| o.rich = Some(caret)));
         })
-        .on_scroll(move |e: &nsh_base::rich_editor::view::RichEditorEvent| {
-            if let nsh_base::rich_editor::view::RichEditorEvent::Scroll(o, _, size) = e {
+        .on_scroll(move |e: &RichEditorEvent| {
+            if let RichEditorEvent::Scroll(o, _, size) = e {
                 at.with(|p| store.set_spot(p, |s| s.scroll = o.y.0));
                 view_at.set((o.y.0, size.height.0));
             }
         })
-        .on_content_size_change(move |_: &nsh_base::rich_editor::view::RichEditorEvent| {
+        .on_content_size_change(move |_: &RichEditorEvent| {
             ask.update(|n| *n += 1);
+            grown.relayout();
         })
         .placeholder(tr("Viết gì đó, hoặc gõ / để chèn khối"))
         .auto_focus(is_desktop())
@@ -608,6 +631,16 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         })
         .auto_correct(move || store.settings.with(|s| s.spellcheck))
         .content_layer(layer)
+        .bubble_menu(tables.toolbar())
+        .on_table_menu(move |m: &RichEditorTableMenu| {
+            let line = match (m.row, m.column) {
+                (Some(r), _) => Line::Row(r as usize),
+                (_, Some(c)) => Line::Col(c as usize),
+                _ => return,
+            };
+            pressed.open_menu(m.table as usize, line);
+        })
+        .on_table_scroll(move || scrolled.relayout())
         // The Markdown is made when the text is read (a save, the word
         // count), not per key: a 1 MB note takes ~15 ms to write.
         .on_change(move |_: &RichEditorChange| store.rich_edited())
@@ -618,7 +651,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         .text_color(move || theme().foreground)
         .flex_1()
         .w_full();
-    view().flex_1().w_full().child(table_bar(&table)).child(
+    view().flex_1().w_full().child(
         view()
             .flex_1()
             .w_full()
@@ -626,6 +659,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             .on_layout(move |b: &Bounds<Points>| {
                 room.set(b.size.height.0);
                 width.set(b.size.width.0);
+                resized.relayout();
             })
             .child(editor)
             .child(slash)
@@ -690,67 +724,6 @@ fn block_grip(
                         .text_sm()
                         .text_color(move || theme().muted_foreground),
                 )
-        },
-    )
-}
-
-/// While the caret is in a table: rows, columns and the column's alignment
-/// (what `| :-: |` stores). The grips on the table move rows and columns.
-fn table_bar(session: &nsh_base::rich_editor::view::EditorSession) -> impl IntoElement {
-    use nsh_base::rich_editor::{
-        commands::BoxCommand,
-        tables::commands::{add_column_after, add_row_after, delete_column, delete_row},
-        view::SessionEventKind,
-    };
-    let inside = signal(false);
-    let listen = session.clone();
-    let sub = session.on(
-        SessionEventKind::Transaction,
-        std::sync::Arc::new(move |_| inside.set(rich::in_table(&listen))),
-    );
-    let off = session.clone();
-    cleanup(move || off.off(sub));
-    let s = stored(session.clone());
-    let act = move |label: &'static str, c: fn() -> BoxCommand| {
-        ui::btn(label, Variant::Ghost, Size::Sm, move || {
-            let s = s.get();
-            s.run(&c());
-            s.focus();
-        })
-    };
-    let align = move |label: &'static str, name: &'static str, to: Option<&'static str>| {
-        ui::icon_btn(label, name, move || rich::align_columns(&s.get(), to))
-    };
-    when(
-        move || inside.get(),
-        move || {
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px_6()
-                .py_1()
-                .border_b_1()
-                .border_color(move || theme().border)
-                .role(AccessibilityRole::Toolbar)
-                .label(tr("Bảng"))
-                .bind_motion(&motion().entering(ui::motion::popup_enter()))
-                .child(ui::muted(tr("Bảng")).mr_2())
-                .child(act(tr("+ Hàng"), add_row_after))
-                .child(act(tr("+ Cột"), add_column_after))
-                .child(act(tr("− Hàng"), delete_row))
-                .child(act(tr("− Cột"), delete_column))
-                .child(
-                    view()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .mx_2()
-                        .bg(move || theme().border),
-                )
-                .child(align("⇤", tr("Căn trái"), Some("left")))
-                .child(align("↔", tr("Căn giữa"), Some("center")))
-                .child(align("⇥", tr("Căn phải"), Some("right")))
-                .child(align("–", tr("Bỏ căn lề"), None))
         },
     )
 }
@@ -1157,7 +1130,7 @@ impl nsh_base::rich_editor::view::NodeView for EmbedParagraph {
 }
 
 /// The look of the note's blocks and marks, from theme tokens only.
-fn rich_classes() -> RichEditorClasses {
+pub(crate) fn rich_classes() -> RichEditorClasses {
     let map = |pairs: &[(&str, &str)]| {
         Some(
             pairs
@@ -1210,13 +1183,24 @@ fn rich_classes() -> RichEditorClasses {
         ("bulletList", "pl-6"),
         ("orderedList", "pl-6"),
         ("image", "rounded-lg"),
-        ("table", "border border-border rounded-md"),
-        (
-            "tableHeader",
-            "border border-border px-3 py-2 bg-muted font-semibold",
-        ),
-        ("tableCell", "border border-border px-3 py-2"),
+        // The editor draws the lines between cells; below is room for the
+        // bar that adds a row (`table_ui`).
+        ("table", "mb-5"),
+        ("tableHeader", "px-3 py-2 bg-muted font-semibold"),
+        ("tableHeader[head=off]", "bg-transparent font-normal"),
+        ("tableCell", "px-3 py-2 bg-transparent"),
+        ("tableCell[head=on]", "bg-muted font-semibold"),
     ]);
+    // After `head`, by name: a color wins over the header's.
+    if let Some(nodes) = &mut c.nodes {
+        for cell in ["tableHeader", "tableCell"] {
+            for (color, _) in tables::COLORS {
+                for (key, class) in [("ink", "text-ink"), ("tint", "bg-tint")] {
+                    nodes.insert(format!("{cell}[{key}={color}]"), format!("{class}-{color}"));
+                }
+            }
+        }
+    }
     c.marks = map(&[
         ("bold", "font-bold"),
         ("italic", "italic"),
@@ -1235,7 +1219,7 @@ fn rich_classes() -> RichEditorClasses {
 
 /// Opens what a link in the note points at: another note (`wiki:` target
 /// or a relative `.md` path) or, for a web address, the browser.
-fn open_href(store: Store, url: String, pos: usize) {
+pub(crate) fn open_href(store: Store, url: String, pos: usize) {
     if url == "fn:" || url == "fnd:" {
         if let Some(s) = store.rich.get() {
             rich::jump_footnote(&s, pos, &url);
@@ -1253,16 +1237,22 @@ fn open_href(store: Store, url: String, pos: usize) {
     }
 }
 
+/// A note's text for a reader with [`table_ui::ReadTables`].
+fn read_source(text: &str) -> String {
+    md::fold_table_looks(&md::for_reading(text))
+}
+
 /// The note rendered, links live; a press on `[[link]]` opens it.
 fn reader() -> impl IntoElement {
     let store = store();
+    provide_context(MarkdownPlugins::new().with(table_ui::ReadTables));
     let text = store.current_text();
-    let source = signal(md::for_reading(&text));
+    let source = signal(read_source(&text));
     // `![[note]]` lines show the note (or its `#section`), read off the UI thread.
     if text.contains("![[") {
         store.spawn(async move {
             if let Some(expanded) = store.expand_embeds(text).await {
-                source.set(md::for_reading(&expanded));
+                source.set(read_source(&expanded));
             }
         });
     }
@@ -1346,6 +1336,7 @@ pub fn side_pane() -> View {
 /// document when it is the same note, read otherwise.
 pub fn note_view(which: Signal<Option<String>>) -> impl IntoElement {
     let store = store();
+    provide_context(MarkdownPlugins::new().with(table_ui::ReadTables));
     dynamic(move || {
         let Some(path) = which.get() else {
             return view().into_element();
@@ -1379,7 +1370,7 @@ pub fn note_view(which: Signal<Option<String>>) -> impl IntoElement {
             let p = path.clone();
             store.spawn(async move {
                 if let Some(t) = store.note_text(p).await {
-                    source.set(md::for_reading(&t));
+                    source.set(read_source(&t));
                 }
             });
         });

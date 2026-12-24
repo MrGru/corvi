@@ -20,7 +20,8 @@ soft lavender-on-night in dark mode.
   primary; `scrim` is the dimming under every dialog (`ui::scrim`).
   App roles beyond the base set: `success` (saved), `pending` (the unsaved dot), `warning` (favourite star),
   `mark` / `mark-foreground` (search hits), `*-surface` / `*-foreground` pairs for status
-  pills (`ui::status_pill`: kanban columns). Selected navigation uses `sidebar-accent`. No raw colors in feature code.
+  pills (`ui::status_pill`: kanban columns), `ink-*` / `tint-*` for the nine text and
+  background colors of table cells (`ui::paint`). Selected navigation uses `sidebar-accent`. No raw colors in feature code.
 - Themes: `themes.json` lists the color themes (Corvi, Giấy, Bắc cực, Rừng, Hoa hồng), each
   only what it changes of `theme.json`, light and dark. `ui::themes` merges them; a test
   holds text to 4.5 : 1 in every one.
@@ -46,7 +47,7 @@ soft lavender-on-night in dark mode.
 `btn` / `btn_icon` (Primary, Secondary, Ghost, Outline × Sm, Md), `icon_btn` (icon or
 text glyph, with tooltip), `tab`, `nav_row`, `inline_field`, `tip`, `check`, `field`,
 `cell_field`, `row`, `row_label`, `muted`, `section`, `title`, `badge`, `kbd`,
-`dot`, `popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`. Features never style `nsh_base`
+`dot`, `add_bar`, `popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`. Features never style `nsh_base`
 controls directly; palettes and menus get their classes from one place
 (`overlays.rs` `ITEM_CLASS`, `views_ui.rs` `item`).
 
@@ -108,7 +109,10 @@ controls directly; palettes and menus get their classes from one place
 | `corvi://` link that writes | confirm dialog opens | as Overlays | `FAST` |
 | Note pane | `/` typed → block menu by the caret (above it when there is no room below); ↑↓ move the choice and keep it in view | `bind_motion` entering (`ui::motion::popup_enter`), selected row `transition_colors` | `FAST` / `INSTANT`; fade with reduced motion |
 | Note pane | block chosen / Escape | menu removed; the block's new look is the feedback | instant |
-| Note pane | caret enters / leaves a table → table bar (+/− row, column, align) | bar enters with `popup_enter`, leaves instantly | `FAST` |
+| Note pane | caret in a table, or its right / bottom edge hovered → `ui::add_bar` | bar fades in and out; `accent` wash on hover | `INSTANT` |
+| Note pane | caret or selection moves between table cells → `primary` frame | the frame moves at once: it follows the caret | instant |
+| Note pane | table grip pressed → the row's or column's menu | grip turns `primary`; menu grows from it (`popup`), Color and Align open as submenus | the menu's own |
+| Note pane | text or cells selected in a table → toolbar over them | enters with `popup_enter`, leaves instantly | `FAST` |
 | Note pane | pointer over a code block → its language (menu to change it) and copy at the corner | opacity 0 → 1 with `group_hover`; also shown by keyboard focus, while the menu is open, and always on touch | `INSTANT` |
 | Note pane | callout `> [!kind]`, `==highlight==`, footnote `[^1]` | styled by node / mark classes as typed; footnote press scrolls to its note and back | instant (scroll is the feedback) |
 | Note pane | `[[note#heading]]`, `[[note#^id]]` followed; bookmark `note#heading` opened | note opens, then caret + scroll to the heading or block (120 ms after it shows) | the scroll is the feedback |

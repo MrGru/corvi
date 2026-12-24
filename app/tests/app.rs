@@ -874,13 +874,58 @@ fn a_table_from_the_slash_menu_grows_and_aligns() -> Result<(), String> {
     app.type_text("id:note-editor", "/table")?;
     app.wait_for_within("role:menuitem[Bảng]", LONG)?;
     app.press_key("Enter")?;
-    app.wait_for_within("role:toolbar[Bảng]", LONG)?;
-    app.press("text:+ Cột")?;
-    app.press("label:Căn giữa")?;
-    file_has(&mut app, vault.join("Bảng.md"), ":---:")?;
-    let text = fs::read_to_string(vault.join("Bảng.md")).unwrap();
-    let header = text.lines().find(|l| l.starts_with('|')).unwrap();
-    assert_eq!(header.matches('|').count(), 5, "four columns: {text}");
+    // The bars along its right and bottom edges.
+    app.wait_for_within("role:button[Thêm cột]", LONG)?;
+    app.press("role:button[Thêm cột]")?;
+    app.press("role:button[Thêm hàng]")?;
+    // The menu of the caret's column, from the keyboard: its grip's too.
+    palette(&mut app, "menu cột", "Menu cột của bảng")?;
+    app.wait_for_within("role:menuitem[Cột tiêu đề]", LONG)?;
+    app.press("text:Cột tiêu đề")?;
+    palette(&mut app, "menu cột", "Menu cột của bảng")?;
+    app.wait_for_within("role:menuitem[Căn lề]", LONG)?;
+    app.press("text:Căn lề")?;
+    app.wait_for_within("role:menuitem[Căn giữa]", LONG)?;
+    app.press("text:Căn giữa")?;
+    palette(&mut app, "menu hàng", "Menu hàng của bảng")?;
+    app.wait_for_within("role:menuitem[Màu]", LONG)?;
+    app.press("text:Màu")?;
+    app.wait_for_within("label:Đỏ: nền", LONG)?;
+    app.press("label:Đỏ: nền")?;
+    let file = vault.join("Bảng.md");
+    file_has(&mut app, file.clone(), "bg=red")?;
+    let text = fs::read_to_string(&file).unwrap();
+    let lines: Vec<_> = text.lines().filter(|l| l.starts_with('|')).collect();
+    assert_eq!(lines.len(), 5, "four rows and the rule: {text}");
+    assert!(lines.iter().all(|l| l.matches('|').count() == 5), "{text}");
+    assert!(lines[1].starts_with("| :---: | --- |"), "{text}");
+    assert!(
+        text.contains("<!-- corvi:table header-col r1:bg=red -->"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// Read, a table is the editor's own, colors and all.
+#[test]
+fn a_table_reads_as_it_is_written() -> Result<(), String> {
+    let vault = note_vault(
+        "Bảng",
+        "| Việc | Ai |\n| --- | --- |\n| [[Nháp]] xong | **An** |\n\n<!-- corvi:table header-col c2:bg=green -->\n",
+    );
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Bảng")?;
+    more(&mut app, "Đọc")?;
+    app.wait_for_within("text:Việc", LONG)?;
+    app.wait_for_within("text:An", LONG)?;
+    assert!(
+        !app.screen().matches("role:button[Thêm cột]")?,
+        "nothing to add while reading"
+    );
+    assert!(
+        !app.screen().matches("text:/corvi:table/")?,
+        "the comment stays out of sight"
+    );
     Ok(())
 }
 
@@ -1596,6 +1641,26 @@ fn the_editor_fills_the_pane_and_numbers_its_lines() -> Result<(), String> {
     app.wait_for_within("id:note-editor >> text:/^\\s*5\\s*$/", LONG)?;
     whole(&app);
     Ok(())
+}
+
+/// A table's row is a line, and a row its bar adds moves the lines below:
+/// the numbers and the table's controls both follow the same layout.
+#[test]
+fn a_tables_rows_are_numbered_as_it_grows() -> Result<(), String> {
+    let vault = note_vault(
+        "Bảng",
+        "đầu\n\n| Việc | Ai |\n| --- | --- |\n| gộp | An |\n\ncuối\n",
+    );
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Bảng")?;
+    numbered(&mut app, 2, "Việc")?;
+    numbered(&mut app, 3, "gộp")?;
+    numbered(&mut app, 4, "cuối")?;
+    app.press("id:note-editor >> text:gộp")?;
+    app.wait_for_within("role:button[Thêm hàng]", LONG)?;
+    app.press("role:button[Thêm hàng]")?;
+    numbered(&mut app, 3, "gộp")?;
+    numbered(&mut app, 5, "cuối")
 }
 
 /// A long note lays out only what is near the view: the numbers keep to

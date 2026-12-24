@@ -1046,7 +1046,11 @@ fn put(tx: &rusqlite::Transaction, rel: &str, text: &str, mtime_ns: i64, len: i6
         .as_ref()
         .map_or(text, |r| &text[r.end..]);
     tx.prepare_cached("INSERT INTO fts(rowid, title, body) VALUES (?, ?, ?)")?
-        .execute(params![id, fold(&note.title), fold(body)])?;
+        .execute(params![
+            id,
+            fold(&note.title),
+            fold(&crate::md::without_table_looks(body))
+        ])?;
     let mut ins = tx.prepare_cached(
         "INSERT INTO links(src, raw_target, target_key, rel_key, anchor, embed, line, context) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
@@ -1285,6 +1289,7 @@ fn snippet(body: &str, terms: &[String]) -> (String, Vec<Range<usize>>) {
         .strip_prefix("---")
         .and_then(|b| b.find("\n---").map(|e| &b[e + 4..]))
         .unwrap_or(body);
+    let body = &*crate::md::without_table_looks(body);
     let (folded, map) = fold_with_map(body);
     let first = terms.iter().filter_map(|t| folded.find(t.as_str())).min();
     let Some(at) = first else {
