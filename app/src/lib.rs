@@ -12,6 +12,7 @@ mod pages;
 mod rich;
 #[doc(hidden)]
 pub mod sample;
+mod settings;
 mod shell;
 mod store;
 mod table_ui;

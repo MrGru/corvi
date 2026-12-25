@@ -13,7 +13,8 @@ The NSH app (Rust mode): `nsh.json` names the root, `App` in `src/lib.rs`.
 | `src/table_ui.rs` | A table's add bars, row / column menu and toolbar; the same table for the reader |
 | `src/pages.rs` | Welcome, tasks, properties, broken links |
 | `src/views_ui.rs` | Saved views: table, list, gallery, Kanban, calendar |
-| `src/overlays.rs` | Search, switcher, palette, new folder, move, history (diff), trash, rename, templates, settings |
+| `src/overlays.rs` | Search, switcher, palette, new folder, move, history (diff), trash, rename, templates |
+| `src/settings.rs` | The settings: sidebar of sections, one page each |
 | `src/ui/` | The styled controls every screen is built from, and the color themes (`themes.json`) |
 | `src/updates.rs` | Looks for a newer Corvi, downloads it, restarts into it |
 | `src/lang/` | The interface's languages: Vietnamese in the source, English in `en.json` |

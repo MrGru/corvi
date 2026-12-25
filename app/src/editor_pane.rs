@@ -1883,8 +1883,16 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
     let title = move || SharedString::from(store.title_of(&path()).unwrap_or_else(path));
     let x = animated_value(0.0);
     let dragged = signal(false);
+    // The strip's places are gone before its tabs when the whole strip goes
+    // (another language): there is nothing left to keep then.
+    let place = move |f: &dyn Fn(&mut BTreeMap<String, (f32, f32)>)| {
+        if let Some(mut m) = untracked(|| places.try_get()) {
+            f(&mut m);
+            places.try_set(m);
+        }
+    };
     cleanup(move || {
-        places.update(|m| {
+        place(&|m| {
             m.remove(&gone);
         })
     });
@@ -1903,7 +1911,7 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
         .border_r_color(move || theme().border)
         .on_layout(move |b: &Bounds<Points>| {
             let at = (b.origin.x.0, b.size.width.0);
-            places.update(|m| {
+            place(&|m| {
                 m.insert(placed.clone(), at);
             });
         })

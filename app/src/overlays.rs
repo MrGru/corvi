@@ -2,7 +2,7 @@
 //! version history, trash and rename. One at a time
 //! (`Store::overlay`); Escape or a press outside closes it.
 
-use crate::lang::{self, tr};
+use crate::lang::tr;
 use std::time::Duration;
 
 use nsh_base::{CommandEntry, CommandItem, DiffLayout, command, dialog, diff_view, theme};
@@ -12,7 +12,7 @@ use corvi_core::index::Hit;
 use corvi_core::vault::{TrashEntry, Version};
 
 use crate::{
-    commands,
+    commands, settings,
     store::{Overlay, stem_of, store},
     ui::{self, Size, Variant},
 };
@@ -62,6 +62,7 @@ pub fn overlays() -> impl IntoElement {
                                     px(match store.overlay.get() {
                                         Overlay::History => 1000.0,
                                         Overlay::Search => 680.0,
+                                        Overlay::Settings => 720.0,
                                         _ => 600.0,
                                     })
                                 })
@@ -84,7 +85,7 @@ pub fn overlays() -> impl IntoElement {
                                     Overlay::Trash => trash().into_element(),
                                     Overlay::Rename => rename().into_element(),
                                     Overlay::Template => templates().into_element(),
-                                    Overlay::Settings => settings().into_element(),
+                                    Overlay::Settings => settings::settings().into_element(),
                                     Overlay::Extract => extract().into_element(),
                                     Overlay::Merge => merge().into_element(),
                                     Overlay::SaveWorkspace => save_workspace().into_element(),
@@ -1150,142 +1151,4 @@ fn templates() -> impl IntoElement {
             .p_4(),
         )
         .h(px(320.0))
-}
-
-/// Appearance, text size, column width and wrapping.
-fn settings() -> impl IntoElement {
-    let store = store();
-    let s = store.settings;
-    let choice = |label: &'static str, on: Box<dyn Fn() -> bool>, set: Box<dyn Fn()>| {
-        let on = std::rc::Rc::new(on);
-        let on2 = on.clone();
-        ui::btn(label, Variant::Ghost, Size::Sm, move || set())
-            .selected(move || on())
-            .style_with(move |st| if on2() { st.bg(theme().secondary) } else { st })
-    };
-    let row = |label: &'static str| {
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .py_2()
-            .child(text(label).w(px(140.0)).text_sm())
-    };
-    let languages = lang::LANGUAGES.map(|(id, name)| {
-        choice(
-            name,
-            Box::new(move || s.with(|s| s.language == id)),
-            Box::new(move || store.set_settings(|s| s.language = id.into())),
-        )
-    });
-    // Each theme with a dot of its own color.
-    let themes = ui::themes::all().iter().map(|t| {
-        ui::btn(tr(&t.name), Variant::Ghost, Size::Sm, move || {
-            store.set_settings(|s| s.theme.clone_from(&t.id))
-        })
-        .selected(move || s.with(|s| s.theme == t.id))
-        .style_with(move |st| {
-            if s.with(|s| s.theme == t.id) {
-                st.bg(theme().secondary)
-            } else {
-                st
-            }
-        })
-        .gap_1p5()
-        .child(view().size(px(10.0)).rounded_full().bg(t.theme.primary))
-    });
-    view().child(header(tr("Cài đặt"))).child(
-        view()
-            .p_4()
-            .child(row(tr("Ngôn ngữ")).children(languages))
-            .child(row(tr("Bảng màu"))
-                    .child(view().flex_1().flex_row().flex_wrap().gap_1().children(themes)))
-            .child(
-                row(tr("Giao diện"))
-                    .child(choice(
-                        tr("Theo hệ thống"),
-                        Box::new(move || s.with(|s| s.appearance == "system")),
-                        Box::new(move || store.set_settings(|s| s.appearance = "system".into())),
-                    ))
-                    .child(choice(
-                        tr("Sáng"),
-                        Box::new(move || s.with(|s| s.appearance == "light")),
-                        Box::new(move || store.set_settings(|s| s.appearance = "light".into())),
-                    ))
-                    .child(choice(
-                        tr("Tối"),
-                        Box::new(move || s.with(|s| s.appearance == "dark")),
-                        Box::new(move || store.set_settings(|s| s.appearance = "dark".into())),
-                    )),
-            )
-            .child(
-                row(tr("Cỡ chữ"))
-                    .child(ui::icon_btn("−", tr("Nhỏ hơn"), move || {
-                        store.set_settings(|s| s.font_size = (s.font_size - 1.0).max(11.0))
-                    }))
-                    .child(
-                        text(move || SharedString::from(format!("{} pt", s.with(|s| s.font_size))))
-                            .w(px(48.0))
-                            .text_center()
-                            .text_sm()
-                            .tabular_nums(),
-                    )
-                    .child(ui::icon_btn("+", tr("Lớn hơn"), move || {
-                        store.set_settings(|s| s.font_size = (s.font_size + 1.0).min(28.0))
-                    })),
-            )
-            .child(
-                row(tr("Độ rộng dòng"))
-                    .child(choice(
-                        tr("Vừa đọc"),
-                        Box::new(move || s.with(|s| !s.wide)),
-                        Box::new(move || store.set_settings(|s| s.wide = false)),
-                    ))
-                    .child(choice(
-                        tr("Toàn khung"),
-                        Box::new(move || s.with(|s| s.wide)),
-                        Box::new(move || store.set_settings(|s| s.wide = true)),
-                    )),
-            )
-            .child(
-                row(tr("Số dòng"))
-                    .child(choice(
-                        tr("Hiện"),
-                        Box::new(move || s.with(|s| s.line_numbers)),
-                        Box::new(move || store.set_settings(|s| s.line_numbers = true)),
-                    ))
-                    .child(choice(
-                        tr("Ẩn"),
-                        Box::new(move || s.with(|s| !s.line_numbers)),
-                        Box::new(move || store.set_settings(|s| s.line_numbers = false)),
-                    )),
-            )
-            .child(
-                row(tr("Xuống dòng"))
-                    .child(choice(
-                        tr("Tự xuống dòng"),
-                        Box::new(move || s.with(|s| s.wrap)),
-                        Box::new(move || store.set_settings(|s| s.wrap = true)),
-                    ))
-                    .child(choice(
-                        tr("Giữ dòng dài"),
-                        Box::new(move || s.with(|s| !s.wrap)),
-                        Box::new(move || store.set_settings(|s| s.wrap = false)),
-                    )),
-            )
-            .child(
-                row(tr("Chính tả"))
-                    .child(choice(
-                        tr("Tự sửa khi gõ"),
-                        Box::new(move || s.with(|s| s.spellcheck)),
-                        Box::new(move || store.set_settings(|s| s.spellcheck = true)),
-                    ))
-                    .child(choice(
-                        tr("Tắt"),
-                        Box::new(move || s.with(|s| !s.spellcheck)),
-                        Box::new(move || store.set_settings(|s| s.spellcheck = false)),
-                    )),
-            )
-            .child(ui::muted(tr("Dùng bộ sửa chính tả của hệ thống khi soạn trực quan; luôn tắt trong khối code và Markdown nguồn. Có thể vướng bộ gõ tiếng Việt, nên mặc định tắt."))),
-    )
 }

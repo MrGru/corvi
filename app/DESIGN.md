@@ -25,6 +25,10 @@ soft lavender-on-night in dark mode.
 - Themes: `themes.json` lists the color themes (Corvi, Giấy, Bắc cực, Rừng, Hoa hồng), each
   only what it changes of `theme.json`, light and dark. `ui::themes` merges them; a test
   holds text to 4.5 : 1 in every one.
+- Settings (`settings.rs`): 720 × 460, a 176 pt sidebar (Chung, Giao diện, Soạn thảo) and one
+  section beside it; compact, tabs over it. Rows of name, a muted line and the control at the end,
+  a hairline between them. Every change is in use and kept at once: no save button, no notice.
+  Themes are shown as the app in miniature, in their own colors and the appearance in use.
 - Languages: Vietnamese is the source text, `src/lang/en.json` the English. Every text shown
   goes through `tr("…")` or `tf!("… {n} …", n = …)`; a test fails for one without English.
 - Radius `0.375rem` (6); popups `rounded_lg`; rows use the theme radius.
@@ -47,7 +51,8 @@ soft lavender-on-night in dark mode.
 `btn` / `btn_icon` (Primary, Secondary, Ghost, Outline × Sm, Md), `icon_btn` (icon or
 text glyph, with tooltip), `tab`, `nav_row`, `inline_field`, `tip`, `check`, `field`,
 `cell_field`, `row`, `row_label`, `muted`, `section`, `title`, `badge`, `kbd`,
-`dot`, `add_bar`, `popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`. Features never style `nsh_base`
+`dot`, `add_bar`, `popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`; for settings
+(`ui/form.rs`) `settings_list`, `setting`, `toggle`, `segmented`, `stepper`, `theme_picker`. Features never style `nsh_base`
 controls directly; palettes and menus get their classes from one place
 (`overlays.rs` `ITEM_CLASS`, `views_ui.rs` `item`).
 
@@ -66,8 +71,12 @@ controls directly; palettes and menus get their classes from one place
 | All icon buttons | tooltip | native hover card delay | — |
 | Inspector outline | row tools (fold, extract, star) fade in on row hover or keyboard focus; stay shown when folded or starred | `group_hover` / `focus_within` opacity, `transition_opacity` | `INSTANT` |
 | Kanban | status columns as tinted pills (Cần làm / Đang làm / Xong); the file keeps the raw value | static | — |
-| Settings | language chosen | every window's content is made again in it; note, caret and dialog stay | instant |
-| Settings | color theme chosen | tokens swap everywhere at once; its button keeps the selected fill | instant |
+| Settings | section chosen (sidebar; tabs over the page when compact) | row fill `transition_colors`; the page swaps at once, from its top | `INSTANT` / instant |
+| Settings | language chosen (menu) | every window's content is made again in it; note, caret and dialog stay | instant |
+| Settings | light / dark / system chosen | one fill slides to the choice (`follow_transition`), the app changes at once | `FAST`, ease-in-out; jumps with reduced motion |
+| Settings | color theme chosen | tokens swap everywhere at once; primary frame and tick on its miniature (`transition_colors`), press scale | `INSTANT`, `PRESS_SCALE`; no scale with reduced motion |
+| Settings | a switch flips | the thumb travels, the track takes `primary`; a wash on the track while its row is hovered | `FAST`, ease-out; the thumb jumps with reduced motion |
+| Settings | text size stepped | the number swaps (tabular figures) and the note behind follows | instant |
 | Every dialog | open: the scrim covers the whole window from its first frame | `ModalAnimation::Fade` (never `Slide`, which carried the backdrop up with it) | platform fade |
 | Overlays (search, switcher, palette, new folder, move, history, trash, rename, templates, settings) | open: the panel | `bind_motion` entering: opacity 0→1, scale 0.97→1 | `FAST`, ease-out; fade preset with reduced motion |
 | Overlays | close | removed with the dialog layer (native dismissal) | — |

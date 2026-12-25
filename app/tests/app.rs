@@ -1748,8 +1748,10 @@ fn the_editor_fills_the_pane_and_numbers_its_lines() -> Result<(), String> {
     // A narrow column keeps the editor, and its scroll bar, as wide.
     let left = frame(&app, "text:dòng hai").0;
     app.press_key("Meta+,")?;
-    app.wait_for_within("text:Vừa đọc", LONG)?;
-    app.press("text:Vừa đọc")?;
+    app.wait_for_within("label:Soạn thảo", LONG)?;
+    app.press("label:Soạn thảo")?;
+    app.wait_for_within("role:switch[Toàn khung]", LONG)?;
+    app.press("role:switch[Toàn khung]")?;
     app.wait_until("a narrow column", LONG, |s| {
         s.layout("text:dòng hai")
             .ok()
@@ -1758,14 +1760,14 @@ fn the_editor_fills_the_pane_and_numbers_its_lines() -> Result<(), String> {
     })?;
     whole(&app);
     numbered(&mut app, 4, "mục ba")?;
-    app.press("text:Ẩn")?;
+    app.press("role:switch[Số dòng]")?;
     app.wait_for_gone("id:line-1", LONG)?;
     let kept = storage.entries()["corvi.settings"].clone();
     assert!(
         kept.contains("\"line_numbers\":false") && kept.contains("\"full_width\":false"),
         "{kept}"
     );
-    app.press("text:Hiện")?;
+    app.press("role:switch[Số dòng]")?;
     numbered(&mut app, 4, "mục ba")?;
     app.press("label:Đóng")?;
 
@@ -1832,6 +1834,42 @@ fn a_long_note_keeps_its_line_numbers_while_it_scrolls() -> Result<(), String> {
         for i in shown {
             numbered(&mut app, i, &format!("/^đoạn {i}\\./"))?;
         }
+    }
+    Ok(())
+}
+
+/// The settings: each control is in use and kept at once, on a desktop and
+/// on a phone.
+#[test]
+fn settings_apply_and_are_kept_at_once() -> Result<(), String> {
+    for wide in [true, false] {
+        let vault = temp_vault(true);
+        let (mut app, storage) = start_with(Some(&vault), wide);
+        let kept = move |app: &mut Headless, part: &str| {
+            let storage = storage.clone();
+            app.wait_until(part, LONG, |_| {
+                (storage.entries().get("corvi.settings")).is_some_and(|s| s.contains(part))
+            })
+        };
+        app.wait_for_within("label:Cài đặt", LONG)?;
+        app.press("label:Cài đặt")?;
+        app.wait_for_within("text:Ngôn ngữ", LONG)?;
+
+        app.press("text:Giao diện")?;
+        app.wait_for_within("role:radio[Rừng]", LONG)?;
+        app.press("role:radio[Rừng]")?;
+        kept(&mut app, "\"theme\":\"forest\"")?;
+        app.press("role:radio[Tối]")?;
+        kept(&mut app, "\"appearance\":\"dark\"")?;
+
+        app.press("text:Soạn thảo")?;
+        app.wait_for_within("role:spinbutton[Cỡ chữ]", LONG)?;
+        app.press("text:+")?;
+        kept(&mut app, "\"font_size\":17.0")?;
+        app.press("text:−")?;
+        kept(&mut app, "\"font_size\":16.0")?;
+        app.press("role:switch[Tự sửa chính tả]")?;
+        kept(&mut app, "\"spellcheck\":true")?;
     }
     Ok(())
 }

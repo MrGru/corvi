@@ -1,7 +1,15 @@
 //! The settings that change the whole app. In a process of its own: the
 //! language is the process's, and `app.rs` runs many apps side by side.
 
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use nsh_core::platform::{Idiom, Os};
 use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
@@ -38,6 +46,13 @@ fn start(vault: &std::path::Path) -> (Headless, Arc<MemoryStorage>) {
 /// stays, and the choice outlives the run. So does the color theme.
 #[test]
 fn the_language_and_the_theme_are_settings() -> Result<(), String> {
+    // The engine logs a binding that panics and goes on: count them here.
+    static PANICS: AtomicUsize = AtomicUsize::new(0);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        PANICS.fetch_add(1, Ordering::Relaxed);
+        hook(info);
+    }));
     let vault = vault();
     let (mut app, storage) = start(&vault);
     app.wait_for_within("id:note-editor", LONG)?;
@@ -46,12 +61,18 @@ fn the_language_and_the_theme_are_settings() -> Result<(), String> {
     app.type_text("id:note-editor", "Chữ của tôi")?;
     app.press_key("Meta+Comma")
         .or_else(|_| app.press("label:Cài đặt"))?;
-    app.wait_for_within("text:English", LONG)?;
+    app.wait_for_within("text:Giao diện", LONG)?;
+    app.press("text:Giao diện")?;
+    app.wait_for_within("text:Giấy", LONG)?;
     app.press("text:Giấy")?;
+    app.press("text:Chung")?;
+    app.wait_for_within("label:Ngôn ngữ: Tiếng Việt", LONG)?;
+    app.press("label:Ngôn ngữ: Tiếng Việt")?;
+    app.wait_for_within("text:English", LONG)?;
     app.press("text:English")?;
-    app.wait_for_within("text:Color theme", LONG)?;
+    app.wait_for_within("label:Language: English", LONG)?;
     app.press("label:Close")?;
-    app.wait_for_gone("text:Color theme", LONG)?;
+    app.wait_for_gone("label:Language: English", LONG)?;
     app.wait_for("text:Search")?;
     app.wait_for("text:Collections")?;
     app.wait_until("typed text stays", LONG, |s| {
@@ -72,5 +93,7 @@ fn the_language_and_the_theme_are_settings() -> Result<(), String> {
         kept.contains("\"language\":\"en\"") && kept.contains("\"theme\":\"paper\""),
         "{kept}"
     );
+    let panics = PANICS.load(Ordering::Relaxed);
+    assert_eq!(panics, 0, "what the old contents left behind still ran");
     Ok(())
 }

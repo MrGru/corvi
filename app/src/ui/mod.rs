@@ -6,8 +6,10 @@ use crate::lang::tr;
 use nsh_base::{button, hover_card, input, theme};
 use nsh_core::prelude::*;
 
+mod form;
 mod icons;
 pub mod themes;
+pub use form::{segmented, setting, settings_list, stepper, theme_picker, toggle};
 pub use icons::{Icon, icon};
 
 /// Motion tokens (ms). Leaving is faster than entering.
