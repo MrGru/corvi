@@ -1713,6 +1713,12 @@ fn find_bar() -> impl IntoElement {
 
 /// How far the strip of tabs fades at an edge that hides more of them.
 const TAB_FADE: f32 = 44.0;
+/// Every tab is this wide, whatever its title: `+` moves when a tab comes or
+/// goes, not when another note shows in one or a title is typed.
+const TAB_WIDTH: f32 = 176.0;
+/// Kept free after `+` when the tabs fill the bar: to drag the window by, and
+/// between `+` and the buttons Windows and Linux draw at that end.
+const TAB_BAR_END: f32 = 40.0;
 
 /// Where to scroll a strip `width` wide, now at `now`, to show the tab at
 /// `(x, w)` clear of the faded edges. None: it shows already.
@@ -1749,7 +1755,7 @@ pub fn tabs() -> impl IntoElement {
         };
         spawn(async move {
             // The new width of the content is in place by then.
-            timer(std::time::Duration::from_millis(30)).await;
+            next_frame().await;
             let Some(at) = open.get_untracked() else {
                 return;
             };
@@ -1758,9 +1764,19 @@ pub fn tabs() -> impl IntoElement {
             }
         });
     });
+    // How far the strip scrolls. One scrolled to its end that gets wider (the
+    // sidebar hides, the window grows) or loses a tab goes back with it:
+    // Windows leaves it past its end, with a gap before `+`.
+    let room = computed(move || (content.get() - width.get()).max(0.0));
+    effect(move || {
+        let room = room.get();
+        if offset.get_untracked() > room + 0.5 {
+            strip.scroll_to(Point::new(px(room), px(0.0)), false);
+        }
+    });
     // Whether tabs hide past the left and the right edge.
     let hides = computed(move || {
-        let room = (content.get() - width.get()).max(0.0);
+        let room = room.get();
         let at = offset.get().min(room);
         (at > 1.0, at < room - 1.0)
     });
@@ -1843,7 +1859,8 @@ pub fn tabs() -> impl IntoElement {
                     commands::run(store, "new-note")
                 })
                 .flex_shrink_0()
-                .ml_1(),
+                .ml_1()
+                .mr(px(TAB_BAR_END)),
             ),
     );
     // The line under the bar is behind the tabs: the open note's covers it
@@ -1903,8 +1920,7 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
         .items_center()
         .flex_shrink_0()
         .h(px(ui::TOP_BAR))
-        .min_w(px(112.0))
-        .max_w(px(224.0))
+        .w(px(TAB_WIDTH))
         .pr_1p5()
         .border_r_1()
         .border_b_1()

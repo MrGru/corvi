@@ -368,11 +368,11 @@ fn header(
                     siblings,
                     |(f, _, _)| f.clone(),
                     move |v, _| {
-                        let (f, label, layout) = v.get_untracked();
+                        let (f, _, layout) = v.get_untracked();
                         let f2 = stored(f.clone());
                         ui::tab(
                             layout_icon(layout),
-                            label,
+                            move || SharedString::from(v.with(|(_, label, _)| label.clone())),
                             move || file.with(|cur| f2.with(|f2| cur == f2)),
                             move || {
                                 store.show_page(crate::store::Main::View(f.clone()));

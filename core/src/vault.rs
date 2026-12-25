@@ -82,7 +82,9 @@ pub struct FileEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashEntry {
     pub id: String,
+    /// The file, or the folder when several went at once.
     pub path: String,
+    pub files: usize,
     pub deleted_ms: i64,
 }
 
@@ -443,9 +445,43 @@ impl Vault {
         Ok(())
     }
 
+    /// The path of the folder `from` once it is called `name` (cleaned up).
+    pub fn folder_path(&self, from: &str, name: &str) -> String {
+        let name = sanitize_name(name);
+        match from.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{name}"),
+            None => name,
+        }
+    }
+
+    /// Gives the folder `from` the name `name`, where it is; returns its new
+    /// path. The history of its notes goes with it.
+    pub fn rename_folder(&self, from: &str, name: &str) -> io::Result<String> {
+        let to = self.folder_path(from, name);
+        if to == from {
+            return Ok(to);
+        }
+        self.rename(from, &to)?;
+        let (old, new) = (encode(&format!("{from}/")), encode(&format!("{to}/")));
+        for e in fs::read_dir(self.meta("history"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let kept = text::nfc(&e.file_name().to_string_lossy());
+            if let Some(rest) = kept.strip_prefix(&old) {
+                let dest = self.meta("history").join(format!("{new}{rest}"));
+                if !dest.exists() {
+                    let _ = fs::rename(e.path(), dest);
+                }
+            }
+        }
+        Ok(to)
+    }
+
     // -- trash ------------------------------------------------------------
 
-    /// Moves a note to `.notes/trash`, restorable.
+    /// Moves a note, or a folder with all in it, to `.notes/trash`, restorable.
     pub fn trash(&self, rel: &str) -> io::Result<TrashEntry> {
         if self.read_only {
             return Err(io::Error::new(
@@ -463,9 +499,12 @@ impl Vault {
         let dest = self.meta("trash").join(&id).join(rel);
         fs::create_dir_all(dest.parent().expect("has parent"))?;
         fs::rename(self.abs(rel)?, &dest)?;
+        let mut files = Vec::new();
+        collect_files(&dest, "", &mut files);
         Ok(TrashEntry {
             id,
             path: rel.to_owned(),
+            files: files.len().max(1),
             deleted_ms: ms,
         })
     }
@@ -484,26 +523,48 @@ impl Vault {
                 .unwrap_or(0);
             let mut files = Vec::new();
             collect_files(&d.path(), "", &mut files);
-            for path in files {
-                out.push(TrashEntry {
-                    id: id.clone(),
-                    path,
-                    deleted_ms,
-                });
-            }
+            let path = match files.as_slice() {
+                [] => continue,
+                [file] => file.clone(),
+                [first, rest @ ..] => {
+                    let mut dir = first.rsplit_once('/').map_or("", |(d, _)| d);
+                    while !dir.is_empty() && !rest.iter().all(|f| moved_path(f, dir, "").is_some())
+                    {
+                        dir = dir.rsplit_once('/').map_or("", |(d, _)| d);
+                    }
+                    dir.to_owned()
+                }
+            };
+            out.push(TrashEntry {
+                id,
+                path,
+                files: files.len(),
+                deleted_ms,
+            });
         }
         out.sort_by(|a, b| b.deleted_ms.cmp(&a.deleted_ms));
         out
     }
 
-    /// Puts a trashed note back; if its path is taken now, under a new name.
+    /// Puts a trashed note or folder back; if its path is taken now, under a
+    /// new name.
     pub fn restore(&self, entry: &TrashEntry) -> io::Result<String> {
         let src = self.meta("trash").join(&entry.id).join(&entry.path);
-        let rel = if self.exists(&entry.path) {
-            let (folder, file) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
-            self.unique_path(folder, file.trim_end_matches(".md"))
-        } else {
+        let rel = if !self.exists(&entry.path) {
             entry.path.clone()
+        } else if let Some(stem) = entry.path.strip_suffix(".md") {
+            let (folder, name) = stem.rsplit_once('/').unwrap_or(("", stem));
+            self.unique_path(folder, name)
+        } else {
+            // A folder, or a view's `.json`.
+            let (stem, ext) = match entry.path.strip_suffix(".json") {
+                Some(stem) => (stem, ".json"),
+                None => (entry.path.as_str(), ""),
+            };
+            (2..)
+                .map(|n| format!("{stem} {n}{ext}"))
+                .find(|p| !self.exists(p))
+                .expect("some number is free")
         };
         let dest = self.abs(&rel)?;
         if let Some(p) = dest.parent() {
@@ -912,6 +973,13 @@ fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
+/// Where `path` is once the note or folder `from` is at `to`: itself, a place
+/// in it (`note.md#heading`) or something under it. None: it did not move.
+pub fn moved_path(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = path.strip_prefix(from)?;
+    (rest.is_empty() || rest.starts_with(['/', '#'])).then(|| format!("{to}{rest}"))
+}
+
 fn encode(rel: &str) -> String {
     rel.replace('%', "%25").replace('/', "%2F")
 }
@@ -1042,6 +1110,26 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_goes_to_the_trash_and_back_whole() {
+        let (d, v) = temp_vault("trash-folder");
+        v.save("P/Q/a.md", "a", None).unwrap();
+        v.save("P/Q/R/b.md", "b", None).unwrap();
+        fs::create_dir_all(d.join("P/Q/Trống")).unwrap();
+        v.trash("P/Q").unwrap();
+        assert!(!v.exists("P/Q") && v.exists("P"));
+        let list = v.list_trash();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].path.as_str(), list[0].files), ("P/Q", 2));
+        // Its place is taken: beside it, never into it.
+        v.save("P/Q/a.md", "new", None).unwrap();
+        assert_eq!(v.restore(&list[0]).unwrap(), "P/Q 2");
+        assert_eq!(v.read("P/Q/a.md").unwrap().text, "new");
+        assert_eq!(v.read("P/Q 2/R/b.md").unwrap().text, "b");
+        assert!(d.join("P/Q 2/Trống").is_dir());
+        assert!(v.list_trash().is_empty());
+    }
+
+    #[test]
     fn history_and_restore_make_a_new_version() {
         let (_d, v) = temp_vault("hist");
         let r = v.save("h.md", "v1", None).unwrap();
@@ -1059,7 +1147,10 @@ mod tests {
         let (d, v) = temp_vault("untitled");
         let a = v.create_untitled("").unwrap();
         let b = v.create_untitled("").unwrap();
-        assert!(a != b && !a.contains('/') && a.starts_with("Untitled "), "{a} {b}");
+        assert!(
+            a != b && !a.contains('/') && a.starts_with("Untitled "),
+            "{a} {b}"
+        );
         for p in [&a, &b] {
             let title = md::parse("Dòng đầu", p.trim_end_matches(".md")).title;
             assert_eq!(title, "Dòng đầu", "{p}");

@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{
     md,
     text::{fold, fold_with_map, nfc, words},
-    vault::Vault,
+    vault::{Vault, moved_path},
 };
 
 const SCHEMA_VERSION: i64 = 6; // 6: a given `title`, and unnamed notes' first line
@@ -265,7 +265,9 @@ impl Index {
             Ok(NoteRow {
                 path: r.get(0)?,
                 title: r.get(1)?,
-                icon: r.get::<_, Option<String>>(2)?.filter(|i| !i.trim().is_empty()),
+                icon: r
+                    .get::<_, Option<String>>(2)?
+                    .filter(|i| !i.trim().is_empty()),
             })
         })?
         .collect()
@@ -894,6 +896,106 @@ impl Index {
     }
 }
 
+impl Index {
+    /// Gives the folder `from` the name `name`: its notes move with it, the
+    /// links and views that name it follow. Returns its new path, how many
+    /// notes had links to change and how many of those could not be written.
+    pub fn rename_folder(
+        &mut self,
+        vault: &Vault,
+        from: &str,
+        name: &str,
+    ) -> std::result::Result<(String, usize, usize), String> {
+        let edits = |to: &str| {
+            self.edit_links(vault, "%/%", |src, target| {
+                // By name alone a link still finds its note.
+                if !target.contains('/') {
+                    return None;
+                }
+                let Ok(Resolved::One(note)) = self.resolve(src, target) else {
+                    return None;
+                };
+                let note = moved_path(&note, from, to)?;
+                let src = moved_path(src, from, to).unwrap_or_else(|| src.to_owned());
+                let bare = target.strip_suffix(".md").unwrap_or(target);
+                // Still right, seen from where its own note is.
+                if join_rel(&src, bare).is_some_and(|p| fold(&p) == path_key(&note)) {
+                    return None;
+                }
+                Some(if target.ends_with(".md") {
+                    note
+                } else {
+                    note.strip_suffix(".md").unwrap_or(&note).to_owned()
+                })
+            })
+        };
+        let to = vault.folder_path(from, name);
+        let plan = edits(&to).map_err(|e| e.to_string())?;
+        vault.rename_folder(from, name).map_err(|e| e.to_string())?;
+        // It moved: from here on nothing stops halfway.
+        let plan: Vec<_> = plan
+            .into_iter()
+            .map(|(p, text)| (moved_path(&p, from, &to).unwrap_or(p), text))
+            .collect();
+        let changed = write_all(vault, &plan);
+        crate::views::follow_folder(vault, from, &to);
+        let _ = self.sync(vault, |_, _| {});
+        Ok((to, plan.len(), plan.len() - changed))
+    }
+
+    /// Points the `![[view:from]]` of every note at the view's new name;
+    /// returns how many notes changed.
+    pub fn rename_view_embeds(&mut self, vault: &Vault, from: &str, to: &str) -> Result<usize> {
+        let plan = self.edit_links(vault, "view:%", |_, target| {
+            let name = target.strip_prefix("view:")?;
+            (fold(name.trim()) == fold(from)).then(|| format!("view:{to}"))
+        })?;
+        let changed = write_all(vault, &plan);
+        self.sync(vault, |_, _| {})?;
+        Ok(changed)
+    }
+
+    /// The notes with a link whose target is `LIKE` `like` that `map` (the
+    /// note the link is in, its target) changes: (path, new text).
+    fn edit_links(
+        &self,
+        vault: &Vault,
+        like: &str,
+        map: impl Fn(&str, &str) -> Option<String>,
+    ) -> Result<Vec<(String, String)>> {
+        let mut st = self.db.prepare(
+            "SELECT DISTINCT s.path, l.line FROM links l JOIN notes s ON s.id = l.src
+             WHERE l.raw_target LIKE ? ORDER BY s.path, l.line",
+        )?;
+        let rows: Vec<(String, i64)> = st
+            .query_map([like], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        let mut out = Vec::new();
+        for lines in rows.chunk_by(|a, b| a.0 == b.0) {
+            let path = &lines[0].0;
+            let Ok(doc) = vault.read(path) else { continue };
+            let text = lines.iter().fold(doc.text.clone(), |text, (_, line)| {
+                rewrite_links(&text, *line as usize, |t| map(path, t))
+            });
+            if text != doc.text {
+                out.push((path.clone(), text));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Writes the notes of a plan; returns how many it could.
+fn write_all(vault: &Vault, plan: &[(String, String)]) -> usize {
+    plan.iter()
+        .filter(|(path, text)| {
+            vault
+                .read(path)
+                .is_ok_and(|doc| vault.save(path, text, Some(doc.rev)).is_ok())
+        })
+        .count()
+}
+
 /// Points `[[from#heading]]` links at `to` instead (its stem, an alias
 /// kept): (path, new text) for each note that changes. Markdown links
 /// with anchors are left alone.
@@ -1443,7 +1545,10 @@ mod tests {
         );
         // Merging Gốc into Đích: links to Gốc go to Đích, anchors kept.
         let plan = idx.rename_plan(&v, "Gốc.md", "Đích.md").unwrap();
-        assert_eq!(plan[0].1, "Xem [[Đích#Mục]] và [[Đích#mục|đây]], [[Đích#Khác]], [[Đích]].\n");
+        assert_eq!(
+            plan[0].1,
+            "Xem [[Đích#Mục]] và [[Đích#mục|đây]], [[Đích#Khác]], [[Đích]].\n"
+        );
     }
 
     #[test]
@@ -1576,6 +1681,69 @@ project mới
             .rename_plan(&v, "Ideas/Ý tưởng.md", "Ideas/Mới.md")
             .unwrap();
         assert!(edits[0].1.contains("[rel](Ideas/Mới.md)"), "{}", edits[0].1);
+    }
+
+    #[test]
+    fn a_renamed_folder_takes_its_links_views_and_history_along() {
+        let (v, mut idx) = seeded("rename-folder");
+        v.save(
+            "Cũ/a.md",
+            "[[Cũ/Sâu/b]] [b](Sâu/b.md) [[b]] [[../Cũ/a]]\n",
+            None,
+        )
+        .unwrap();
+        let rev = v.save("Cũ/Sâu/b.md", "1", None).unwrap();
+        v.save("Cũ/Sâu/b.md", "2", Some(rev)).unwrap();
+        v.save("Cũ 2/c.md", "c", None).unwrap();
+        let out = "[[Cũ/a#Mục|đây]] [a](Cũ/a.md) [[Cũ 2/c]] ![[view:bảng cũ]]\n";
+        v.save("Ngoài.md", out, None).unwrap();
+        let view = |folder: &str| crate::views::ViewDef {
+            version: 1,
+            name: "Bảng cũ".into(),
+            folder: Some(folder.into()),
+            ..Default::default()
+        };
+        crate::views::save(&v, "x", &view("Cũ/Sâu")).unwrap();
+        crate::views::save(&v, "y", &view("Cũ 2")).unwrap();
+        idx.sync(&v, |_, _| {}).unwrap();
+
+        assert!(idx.rename_folder(&v, "Cũ", "cũ 2").is_err(), "it is taken");
+        assert_eq!(
+            idx.rename_folder(&v, "Cũ", "Mới/Tinh").unwrap(),
+            ("Mới Tinh".into(), 2, 0)
+        );
+        assert!(!v.exists("Cũ"));
+        assert_eq!(
+            v.read("Mới Tinh/a.md").unwrap().text,
+            "[[Mới Tinh/Sâu/b]] [b](Sâu/b.md) [[b]] [[Mới Tinh/a]]\n"
+        );
+        assert_eq!(
+            v.read("Ngoài.md").unwrap().text,
+            "[[Mới Tinh/a#Mục|đây]] [a](Mới%20Tinh/a.md) [[Cũ 2/c]] ![[view:bảng cũ]]\n"
+        );
+        assert_eq!(v.history("Mới Tinh/Sâu/b.md").len(), 1);
+        let folders: Vec<_> = crate::views::load(&v)
+            .into_iter()
+            .map(|(_, d)| d.unwrap().folder.unwrap())
+            .collect();
+        assert_eq!(folders, ["Mới Tinh/Sâu", "Cũ 2"]);
+
+        assert_eq!(
+            idx.rename_view_embeds(&v, "Bảng cũ", "Bảng mới").unwrap(),
+            1
+        );
+        assert!(
+            v.read("Ngoài.md")
+                .unwrap()
+                .text
+                .contains("![[view:Bảng mới]]")
+        );
+        // Only its letters' case changes.
+        assert_eq!(
+            idx.rename_folder(&v, "Mới Tinh", "mới tinh").unwrap().0,
+            "mới tinh"
+        );
+        assert!(v.folders().contains(&"mới tinh".to_owned()));
     }
 
     #[test]

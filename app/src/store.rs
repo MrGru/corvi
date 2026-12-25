@@ -14,7 +14,7 @@ use corvi_core::{
     Index, Rev, SaveError, Vault,
     index::{Hit, LinkRow, NoteRow, Resolved, TaskRow},
     md::{self, Heading},
-    vault::{TrashEntry, Version},
+    vault::{META, TrashEntry, Version, moved_path},
     views::{self, Record, ViewDef},
 };
 use nsh_core::prelude::*;
@@ -56,8 +56,12 @@ pub enum Overlay {
     Palette,
     /// Search the whole vault.
     Search,
-    /// Name a new folder, made inside `Store::folder_in`.
+    /// Name a new folder, made inside `Store::subject`.
     NewFolder,
+    /// Rename the folder `Store::subject`.
+    RenameFolder,
+    /// Rename the view saved as `Store::subject`.
+    RenameView,
     /// Pick a folder for the open note.
     Move,
     History,
@@ -69,10 +73,6 @@ pub enum Overlay {
     Extract,
     /// Merge another note into the open one.
     Merge,
-    /// Name and save the layout.
-    SaveWorkspace,
-    /// Switch to a saved layout.
-    Workspaces,
     /// The shortcuts, to change.
     Keys,
 }
@@ -226,8 +226,9 @@ pub struct Store {
     pub notes: Signal<Vec<NoteRow>>,
     /// The vault's folders, empty ones too.
     pub folders: Signal<Vec<String>>,
-    /// The folder the New Folder dialog makes its folder in.
-    pub folder_in: Signal<String>,
+    /// What the open dialog is about: the folder to make one in or to
+    /// rename, or a view's file.
+    pub subject: Signal<String>,
     /// The open note and its title as typed so far, while its title follows
     /// its first line; read it with [`Store::title_of`].
     live_title: Signal<Option<(String, String)>>,
@@ -336,20 +337,6 @@ const SAVE_MAX_WAIT_MS: f64 = 2000.0;
 const LAST_VAULT: &str = "corvi.last-vault";
 const SETTINGS: &str = "corvi.settings";
 const FAVORITES: &str = "favorites.json";
-const WORKSPACES: &str = "workspaces.json";
-
-/// A saved layout: the tabs, the notes in the panes and which bars show.
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Workspace {
-    pub name: String,
-    pub tabs: Vec<String>,
-    pub open: Option<String>,
-    pub side: Option<String>,
-    pub side_below: bool,
-    pub sidebar: bool,
-    pub inspector: bool,
-}
 
 /// Words and characters of the body (frontmatter left out); a character is
 /// what a person sees, so line breaks and tabs do not count.
@@ -384,6 +371,19 @@ pub fn stem_of(path: &str) -> &str {
         .next()
         .unwrap_or(path)
         .trim_end_matches(".md")
+}
+
+/// What people call the file or folder `path` under `root` (the vault, or an
+/// entry of its trash): a view goes by the name in its file.
+fn spoken_path(root: &std::path::Path, path: &str) -> String {
+    if !path.starts_with(&format!("{META}/views/")) {
+        return path.to_owned();
+    }
+    let name = std::fs::read_to_string(root.join(path))
+        .ok()
+        .and_then(|s| Some(serde_json::from_str::<ViewDef>(&s).ok()?.name))
+        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned());
+    tf!("Bộ sưu tập {name}", name = name)
 }
 
 /// The first lines of a note's body (no frontmatter, no first H1), at
@@ -437,7 +437,7 @@ impl Store {
             read_only: signal(false),
             notes: signal(Vec::new()),
             folders: signal(Vec::new()),
-            folder_in: signal(String::new()),
+            subject: signal(String::new()),
             live_title: signal(None),
             keys_rev: signal(0),
             tags: signal(Vec::new()),
@@ -573,123 +573,6 @@ impl Store {
     pub fn current_text(&self) -> String {
         self.sync_rich();
         self.text.get()
-    }
-
-    /// The vault's saved layouts (`.notes/workspaces.json`).
-    pub async fn workspaces(&self) -> Vec<Workspace> {
-        let Some(engine) = self.engine() else {
-            return Vec::new();
-        };
-        with_engine(engine, |e| {
-            std::fs::read_to_string(
-                e.vault
-                    .root()
-                    .join(corvi_core::vault::META)
-                    .join(WORKSPACES),
-            )
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
-        })
-        .await
-    }
-
-    async fn write_workspaces(&self, all: Vec<Workspace>) -> Result<(), String> {
-        let Some(engine) = self.engine() else {
-            return Ok(());
-        };
-        with_engine(engine, move |e| {
-            let file = e
-                .vault
-                .root()
-                .join(corvi_core::vault::META)
-                .join(WORKSPACES);
-            corvi_core::vault::write_atomic(
-                &file,
-                serde_json::to_string_pretty(&all)
-                    .unwrap_or_default()
-                    .as_bytes(),
-            )
-            .map_err(|e| e.to_string())
-        })
-        .await
-    }
-
-    /// Saves the layout as `name`, over one of that name.
-    pub fn save_workspace(&self, name: String) {
-        let this = *self;
-        let ws = Workspace {
-            name: name.clone(),
-            tabs: self.tabs.get_untracked(),
-            open: self.open_path(),
-            side: self.side.get_untracked(),
-            side_below: self.side_below.get_untracked(),
-            sidebar: self.sidebar_open.get_untracked(),
-            inspector: self.inspector_open.get_untracked(),
-        };
-        self.spawn(async move {
-            let mut all = this.workspaces().await;
-            all.retain(|w| w.name != name);
-            all.push(ws);
-            match this.write_workspaces(all).await {
-                Ok(()) => this.say(tf!("Đã lưu workspace “{name}”.", name = name), false),
-                Err(e) => this.say(tf!("Không lưu được workspace: {e}", e = e), true),
-            }
-        });
-    }
-
-    /// Switches to the saved layout `name`; notes gone since are left out.
-    pub fn open_workspace(&self, name: String) {
-        let this = *self;
-        self.spawn(async move {
-            let Some(ws) = this.workspaces().await.into_iter().find(|w| w.name == name) else {
-                return;
-            };
-            // On disk now, not as the index last saw it.
-            let Some(engine) = this.engine() else { return };
-            let wanted: Vec<String> = ws
-                .tabs
-                .iter()
-                .chain(&ws.side)
-                .chain(&ws.open)
-                .cloned()
-                .collect();
-            let here: Vec<String> = with_engine(engine, move |e| {
-                wanted
-                    .into_iter()
-                    .filter(|p| e.vault.root().join(p).is_file())
-                    .collect()
-            })
-            .await;
-            let exists = |p: &String| here.contains(p);
-            let tabs: Vec<String> = ws.tabs.iter().filter(|p| exists(p)).cloned().collect();
-            let missing = ws.tabs.len() - tabs.len();
-            this.sidebar_open.set(ws.sidebar);
-            this.inspector_open.set(ws.inspector);
-            this.side_below.set(ws.side_below);
-            this.side.set(ws.side.filter(|p| exists(p)));
-            this.main.set(Main::Note);
-            this.tabs.set(tabs.clone());
-            this.temp.set(None);
-            match ws
-                .open
-                .filter(|p| exists(p))
-                .or_else(|| tabs.first().cloned())
-            {
-                Some(p) => this.open(p),
-                None => this.say(tr("Các note của workspace này không còn."), false),
-            }
-            if missing > 0 {
-                this.say(
-                    tf!(
-                        "Workspace “{name}”: bỏ qua {missing} note không còn trong kho.",
-                        name = name,
-                        missing = missing
-                    ),
-                    false,
-                );
-            }
-        });
     }
 
     /// A note's whole text: the open note's as last typed, else the file's.
@@ -1209,6 +1092,10 @@ impl Store {
                 None => break None,
                 Some(p) if p == here => {}
                 Some((Main::Note, Some(p))) if !exists(&p) => {}
+                Some((Main::View(f), _))
+                    if !self
+                        .views
+                        .with_untracked(|v| v.iter().any(|(x, _)| *x == f)) => {}
                 Some(p) => break Some(p),
             }
         };
@@ -1730,24 +1617,28 @@ impl Store {
     /// The folded headings of the note `path` (their `rich::heading_key`s),
     /// kept per note and vault between runs.
     pub fn fold_keys(&self, path: &str) -> Vec<String> {
-        nsh_core::storage::Storage::get_item(&self.folds_key())
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, Vec<String>>>(&s).ok())
-            .and_then(|mut m| m.remove(path))
-            .unwrap_or_default()
+        self.all_folds().remove(path).unwrap_or_default()
     }
 
     pub fn set_fold_keys(&self, path: &str, keys: Vec<String>) {
-        let key = self.folds_key();
-        let mut all: BTreeMap<String, Vec<String>> = nsh_core::storage::Storage::get_item(&key)
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut all = self.all_folds();
         if keys.is_empty() {
             all.remove(path);
         } else {
             all.insert(path.to_owned(), keys);
         }
+        self.save_folds(all);
+    }
+
+    fn all_folds(&self) -> BTreeMap<String, Vec<String>> {
+        nsh_core::storage::Storage::get_item(&self.folds_key())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_folds(&self, all: BTreeMap<String, Vec<String>>) {
         let _ = nsh_core::storage::Storage::set_item(
-            &key,
+            &self.folds_key(),
             serde_json::to_string(&all).unwrap_or_default(),
         );
         self.fold_rev.update(|r| *r += 1);
@@ -2457,43 +2348,186 @@ impl Store {
         });
     }
 
-    /// Moves a note, open or not, to the vault's trash.
+    /// Gives the folder `from` the name `name`; its notes, open or not, and
+    /// what names them follow.
+    pub fn rename_folder(&self, from: String, name: String) {
+        let this = *self;
+        self.spawn(async move {
+            let Some(engine) = this.engine() else { return };
+            this.flush().await;
+            if this.open_path().is_some() && this.save_state.get_untracked() != SaveState::Saved {
+                this.say(tr("Note chưa lưu được: xử lý xong rồi hãy đổi tên."), true);
+                return;
+            }
+            // As in `rename_open`: no save to the old place meanwhile.
+            this.saving.replace(true);
+            let before = this.current_text();
+            let (open, f) = (this.open_path(), from.clone());
+            let result = with_engine(engine, move |e| {
+                let (to, changed, failed) = e.index.rename_folder(&e.vault, &f, &name)?;
+                let open = open.map(|p| moved_path(&p, &f, &to).unwrap_or(p));
+                let doc = open.and_then(|p| e.vault.read(&p).ok().map(|d| (p, d)));
+                Ok::<_, String>((to, changed, failed, doc))
+            })
+            .await;
+            this.saving.replace(false);
+            match result {
+                Ok((to, changed, failed, doc)) => {
+                    let now = this.open_path();
+                    batch(|| {
+                        this.moved(&from, &to);
+                        if let Some((path, doc)) = doc.filter(|(path, _)| {
+                            now.is_some_and(|p| moved_path(&p, &from, &to).unwrap_or(p) == *path)
+                        }) {
+                            this.put_moved(&path, doc, &before);
+                        }
+                    });
+                    if failed == 0 {
+                        this.say(
+                            tf!(
+                                "Đã đổi tên, cập nhật liên kết trong {changed} note.",
+                                changed = changed
+                            ),
+                            false,
+                        );
+                    } else {
+                        this.say(
+                            tf!(
+                                "Đã đổi tên, nhưng không sửa được liên kết trong {n} note.",
+                                n = failed
+                            ),
+                            true,
+                        );
+                    }
+                    this.refresh_lists().await;
+                    if let Some(p) = this.open_path() {
+                        this.refresh_inspector(p).await;
+                    }
+                }
+                Err(e) => {
+                    this.say(tf!("Không đổi tên được: {e}", e = e), true);
+                    this.flush().await;
+                }
+            }
+        });
+    }
+
+    /// Calls the view saved as `file` `name`; notes that embed it follow.
+    pub fn rename_view(&self, file: String, name: String) {
+        // Embeds are `![[view:Name]]`: none of what a link gives a meaning,
+        // and one view per name.
+        let name = corvi_core::vault::sanitize_name(&name);
+        if untracked(|| self.view_named(&name)).is_some_and(|f| f != file) {
+            self.say(tf!("Đã có bộ sưu tập tên “{name}”.", name = name), true);
+            return;
+        }
+        let this = *self;
+        self.spawn(async move {
+            let Some(engine) = this.engine() else { return };
+            this.flush().await;
+            let result = with_engine(engine, move |e| -> Result<(), String> {
+                let def = views::load(&e.vault).into_iter().find(|(f, _)| *f == file);
+                let (_, def) = def.ok_or("entity not found")?;
+                let mut def = def?;
+                let old = std::mem::replace(&mut def.name, name.clone());
+                views::save(&e.vault, &file, &def).map_err(|e| e.to_string())?;
+                e.index
+                    .rename_view_embeds(&e.vault, &old, &name)
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .await;
+            if let Err(e) = result {
+                this.say(tf!("Không đổi tên được: {e}", e = e), true);
+            }
+            this.refresh_lists().await;
+            // The open note may be one that embeds it.
+            this.reconcile().await;
+        });
+    }
+
+    /// Moves a saved view to the trash; the notes it shows stay.
+    pub fn trash_view(&self, file: String) {
+        if self.main.with_untracked(|m| *m == Main::View(file.clone())) {
+            self.main.set(Main::Note);
+        }
+        self.trash(format!("{META}/views/{file}"));
+    }
+
+    /// Moves a note, open or not, a folder with its notes or a view's file
+    /// to the vault's trash.
     pub fn trash(&self, path: String) {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
             this.flush().await;
             let p = path.clone();
-            match with_engine(engine, move |e| e.vault.trash(&p)).await {
-                Ok(_) => {
-                    this.say(tf!("Đã chuyển “{path}” vào thùng rác.", path = path), false);
-                    if this.side.with_untracked(|s| s.as_ref() == Some(&path)) {
+            let result = with_engine(engine, move |e| {
+                let name = spoken_path(e.vault.root(), &p);
+                e.vault.trash(&p).map(|_| name)
+            })
+            .await;
+            match result {
+                Ok(name) => {
+                    this.say(tf!("Đã chuyển “{path}” vào thùng rác.", path = name), false);
+                    let gone = |p: &String| moved_path(p, &path, "").is_some();
+                    if this.side.with_untracked(|s| s.as_ref().is_some_and(gone)) {
                         this.side.set(None);
                     }
-                    this.close_note(&path);
+                    let open = this.open_path();
+                    let mut close = this.tabs.get_untracked();
+                    close.retain(|p| gone(p) && Some(p) != open.as_ref());
+                    // Last: the tab shown next is one that stays.
+                    close.extend(open.filter(gone));
+                    for p in close {
+                        this.close_note(&p);
+                    }
                     this.reindex().await;
+                    if !path.ends_with(".md") {
+                        this.refresh_lists().await;
+                    }
                 }
                 Err(e) => this.say(tf!("Không xóa được: {e}", e = e), true),
             }
         });
     }
 
-    pub async fn trash_list(&self) -> Vec<TrashEntry> {
+    /// What is in the trash, and what each is called.
+    pub async fn trash_list(&self) -> Vec<(TrashEntry, String)> {
         let Some(engine) = self.engine() else {
             return Vec::new();
         };
-        with_engine(engine, |e| e.vault.list_trash()).await
+        with_engine(engine, |e| {
+            let trash = e.vault.root().join(META).join("trash");
+            let named = |t: TrashEntry| {
+                let name = spoken_path(&trash.join(&t.id), &t.path);
+                (t, name)
+            };
+            e.vault.list_trash().into_iter().map(named).collect()
+        })
+        .await
     }
 
     pub fn restore_trash(&self, entry: TrashEntry) {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            match with_engine(engine, move |e| e.vault.restore(&entry)).await {
-                Ok(rel) => {
-                    this.say(tf!("Đã khôi phục “{rel}”.", rel = rel), false);
+            let result = with_engine(engine, move |e| {
+                let rel = e.vault.restore(&entry)?;
+                let name = spoken_path(e.vault.root(), &rel);
+                Ok::<_, std::io::Error>((rel, name))
+            })
+            .await;
+            match result {
+                Ok((rel, name)) => {
+                    this.say(tf!("Đã khôi phục “{rel}”.", rel = name), false);
                     this.reindex().await;
-                    this.open_kept(rel);
+                    if rel.ends_with(".md") {
+                        this.open_kept(rel);
+                    } else {
+                        this.unfold(&rel);
+                        this.refresh_lists().await;
+                    }
                 }
                 Err(e) => this.say(tf!("Không khôi phục được: {e}", e = e), true),
             }
@@ -2562,6 +2596,7 @@ impl Store {
             // What is typed while the file moves is kept for its new place:
             // no save goes to the old one meanwhile.
             this.saving.replace(true);
+            let before = this.current_text();
             let from = path.clone();
             let shared = engine.clone();
             let result = with_engine(engine, move |e| -> Result<(String, usize, bool), String> {
@@ -2627,17 +2662,9 @@ impl Store {
             match result {
                 Ok((to, changed, titled)) => {
                     if let Some(doc) = doc.filter(|_| this.open_path().as_ref() == Some(&path)) {
-                        // The file's frontmatter, the body as typed until now.
-                        let now = this.current_text();
-                        let text = md::split_frontmatter(&doc.text).0.to_owned()
-                            + md::split_frontmatter(&now).1;
-                        let typed = text != doc.text;
                         batch(|| {
                             this.moved(&path, &to);
-                            this.put(&to, text, doc.rev);
-                            if typed {
-                                this.mark_dirty();
-                            }
+                            this.put_moved(&to, doc, &before);
                         });
                     } else if to != path {
                         this.moved(&path, &to);
@@ -2665,13 +2692,27 @@ impl Store {
         });
     }
 
-    /// The note at `from` is now at `to`: everything that names it follows.
+    /// Shows the open note from its file at `path`, `doc`, which was moved or
+    /// rewritten while the editor held `before`. What was typed since is kept
+    /// under the file's frontmatter, and saved.
+    fn put_moved(&self, path: &str, doc: corvi_core::vault::Doc, before: &str) {
+        let now = self.current_text();
+        if now == before {
+            self.put(path, doc.text, doc.rev);
+            return;
+        }
+        let text = md::split_frontmatter(&doc.text).0.to_owned() + md::split_frontmatter(&now).1;
+        self.put(path, text, doc.rev);
+        self.mark_dirty();
+    }
+
+    /// The note or folder at `from` is now at `to`: everything that names it,
+    /// or a note in it, follows.
     fn moved(&self, from: &str, to: &str) {
+        let at = |p: &str| moved_path(p, from, to);
         let fix = |p: &mut String| {
-            if p == from {
-                *p = to.to_owned();
-            } else if let Some(anchor) = p.strip_prefix(from).filter(|a| a.starts_with('#')) {
-                *p = format!("{to}{anchor}");
+            if let Some(new) = at(p) {
+                *p = new;
             }
         };
         batch(|| {
@@ -2679,8 +2720,17 @@ impl Store {
             self.temp.update(|t| t.iter_mut().for_each(fix));
             self.recent.update(|t| t.iter_mut().for_each(fix));
             self.side.update(|s| s.iter_mut().for_each(fix));
+            self.collapsed.update(|c| {
+                *c = std::mem::take(c)
+                    .into_iter()
+                    .map(|p| at(&p).unwrap_or(p))
+                    .collect()
+            });
         });
-        if self.pinned.with_untracked(|p| p.iter().any(|p| p == from)) {
+        if self
+            .pinned
+            .with_untracked(|p| p.iter().any(|p| at(p).is_some()))
+        {
             self.pinned.update(|t| t.iter_mut().for_each(fix));
             self.save_pinned();
         }
@@ -2689,17 +2739,24 @@ impl Store {
         }
         self.closed.with(|c| c.iter_mut().for_each(fix));
         self.spots.with(|s| {
-            if let Some(spot) = s.remove(from) {
-                s.insert(to.to_owned(), spot);
-            }
+            *s = std::mem::take(s)
+                .into_iter()
+                .map(|(p, spot)| (at(&p).unwrap_or(p), spot))
+                .collect()
         });
-        let folds = self.fold_keys(from);
-        if !folds.is_empty() {
-            self.set_fold_keys(from, Vec::new());
-            self.set_fold_keys(to, folds);
+        let folds = self.all_folds();
+        if folds.keys().any(|p| at(p).is_some()) {
+            self.save_folds(
+                folds
+                    .into_iter()
+                    .map(|(p, keys)| (at(&p).unwrap_or(p), keys))
+                    .collect(),
+            );
         }
-        if nsh_core::storage::Storage::get_item(&self.home_key()).as_deref() == Some(from) {
-            self.set_home(Some(to.to_owned()));
+        if let Some(home) =
+            nsh_core::storage::Storage::get_item(&self.home_key()).and_then(|h| at(&h))
+        {
+            self.set_home(Some(home));
         }
         let mut favs = self.favorites.get_untracked();
         favs.iter_mut().for_each(fix);

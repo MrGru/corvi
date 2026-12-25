@@ -8,7 +8,14 @@
   "root": "App",
   "theme": "theme.json",
   "locales": ["en", "vi"],
-  "icon": "icon.png",
+  "icon": {
+    "macos": "icon-macos.png",
+    "windows": "icon.png",
+    "linux": "icon.png",
+    "ios": "icon.png",
+    "android": "icon.png",
+    "web": "icon.png"
+  },
   "updater": { "github": "MrGru/corvi" },
   "schemes": [
     "corvi"

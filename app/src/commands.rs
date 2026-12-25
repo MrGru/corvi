@@ -199,8 +199,6 @@ pub const ALL: &[Cmd] = &[
         true,
     ),
     cmd("close-side", "Đóng pane bên", "Hiển thị", None, false),
-    cmd("save-workspace", "Lưu workspace…", "Hiển thị", None, false),
-    cmd("workspaces", "Chuyển workspace…", "Hiển thị", None, false),
     cmd("keys", "Phím tắt…", "Hiển thị", None, false),
     cmd(
         "note-window",
@@ -315,7 +313,7 @@ pub fn run(store: Store, id: &str) {
             }
         }
         "new-folder" => {
-            store.folder_in.set(String::new());
+            store.subject.set(String::new());
             store.overlay.set(Overlay::NewFolder);
         }
         "home" => match store.home() {
@@ -465,8 +463,6 @@ pub fn run(store: Store, id: &str) {
         ),
         "split" => store.side.set(store.open_path()),
         "close-side" => store.side.set(None),
-        "save-workspace" => store.overlay.set(Overlay::SaveWorkspace),
-        "workspaces" => store.overlay.set(Overlay::Workspaces),
         "keys" => store.overlay.set(Overlay::Keys),
         "note-window" => {
             if let Some(p) = store.open_path() {

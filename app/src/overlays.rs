@@ -80,6 +80,8 @@ pub fn overlays() -> impl IntoElement {
                                     Overlay::Palette => palette().into_element(),
                                     Overlay::Search => search().into_element(),
                                     Overlay::NewFolder => new_folder().into_element(),
+                                    Overlay::RenameFolder => rename_folder().into_element(),
+                                    Overlay::RenameView => rename_view().into_element(),
                                     Overlay::Move => move_note().into_element(),
                                     Overlay::History => history().into_element(),
                                     Overlay::Trash => trash().into_element(),
@@ -88,8 +90,6 @@ pub fn overlays() -> impl IntoElement {
                                     Overlay::Settings => settings::settings().into_element(),
                                     Overlay::Extract => extract().into_element(),
                                     Overlay::Merge => merge().into_element(),
-                                    Overlay::SaveWorkspace => save_workspace().into_element(),
-                                    Overlay::Workspaces => workspaces().into_element(),
                                     Overlay::Keys => keys().into_element(),
                                     Overlay::None => view().into_element(),
                                 })),
@@ -398,7 +398,7 @@ fn search() -> impl IntoElement {
 /// Names a folder and makes it, in the folder the command was given on.
 fn new_folder() -> impl IntoElement {
     let store = store();
-    let parent = store.folder_in.get_untracked();
+    let parent = store.subject.get_untracked();
     let name = signal(String::new());
     let into = parent.clone();
     let apply = move || {
@@ -604,10 +604,10 @@ fn history() -> impl IntoElement {
         ))
 }
 
-/// Notes moved to the trash; restoring never overwrites.
+/// Notes, folders and views moved to the trash; restoring never overwrites.
 fn trash() -> impl IntoElement {
     let store = store();
-    let entries = signal(Vec::<TrashEntry>::new());
+    let entries = signal(Vec::<(TrashEntry, String)>::new());
     spawn(async move {
         let e = store.trash_list().await;
         entries.set(e);
@@ -618,7 +618,7 @@ fn trash() -> impl IntoElement {
         .child(when(move || entries.with(Vec::is_empty), || ui::empty(tr("Thùng rác trống."))))
         .child(scroll().flex_1().child(view().p_2().child(each(
             move || entries.get(),
-            |e| e.id.clone(),
+            |(e, _)| e.id.clone(),
             move |e, _| {
                 view()
                     .flex_row()
@@ -626,11 +626,18 @@ fn trash() -> impl IntoElement {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .child(ui::row_label(move || SharedString::from(e.with(|e| e.path.clone()))))
-                    .child(ui::muted(move || SharedString::from(when_label(e.with(|e| e.deleted_ms)))))
+                    .child(ui::row_label(move || {
+                        SharedString::from(e.with(|(e, name)| match e.files {
+                            0 | 1 => name.clone(),
+                            n => tf!("{path} ({n} tệp)", path = name, n = n),
+                        }))
+                    }))
+                    .child(ui::muted(move || SharedString::from(when_label(e.with(|(e, _)| e.deleted_ms)))))
                     .child(ui::btn(tr("Khôi phục"), Variant::Outline, Size::Sm, move || {
+                        // The row is gone with the dialog.
+                        let entry = e.get().0;
                         store.overlay.set(Overlay::None);
-                        store.restore_trash(e.get());
+                        store.restore_trash(entry);
                     }))
             },
         ))))
@@ -729,35 +736,100 @@ fn rename() -> impl IntoElement {
         .map(|p| p.trim_end_matches(".md").to_owned())
         .unwrap_or_default();
     // A note nobody named yet is offered what it is called now.
-    let name = signal(match store.open_path() {
+    let offered = match store.open_path() {
         Some(p) if corvi_core::md::is_untitled(stem_of(&p)) => {
             let title = untracked(|| store.title_of(&p)).unwrap_or_default();
             let folder = p.rsplit_once('/').map(|(f, _)| format!("{f}/"));
             folder.unwrap_or_default() + &title.replace('/', "-")
         }
         _ => current.clone(),
+    };
+    rename_dialog(
+        tr("Đổi tên note"),
+        current,
+        offered,
+        tr(
+            "Gõ “Thư mục/Tên” để chuyển note sang thư mục khác. Các liên kết [[…]] trỏ tới note này được sửa theo; liên kết có bí danh giữ nguyên chữ hiển thị.",
+        ),
+        move |name| store.rename_open(name),
+    )
+}
+
+/// Renames the folder its row's menu was opened on.
+fn rename_folder() -> impl IntoElement {
+    let store = store();
+    let folder = store.subject.get_untracked();
+    let name = folder.rsplit('/').next().unwrap_or_default().to_owned();
+    rename_dialog(
+        tr("Đổi tên thư mục"),
+        name.clone(),
+        name,
+        tr("Các liên kết và bộ sưu tập trỏ vào thư mục này được sửa theo."),
+        move |name| store.rename_folder(folder.clone(), name),
+    )
+}
+
+/// Renames the view its row's menu was opened on.
+fn rename_view() -> impl IntoElement {
+    let store = store();
+    let file = store.subject.get_untracked();
+    let name = store.views.with_untracked(|v| {
+        v.iter()
+            .find(|(f, _)| *f == file)
+            .and_then(|(_, d)| Some(d.as_ref().ok()?.name.clone()))
+            .unwrap_or_default()
     });
+    rename_dialog(
+        tr("Đổi tên bộ sưu tập"),
+        name.clone(),
+        name,
+        tr("Các note nhúng bộ sưu tập này được sửa theo."),
+        move |name| store.rename_view(file.clone(), name),
+    )
+}
+
+/// Asks for a new name, `offered` to begin with; `current` is no new one.
+fn rename_dialog(
+    title: &'static str,
+    current: String,
+    offered: String,
+    hint: &'static str,
+    apply: impl Fn(String) + Clone + 'static,
+) -> impl IntoElement {
+    let store = store();
+    let name = signal(offered);
     let apply = move || {
-        let n = name.get_untracked();
-        if n.trim().is_empty() {
+        let n = name.get_untracked().trim().to_owned();
+        if n.is_empty() {
             return;
         }
         store.overlay.set(Overlay::None);
-        store.rename_open(n.trim().to_owned());
+        apply(n);
     };
-    view().child(header(tr("Đổi tên note"))).child(
+    let submit = apply.clone();
+    view().child(header(title)).child(
         view()
             .p_4()
             .gap_3()
-            .child(ui::field(tr("Tên mới"), name).test_id("rename-field").auto_focus(true).on_submit(move |_: &str| apply()))
-            .child(ui::muted(tr("Gõ “Thư mục/Tên” để chuyển note sang thư mục khác. Các liên kết [[…]] trỏ tới note này được sửa theo; liên kết có bí danh giữ nguyên chữ hiển thị.")))
+            .child(
+                ui::field(tr("Tên mới"), name)
+                    .test_id("rename-field")
+                    .auto_focus(true)
+                    .on_submit(move |_: &str| submit()),
+            )
+            .child(ui::muted(hint))
             .child(
                 view()
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(ui::btn(tr("Hủy"), Variant::Ghost, Size::Md, move || store.overlay.set(Overlay::None)))
-                    .child(ui::btn(tr("Đổi tên"), Variant::Primary, Size::Md, apply).disabled(move || name.with(|n| n.trim().is_empty() || *n == current))),
+                    .child(ui::btn(tr("Hủy"), Variant::Ghost, Size::Md, move || {
+                        store.overlay.set(Overlay::None)
+                    }))
+                    .child(
+                        ui::btn(tr("Đổi tên"), Variant::Primary, Size::Md, apply)
+                            .disabled(move || name.with(|n| n.trim().is_empty() || *n == current)),
+                    ),
             ),
     )
 }
@@ -929,78 +1001,6 @@ fn merge() -> impl IntoElement {
                 .into_element()
         }
     })
-}
-
-/// Names the current layout and saves it.
-fn save_workspace() -> impl IntoElement {
-    let store = store();
-    let name = signal(String::new());
-    let apply = move || {
-        let n = name.get_untracked();
-        if n.trim().is_empty() {
-            return;
-        }
-        store.overlay.set(Overlay::None);
-        store.save_workspace(n.trim().to_owned());
-    };
-    view().child(header(tr("Lưu workspace"))).child(
-        view()
-            .p_4()
-            .gap_3()
-            .child(
-                ui::field(tr("Tên workspace"), name)
-                    .test_id("workspace-name")
-                    .auto_focus(true)
-                    .on_submit(move |_: &str| apply()),
-            )
-            .child(ui::muted(tr(
-                "Giữ các tab, note đang mở, pane bên và thanh nào đang hiện. Cùng tên thì ghi đè.",
-            )))
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .child(ui::btn(tr("Hủy"), Variant::Ghost, Size::Md, move || {
-                        store.overlay.set(Overlay::None)
-                    }))
-                    .child(
-                        ui::btn(tr("Lưu"), Variant::Primary, Size::Md, apply)
-                            .disabled(move || name.with(|n| n.trim().is_empty())),
-                    ),
-            ),
-    )
-}
-
-/// The saved layouts; choosing one switches to it.
-fn workspaces() -> impl IntoElement {
-    let store = store();
-    let items = signal(Vec::<CommandItem>::new());
-    store.spawn(async move {
-        let all = store.workspaces().await;
-        items.set(
-            all.into_iter()
-                .map(|w| {
-                    let n = w.tabs.len();
-                    CommandItem::new(w.name.clone(), format!("{} · {n} tab", w.name))
-                })
-                .collect(),
-        );
-    });
-    command()
-        .items(move || items.get())
-        .placeholder(tr("Chuyển sang workspace…"))
-        .auto_focus(true)
-        .accessibility_label(tr("Chọn workspace"))
-        .search_class(SEARCH_CLASS)
-        .item_class(ITEM_CLASS)
-        .on_select(move |id: &SharedString| {
-            store.overlay.set(Overlay::None);
-            store.open_workspace(id.to_string());
-        })
-        .on_cancel(move || store.overlay.set(Overlay::None))
-        .empty(ui::muted(tr("Chưa lưu workspace nào. Dùng lệnh “Lưu workspace…”.")).p_4())
-        .h(px(320.0))
 }
 
 /// Every command with its shortcut; one at a time takes a new one, which

@@ -68,6 +68,7 @@ icons! {
     Pin = "pin",
     Plus = "plus",
     Quote = "quote",
+    Restart = "restart",
     Search = "search",
     Settings = "settings",
     Sidebar = "sidebar",
@@ -106,6 +107,7 @@ mod tests {
             External,
             History,
             Pin,
+            Restart,
             Trash,
             Update,
         ] {

@@ -34,6 +34,9 @@ soft lavender-on-night in dark mode.
 - Radius `0.375rem` (6); popups `rounded_lg`; rows use the theme radius.
 - Icons: `ui::Icon` / `ui::icon` — 18 pt outline SVGs in `assets/icons/`, stroke 1.65,
   `currentColor`, so they take the text color of their control. No emoji as control icons.
+- App icon: `icon.png` fills its canvas to the edges (Windows, Linux, the logo in the app);
+  `icon-macos.png` is the same art in Apple's shape (824 of 1024, continuous 185.4 corners). macOS 26
+  and later put any other outline on a gray plate.
 - Type: 16 pt note text (user setting 11–28), line height 1.6×; UI text `text_sm`;
   section headers `text_xs` medium, muted.
 - Tree: 26 pt rows, 12 pt indent per level, one 16 pt slot for the chevron or the file icon.
@@ -66,6 +69,7 @@ controls directly; palettes and menus get their classes from one place
 | Sidebar | nav row selected (icon tints, label semibold); one active item at a time | `transition_colors` | `INSTANT` |
 | Sidebar | folder expand / collapse (chevron ↔ down) | glyph swap, rows inserted | instant |
 | Sidebar | folder `+` appears on row hover or keyboard focus | `group_hover` / `focus_within` opacity | `INSTANT` |
+| Sidebar | a folder or a collection renamed (its row's menu → dialog) or moved to the trash | row re-keyed or removed; open tabs follow or close; notice | instant |
 | Note header | More menu: mode, details, settings, find, file actions | `nsh_base::menu` popup; a tick marks what is on | platform |
 | Collection | view tab selected | 2 pt primary underline, `transition_colors` | `INSTANT` |
 | All icon buttons | tooltip | native hover card delay | — |
@@ -85,7 +89,7 @@ controls directly; palettes and menus get their classes from one place
 | Status line | Saved (green) ↔ Unsaved / Saving (yellow) ↔ Error, Conflict (red) | `ui::dot` colour swap, no pulse; the words are its tooltip and spoken name, polite live region | instant |
 | Status line | word count changes | digits swap in a fixed width (tabular figures, right-aligned): nothing beside it moves | instant |
 | Sidebar footer | vault selector (icon, folder name, chevron) opens its menu | `nsh_base::menu` popup; row hover wash | platform / `INSTANT` |
-| Sidebar footer | update button, hidden until `Store::updates` found a version; a press downloads it, the next one restarts into it | inserted left of Settings, in `primary`; the selector gives the room | instant |
+| Sidebar footer | update button, hidden until `Store::updates` found a version; a press downloads it, then its icon is a restart arrow and a press restarts into it | inserted left of Settings, in `primary`; the selector gives the room; the icon swaps | instant |
 | Sidebar footer | update downloading | its percent on a line above the footer (tabular figures), the button disabled meanwhile | instant |
 | Sidebar footer | indexing progress | its own line above the footer, which stays put | instant |
 | Note pane | note switch / reading ↔ editing | instant swap: the text is the content, a fade would delay reading | — |
@@ -93,9 +97,11 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | WYSIWYG ↔ Markdown source (⌘⇧M, or find) | instant swap, same reason | — |
 | Tab bar | pin / unpin (pin ↔ close, tab moves to the pinned group at the front) | glyph swap + keyed re-order, instant: the tab's place is the feedback | — |
 | Tab bar | a note only looked at (one press in the sidebar, a link) has its title in italics and gives its tab to the next note; double press, typing, dragging or pinning keeps it | title italic ↔ upright, same box | instant |
+| Tab bar | a tab comes or goes | every tab is `TAB_WIDTH` (176 pt), so `+`, right after the last, moves only then, never with a title; `TAB_BAR_END` (40 pt) stays free after it | instant |
+| Tab bar | the strip gets wider or loses a tab while scrolled to its end | it scrolls back with its end: no gap before `+` | instant |
 | Tab bar | tab dragged | `pan_values` + `bind_translate_x` follow the pointer 1:1, lifted fill + `shadow_md`; on drop the tabs re-order | direct manipulation |
 | Tab bar | tab hover / selected: full-height, square, a hairline between tabs; the open one takes the page's background and covers the bar's bottom line. Only colors change, never the box | `transition_colors` | `INSTANT` |
-| Tab bar | another note opens, its tab moves or grows, the strip narrows | strip scrolls just enough to show the tab; one in sight does not move | instant |
+| Tab bar | another note opens, its tab moves, the strip narrows | strip scrolls just enough to show the tab; one in sight does not move | instant |
 | Tab bar | tabs hide past an edge (no scrollbar) | that edge fades over `TAB_FADE` (44 pt), `mask_linear` | instant |
 | Tab bar | title follows the first line typed | text swap | instant |
 | Tab bar | close refused on a pinned tab | notice bar (above) | as notice bar |
@@ -133,7 +139,7 @@ controls directly; palettes and menus get their classes from one place
 | Inspector | unlinked mention → Liên kết | row leaves when the line becomes a link; backlinks gain it | instant |
 | View toolbar | + Hoặc → filter in a new OR group | chip shows “hoặc ·”; keyed chips | instant |
 | Table | title column pinned (TÊN 📌) and scrolled sideways | pinned cells follow the scroll with `translate_x` = scroll offset, on a background fill over the rest | direct manipulation |
-| Overlays (split section, merge, save workspace, workspaces, shortcuts) | open / close | as Overlays | `FAST` |
+| Overlays (split section, merge, shortcuts) | open / close | as Overlays | `FAST` |
 | Shortcuts dialog | key taken by another command | red banner under the field; nothing saved | instant |
 | Outline | section fold ▸ ↔ ▾ | `ui::fold` glyph swap; the folded heading gets a dashed underline and the blocks after it are hidden (decorations) | instant: the hidden text is the feedback |
 | Note pane | ⠿ block grip follows the caret's block; drag moves the block | grip repositioned per transaction; the editor's own drag preview follows the pointer | direct manipulation |

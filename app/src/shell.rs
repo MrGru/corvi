@@ -296,25 +296,7 @@ pub fn sidebar() -> View {
                 view().child(ui::section(tr("Bộ sưu tập"))).child(each(
                     move || store.views.get(),
                     |(file, _)| file.clone(),
-                    move |v, _| {
-                        let file = move || v.with(|(f, _)| f.clone());
-                        let label = move || {
-                            v.with(|(f, d)| match d {
-                                Ok(d) => SharedString::from(d.name.clone()),
-                                Err(_) => tf!("{f} (lỗi)", f = f).into(),
-                            })
-                        };
-                        let glyph = v.with_untracked(|(_, d)| match d {
-                            Ok(d) => crate::views_ui::layout_icon(d.layout),
-                            Err(_) => ui::Icon::Warning,
-                        });
-                        ui::nav_row(
-                            glyph,
-                            label(),
-                            move || store.main.with(|m| *m == Main::View(file())),
-                            move || store.show_page(Main::View(file())),
-                        )
-                    },
+                    |v, _| view_row(v),
                 ))
             },
         ))
@@ -362,13 +344,21 @@ pub fn sidebar() -> View {
             move || store.updates.stage().is_some(),
             move || {
                 let label = move || SharedString::from(store.updates.label());
-                ui::icon_btn(ui::Icon::Update, "", move || store.updates.press(store))
-                    .test_id("update")
-                    .accessibility_label(move || Some(label()))
-                    .tooltip(ui::tip(label))
-                    // New here: in the primary color, unlike its neighbours.
-                    .text_color(move || theme().primary)
-                    .disabled(move || matches!(store.updates.stage(), Some(Stage::Downloading(_))))
+                let ready = computed(move || store.updates.stage() == Some(Stage::Ready));
+                let button = move |glyph| {
+                    ui::icon_btn(glyph, "", move || store.updates.press(store))
+                        .test_id("update")
+                        .accessibility_label(move || Some(label()))
+                        .tooltip(ui::tip(label))
+                        // New here: in the primary color, unlike its neighbours.
+                        .text_color(move || theme().primary)
+                        .disabled(move || {
+                            matches!(store.updates.stage(), Some(Stage::Downloading(_)))
+                        })
+                };
+                // Downloaded, it asks for something else: a restart.
+                when(move || ready.get(), move || button(ui::Icon::Restart))
+                    .otherwise(move || button(ui::Icon::Update))
             },
         ))
         .child(ui::icon_btn(
@@ -410,6 +400,52 @@ pub fn sidebar() -> View {
         .child(indexing)
         .child(downloading)
         .child(footer)
+}
+
+/// A saved view in the sidebar; its menu renames and deletes it.
+fn view_row(
+    v: ReadSignal<(String, Result<corvi_core::views::ViewDef, String>)>,
+) -> impl IntoElement {
+    use crate::views_ui::{icon_item, popup_look};
+    let store = store();
+    let file = move || v.with(|(f, _)| f.clone());
+    let readable = move || v.with(|(_, d)| d.is_ok());
+    let label = move || {
+        v.with(|(f, d)| match d {
+            Ok(d) => SharedString::from(d.name.clone()),
+            Err(_) => tf!("{f} (lỗi)", f = f).into(),
+        })
+    };
+    let glyph = v.with_untracked(|(_, d)| match d {
+        Ok(d) => crate::views_ui::layout_icon(d.layout),
+        Err(_) => ui::Icon::Warning,
+    });
+    popup_look!(nsh_base::context_menu())
+        .trigger(ui::nav_row(
+            glyph,
+            label,
+            move || store.main.with(|m| *m == Main::View(file())),
+            move || store.show_page(Main::View(file())),
+        ))
+        .child(when(readable, move || {
+            icon_item(
+                ui::Icon::Text,
+                tr("Đổi tên…"),
+                None,
+                || false,
+                move || {
+                    store.subject.set(file());
+                    store.overlay.set(Overlay::RenameView);
+                },
+            )
+        }))
+        .child(icon_item(
+            ui::Icon::Trash,
+            tr("Chuyển vào thùng rác"),
+            None,
+            || false,
+            move || store.trash_view(file()),
+        ))
 }
 
 /// A tree row's height and its indent per level.
@@ -590,7 +626,7 @@ fn tree_row(
                     None,
                     || false,
                     move || {
-                        store.folder_in.set(inside());
+                        store.subject.set(inside());
                         store.overlay.set(Overlay::NewFolder);
                     },
                 ))
@@ -600,6 +636,24 @@ fn tree_row(
                     None,
                     || false,
                     move || store.toggle_bookmark(format!("{}/", inside())),
+                ))
+                .child(menu_rule())
+                .child(icon_item(
+                    ui::Icon::Text,
+                    tr("Đổi tên…"),
+                    None,
+                    || false,
+                    move || {
+                        store.subject.set(inside());
+                        store.overlay.set(Overlay::RenameFolder);
+                    },
+                ))
+                .child(icon_item(
+                    ui::Icon::Trash,
+                    tr("Chuyển vào thùng rác"),
+                    None,
+                    || false,
+                    move || store.trash(inside()),
                 ))
         }))
 }
@@ -675,9 +729,7 @@ fn vault_menu() -> impl IntoElement {
                 .min_w(px(0.0))
                 .min_h(px(28.0))
                 .tooltip(ui::tip(name))
-                .accessibility_label(move || {
-                    Some(format!("{}: {}", tr("Kho và workspace"), name()).into())
-                })
+                .accessibility_label(move || Some(format!("{}: {}", tr("Kho"), name()).into()))
                 .child(
                     image(crate::pages::LOGO)
                         .size(px(20.0))
@@ -712,20 +764,6 @@ fn vault_menu() -> impl IntoElement {
             None,
             off,
             run("open-vault-window"),
-        ))
-        .child(icon_item(
-            ui::Icon::Panel,
-            tr("Chuyển workspace…"),
-            None,
-            off,
-            run("workspaces"),
-        ))
-        .child(icon_item(
-            ui::Icon::Download,
-            tr("Lưu workspace…"),
-            None,
-            off,
-            run("save-workspace"),
         ))
         .child(icon_item(
             ui::Icon::Command,

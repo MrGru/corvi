@@ -1366,30 +1366,6 @@ fn a_second_pane_keeps_its_note_and_swaps() -> Result<(), String> {
 }
 
 #[test]
-fn a_workspace_comes_back_without_its_lost_notes() -> Result<(), String> {
-    let vault = note_vault("Tạm", "# Tạm\n\nsẽ bị xoá\n");
-    let mut app = start(Some(&vault), true);
-    keep_note(&mut app, "Tạm")?;
-    open_note(&mut app, "Kế hoạch Corvi")?;
-    palette(&mut app, "luu workspace", "Lưu workspace…")?;
-    app.type_text("id:workspace-name", "Viết bài")?;
-    app.press("text:Lưu")?;
-    file_has(&mut app, vault.join(".notes/workspaces.json"), "Viết bài")?;
-    fs::remove_file(vault.join("Tạm.md")).unwrap();
-    palette(&mut app, "dong tab", "Đóng tab")?;
-    palette(&mut app, "chuyen workspace", "Chuyển workspace…")?;
-    // The list is read off the UI thread.
-    app.wait_for_within("role:option[Viết bài · 2 tab]", LONG)?;
-    app.press("role:option[Viết bài · 2 tab]")?;
-    app.wait_for_within(
-        "text:Workspace “Viết bài”: bỏ qua 1 note không còn trong kho.",
-        LONG,
-    )?;
-    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
-    Ok(())
-}
-
-#[test]
 fn a_shortcut_that_is_taken_is_refused() -> Result<(), String> {
     let vault = temp_vault(true);
     let mut app = start(Some(&vault), true);
@@ -1690,7 +1666,15 @@ fn panes_keep_clear_of_the_window_buttons() -> Result<(), String> {
     clear(&mut app, "label:Đóng pane bên")?;
     app.press("label:Đóng pane bên")?;
     details(&mut app)?;
-    clear(&mut app, "label:Ẩn bảng chi tiết")
+    clear(&mut app, "label:Ẩn bảng chi tiết")?;
+    // The tabs reach that corner too, once they fill the bar.
+    app.press("label:Ẩn bảng chi tiết")?;
+    for _ in 0..9 {
+        app.press_key("Meta+N")?;
+        app.idle(Duration::from_millis(50))?;
+    }
+    app.wait_until("many tabs", LONG, |s| s.count("id:tab").unwrap_or(0) > 8)?;
+    clear(&mut app, "label:Note mới (tab)")
 }
 
 /// Where `selector` is: its left, top, width and height.
@@ -1871,5 +1855,130 @@ fn settings_apply_and_are_kept_at_once() -> Result<(), String> {
         app.press("role:switch[Tự sửa chính tả]")?;
         kept(&mut app, "\"spellcheck\":true")?;
     }
+    Ok(())
+}
+
+/// `+` stands right after the last tab: whatever the titles, and when the
+/// strip, scrolled to its end, gets wider or loses tabs.
+#[test]
+fn the_plus_stays_beside_the_last_tab() -> Result<(), String> {
+    let long = "Ứng dụng quản lý công việc hằng ngày cho cả nhóm phát triển";
+    let vault = note_vault(long, &format!("# {long}\n\nx\n"));
+    fs::write(vault.join("Ngắn.md"), "# Ngắn\n").unwrap();
+    let mut app = start(Some(&vault), true);
+    let plus = |s: &nsh_testing::Screen| s.layout("label:Note mới (tab)").unwrap().unwrap().bounds;
+    let beside = move |s: &nsh_testing::Screen| {
+        let n = s.count("id:tab").unwrap_or(0);
+        let last = s.layout(&format!("id:tab >> nth={}", n.max(1) - 1));
+        last.ok().flatten().is_some_and(|l| {
+            let gap = plus(s).origin.x.0 - (l.bounds.origin.x.0 + l.bounds.size.width.0);
+            (0.0..=8.0).contains(&gap)
+        })
+    };
+    open_note(&mut app, "Ngắn")?;
+    app.wait_until("beside a short title", LONG, beside)?;
+    let at = plus(&app.screen()).origin.x.0;
+    open_note(&mut app, long)?;
+    app.wait_until("beside a long title", LONG, beside)?;
+    assert_eq!(
+        plus(&app.screen()).origin.x.0,
+        at,
+        "it moved with the title"
+    );
+    for n in 2..=9 {
+        app.press_key("Meta+N")?;
+        app.wait_until("another tab", LONG, |s| s.count("id:tab") == Ok(n))?;
+    }
+    app.wait_until("beside the last of many", LONG, beside)?;
+    app.press("label:Ẩn thanh bên")?;
+    app.wait_until("beside it in a wider strip", LONG, beside)?;
+    for n in (6..=8).rev() {
+        app.press_key("Meta+W")?;
+        app.wait_until("a tab less", LONG, |s| s.count("id:tab") == Ok(n))?;
+        app.wait_until("beside it after a close", LONG, beside)?;
+    }
+    Ok(())
+}
+
+/// A folder's row renames it: the open note in it stays open, what is typed
+/// next goes to its new place, links and views follow. The trash takes it
+/// whole and gives it back.
+#[test]
+fn a_folder_is_renamed_trashed_and_restored() -> Result<(), String> {
+    let vault = temp_vault(true);
+    fs::write(
+        vault.join("Ngoài.md"),
+        "# Ngoài\n\n[[Projects/Kế hoạch Corvi]]\n",
+    )
+    .unwrap();
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Kế hoạch Corvi")?;
+    app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
+    app.right_click("text:Projects >> nth=0")?;
+    app.press("role:menuitem >> text:Đổi tên…")?;
+    app.wait_for_within("id:rename-field", LONG)?;
+    app.clear("id:rename-field")?;
+    app.type_text("id:rename-field", "Dự án\n")?;
+    app.wait_for_within("text:Dự án / Kế hoạch Corvi", LONG)?;
+    assert!(!vault.join("Projects").exists());
+    app.type_text("id:note-editor", "gõ tiếp")?;
+    file_has(&mut app, vault.join("Dự án/Kế hoạch Corvi.md"), "gõ tiếp")?;
+    assert!(!vault.join("Projects").exists(), "saved to the old place");
+    let read = |p: &str| fs::read_to_string(vault.join(p)).unwrap();
+    assert!(read("Ngoài.md").contains("[[Dự án/Kế hoạch Corvi]]"));
+    let views = || -> String {
+        fs::read_dir(vault.join(".notes/views"))
+            .unwrap()
+            .flatten()
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect()
+    };
+    assert!(views().contains("\"Dự án\"") && !views().contains("\"Projects\""));
+
+    app.right_click("text:Dự án >> nth=0")?;
+    app.press("role:menuitem >> text:Chuyển vào thùng rác")?;
+    app.wait_for_gone("text:Dự án / Kế hoạch Corvi", LONG)?;
+    app.wait_until("its tab closed", LONG, |s| s.count("id:tab") == Ok(0))?;
+    assert!(!vault.join("Dự án").exists());
+    palette(&mut app, "thung rac", "Thùng rác…")?;
+    app.wait_for_within("text:/^Dự án \\(/", LONG)?;
+    app.press("text:Khôi phục")?;
+    app.wait_for_within("text:Đo bộ nhập liệu", LONG)?;
+    assert!(read("Dự án/Kế hoạch Corvi.md").contains("gõ tiếp"));
+    Ok(())
+}
+
+/// A collection's row renames it, with the notes that embed it, and moves
+/// it to the trash without its notes.
+#[test]
+fn a_collection_is_renamed_and_trashed() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let views = corvi_core::views::load(&corvi_core::Vault::open(&vault).unwrap());
+    let name = views[0].1.as_ref().unwrap().name.clone();
+    fs::write(
+        vault.join("Nhúng.md"),
+        format!("# Nhúng\n\n![[view:{name}]]\n"),
+    )
+    .unwrap();
+    let mut app = start(Some(&vault), true);
+    let row = format!("label:{name} >> nth=0");
+    app.wait_for_within(&row, LONG)?;
+    app.press(&row)?;
+    app.right_click(&row)?;
+    app.press("role:menuitem >> text:Đổi tên…")?;
+    app.wait_for_within("id:rename-field", LONG)?;
+    app.clear("id:rename-field")?;
+    app.type_text("id:rename-field", "Việc nhà\n")?;
+    app.wait_for_within("label:Việc nhà", LONG)?;
+    app.wait_for_gone(&format!("label:{name}"), LONG)?;
+    file_has(&mut app, vault.join("Nhúng.md"), "![[view:Việc nhà]]")?;
+    app.right_click("label:Việc nhà >> nth=0")?;
+    app.press("role:menuitem >> text:Chuyển vào thùng rác")?;
+    app.wait_for_gone("label:Việc nhà", LONG)?;
+    assert!(vault.join("Projects/Kế hoạch Corvi.md").exists());
+    palette(&mut app, "thung rac", "Thùng rác…")?;
+    app.wait_for_within("text:Bộ sưu tập Việc nhà", LONG)?;
+    app.press("text:Khôi phục")?;
+    app.wait_for_within("label:Việc nhà", LONG)?;
     Ok(())
 }

@@ -294,6 +294,18 @@ pub fn save(vault: &Vault, file: &str, def: &ViewDef) -> std::io::Result<()> {
     )
 }
 
+/// The views over the folder `from`, or one in it, are over `to` now.
+pub fn follow_folder(vault: &Vault, from: &str, to: &str) {
+    for (file, def) in load(vault) {
+        let Ok(mut def) = def else { continue };
+        let folder = def.folder.as_deref();
+        if let Some(moved) = folder.and_then(|f| crate::vault::moved_path(f, from, to)) {
+            def.folder = Some(moved);
+            let _ = save(vault, &file, &def);
+        }
+    }
+}
+
 /// The name of the plain view of `folder` in `layout` (a table, a board or a
 /// calendar), saved now when the vault has none: what a note embeds for its
 /// own subpages. A new one is called “`title` · `label`”.
@@ -601,9 +613,13 @@ mod tests {
             title: t.into(),
             props: [("s".to_string(), ("text".to_string(), s.to_string()))].into(),
         };
-        let md = as_markdown(&def, &[r("P/a.md", "A", "x|y"), r("b.md", "B", "")], 1, "Tên", &|n| {
-            format!("… và {n} note nữa.")
-        });
+        let md = as_markdown(
+            &def,
+            &[r("P/a.md", "A", "x|y"), r("b.md", "B", "")],
+            1,
+            "Tên",
+            &|n| format!("… và {n} note nữa."),
+        );
         assert_eq!(
             md,
             "| Tên | s |\n|---|---|\n| [[P/a|A]] | x\\|y |\n\n… và 1 note nữa.\n"
