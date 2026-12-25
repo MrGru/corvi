@@ -70,13 +70,18 @@ pub fn App() -> impl IntoElement {
     store.watch_links();
     store.updates.watch(store);
     // Quitting waits for the last words typed.
-    use nsh_core::element::desktop::{on_quit_request, quit};
+    use nsh_core::element::desktop::{on_app_quit, on_quit_request, quit, set_quit_mode};
     on_quit_request(move || {
         store.spawn(async move {
             commands::leave_all(store).await;
             quit();
         });
     });
+    // Closing the last window quits, on macOS too: with no window left the
+    // Dock icon has nothing to show. That close asks for no quit, so the last
+    // words are saved as the app goes (`QUIT_TIMEOUT` at most).
+    set_quit_mode(nsh_core::desktop::QuitMode::LastWindowClosed);
+    on_app_quit(move || commands::leave_all(store));
     app_window()
         .id("main")
         .title("Corvi")

@@ -73,6 +73,27 @@ fn relaunch(storage: std::sync::Arc<MemoryStorage>, wide: bool) -> Headless {
     .unwrap()
 }
 
+/// The app on the desktop `os`, its first note open.
+fn start_on(os: Os, vault: &std::path::Path) -> Result<Headless, String> {
+    let kept = (
+        "corvi.last-vault".to_owned(),
+        vault.to_string_lossy().into_owned(),
+    );
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.0), Points(800.0)),
+        storage: Some(MemoryStorage::new([kept])),
+        environment: nsh_engine::Environment {
+            os,
+            idiom: Idiom::Desktop,
+            ..Default::default()
+        },
+        ..EngineConfig::new(Root::of::<nsh_app_corvi::App>())
+    })
+    .unwrap();
+    app.wait_for_within("id:note-editor", LONG)?;
+    Ok(app)
+}
+
 const LONG: Duration = Duration::from_secs(10);
 
 trait OnDisk {
@@ -305,6 +326,49 @@ fn a_session_comes_back() -> Result<(), String> {
         s.count("label:Đóng tab").unwrap_or(0) == 3
     })?;
     assert!(vault.join("Projects/Kế hoạch Corvi.md").exists());
+    Ok(())
+}
+
+/// Closing the last window quits on every desktop, a second vault's window
+/// too, and keeps the words typed just before.
+#[test]
+fn closing_the_last_window_quits_and_saves() -> Result<(), String> {
+    fn written(dir: &std::path::Path) -> bool {
+        fs::read_dir(dir).unwrap().flatten().any(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                written(&p)
+            } else {
+                fs::read_to_string(&p).is_ok_and(|t| t.contains("Lời cuối"))
+            }
+        })
+    }
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        let vault = temp_vault(true);
+        let mut app = start_on(os, &vault)?;
+        app.type_text("id:note-editor", "Lời cuối")?;
+        app.press_window_close("main")?;
+        assert!(app.quit(), "{os:?}");
+        drop(app);
+        assert!(written(&vault), "{os:?}");
+
+        let (vault, other) = (temp_vault(true), temp_vault(true));
+        let mut app = start_on(os, &vault)?;
+        app.on_pick_paths(vec![other.clone()])?;
+        let mod_key = if os == Os::MacOs { "Meta" } else { "Control" };
+        app.press_key(&format!("{mod_key}+P"))?;
+        app.type_text("text:Gõ tên lệnh…", "cua so moi")?;
+        app.press("text:/Mở kho.*cửa sổ/")?;
+        app.wait_until("two windows", LONG, |s| s.count("id:note-editor") == Ok(2))?;
+        app.press_window_close("main")?;
+        assert!(!app.quit(), "{os:?}: a window is still open");
+        app.type_text("id:note-editor", "Lời cuối")?;
+        let id = app.window_ids()?.remove(0);
+        app.press_window_close(&id)?;
+        assert!(app.quit(), "{os:?}");
+        drop(app);
+        assert!(written(&other), "{os:?}: the other vault");
+    }
     Ok(())
 }
 

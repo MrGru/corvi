@@ -422,10 +422,21 @@ impl Store {
     /// A store for another vault, living as long as this one: a window that
     /// closes must not cancel its last save.
     pub fn another(&self) -> Self {
-        Store {
+        let store = Store {
             updates: self.updates,
             ..self.owner.run(Store::new)
-        }
+        };
+        // Its window may be the last to close: gone from
+        // `commands::open_stores` by the time the app quits.
+        self.owner.run(|| {
+            nsh_core::element::desktop::on_app_quit(move || async move {
+                store.leave().await;
+                if store.session_due.get() {
+                    store.save_session();
+                }
+            })
+        });
+        store
     }
 
     pub fn new() -> Self {
