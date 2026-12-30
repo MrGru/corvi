@@ -8,6 +8,7 @@ The NSH app (Rust mode): `nsh.json` names the root, `App` in `src/lib.rs`.
 | `src/commands.rs` | Every command once: menu bar, palette and shortcuts run them by id |
 | `src/shell.rs` | Wide (sidebar · note · inspector) and narrow (one page) layouts, notices |
 | `src/editor_pane.rs` | Tab bar, note header and its More menu, find/replace, WYSIWYG and source editors, reader, status line, inspector |
+| `src/media.rs` | Images and videos in a note, for the editor and the reader |
 | `src/rich.rs` | Markdown ↔ the WYSIWYG editor's document (frontmatter kept aside, wikilinks as `wiki:` links) |
 | `src/tables.rs` | Tables of the WYSIWYG document: colors and headers (kept in a `<!-- corvi:table … -->` comment after the table), and what their menus do |
 | `src/table_ui.rs` | A table's add bars, row / column menu and toolbar; the same table for the reader |

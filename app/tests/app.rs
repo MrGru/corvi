@@ -585,6 +585,76 @@ fn a_dropped_image_is_copied_into_attachments_and_linked() -> Result<(), String>
 }
 
 #[test]
+fn a_note_shows_its_pictures_and_videos_and_keeps_their_markdown() -> Result<(), String> {
+    let vault = temp_vault(true);
+    fs::create_dir_all(vault.join("attachments")).unwrap();
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let (_, png) =
+        nsh_core::platform::clipboard::decode_data_uri(&format!("data:image/png;base64,{image}"))
+            .unwrap();
+    fs::write(vault.join("attachments/a b.png"), png).unwrap();
+    fs::write(vault.join("attachments/clip.mp4"), b"x").unwrap();
+    let file = vault.join("Projects/Kế hoạch Corvi.md");
+    let body =
+        "# Kế hoạch\n\n![Sơ đồ](<../attachments/a b.png>)\n\n![[clip.mp4]]\n\n![[gone.png|300]]\n";
+    fs::write(&file, body).unwrap();
+    let mut app = start(Some(&vault), true);
+    app.wait_for_within("text:Kế hoạch Corvi >> nth=0", LONG)?;
+    app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.wait_for_within("id:note-image", LONG)?;
+    app.wait_for_within("id:note-video", LONG)?;
+    app.wait_for_within("text:Không thấy tệp “gone.png”.", LONG)?;
+    // Typing saves the note: what shows them is written as it was.
+    app.type_text("id:note-editor", "z")?;
+    app.wait_on_disk("saved", LONG, || {
+        fs::read_to_string(&file).is_ok_and(|t| {
+            t.contains('z')
+                && t.contains("](<../attachments/a b.png>)")
+                && t.contains("![[clip.mp4]]")
+                && t.contains("![[gone.png|300]]")
+        })
+    })?;
+    palette(&mut app, "che do doc", "Chế độ đọc / sửa")?;
+    app.wait_for_gone("id:note-editor", LONG)?;
+    app.wait_for_within("id:note-image", LONG)?;
+    app.wait_for_within("id:note-video", LONG)?;
+    Ok(())
+}
+
+#[test]
+fn a_pasted_picture_lands_in_attachments_and_shows() -> Result<(), String> {
+    let vault = temp_vault(true);
+    let file = vault.join("Projects/Kế hoạch Corvi.md");
+    let read = || fs::read_to_string(&file).unwrap_or_default();
+    let mut app = start(Some(&vault), true);
+    app.wait_for_within("text:Kế hoạch Corvi >> nth=0", LONG)?;
+    app.press("text:Kế hoạch Corvi >> nth=0")?;
+    app.wait_for_within("id:note-editor", LONG)?;
+    let png = nsh_core::PastedFile::new("image.png", "image/png", vec![1, 2, 3]);
+    let mut paste = nsh_core::PasteEvent::new(String::new());
+    paste.files.push(png.clone());
+    app.paste("id:note-editor", &paste)?;
+    app.wait_for_within("id:note-image", LONG)?;
+    app.wait_on_disk("linked", LONG, || {
+        read().contains("](<../attachments/Ảnh dán ")
+    })?;
+    let kept = fs::read_dir(vault.join("attachments")).unwrap().count();
+    // Word puts a picture of the text beside it: the text is what was copied.
+    let mut paste = nsh_core::PasteEvent::new("chữ từ Word".to_owned());
+    paste.files.push(png);
+    app.paste("id:note-editor", &paste)?;
+    app.wait_on_disk("text", LONG, || read().contains("chữ từ Word"))?;
+    assert_eq!(
+        fs::read_dir(vault.join("attachments")).unwrap().count(),
+        kept
+    );
+    // The `/` menu offers both.
+    app.type_text("id:note-editor", " /video")?;
+    app.wait_for_within("text:Ảnh hoặc video", LONG)?;
+    Ok(())
+}
+
+#[test]
 fn inspector_edits_adds_and_removes_properties() -> Result<(), String> {
     let vault = temp_vault(true);
     let file = vault.join("Projects/Kế hoạch Corvi.md");

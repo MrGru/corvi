@@ -28,6 +28,7 @@ Giao diện của app có tiếng Việt và tiếng Anh.
 ## Tính năng
 
 - Soạn thảo trực quan trên tệp Markdown thuần, chuyển sang Markdown nguồn bất cứ lúc nào
+- Ảnh và video ngay trong note: dán, kéo thả hoặc gõ `/`; `![[tệp.png|300]]` đặt chiều rộng
 - `[[Liên kết]]`, backlink, tag, việc cần làm và thuộc tính
 - Tìm toàn văn, gõ không dấu vẫn ra
 - Lưu các cách xem note: bảng, danh sách, Kanban, lịch và thư viện; gõ `/` để đặt Kanban, lịch hay bảng dữ liệu ngay trong note
@@ -86,7 +87,7 @@ Có thể đổi phím tắt trong app.
 | `⌘\` | `Ctrl+\` | Giữ note này ở pane bên |
 | `⌘W` / `⌘⇧T` | `Ctrl+W` / `Ctrl+Shift+T` | Đóng tab / mở lại tab vừa đóng |
 | Bấm chuột giữa vào tab | Bấm chuột giữa vào tab | Đóng tab đó |
-| `⌘⇧V` | `Ctrl+Shift+V` | Dán ảnh hoặc tệp vào `attachments/` |
+| `⌘V` | `Ctrl+V` | Dán; ảnh hoặc tệp được chép vào `attachments/` (`⌘⇧V` / `Ctrl+Shift+V` trong Markdown nguồn) |
 | `⌘-click` | `Ctrl-click` | Mở `[[liên kết]]` |
 | `⌘⇧S` / `⌘⇧B` | `Ctrl+Shift+S` / `Ctrl+Shift+B` | Ẩn/hiện thanh bên / bảng chi tiết |
 | `⌘,` | `Ctrl+,` | Cài đặt hiển thị |

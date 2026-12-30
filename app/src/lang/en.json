@@ -622,5 +622,13 @@
  "Đã có bộ sưu tập tên “{name}”.": "There is already a collection called “{name}”.",
  "Đã đổi tên, nhưng không sửa được liên kết trong {n} note.": "Renamed, but the links in {n} notes could not be updated.",
  "Bộ sưu tập {name}": "Collection {name}",
- "{path} ({n} tệp)": "{path} ({n} files)"
+ "{path} ({n} tệp)": "{path} ({n} files)",
+ "Ảnh hoặc video": "Image or video",
+ "Chọn tệp; cũng có thể dán hoặc kéo thả": "Pick files; pasting or dropping them works too",
+ "Chèn ảnh hoặc video…": "Insert image or video…",
+ "Chọn ảnh hoặc video": "Choose images or videos",
+ "“{name}” quá lớn để dán: hãy kéo tệp vào note.": "“{name}” is too large to paste: drop the file on the note instead.",
+ "Không thấy tệp “{name}”.": "The file “{name}” is not there.",
+ "Không hiện được “{name}”.": "“{name}” cannot be shown.",
+ "Mở bằng app khác": "Open in another app"
 }

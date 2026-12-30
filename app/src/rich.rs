@@ -185,6 +185,8 @@ pub enum Block {
     Callout,
     Code,
     Table,
+    /// Pictures and videos picked from the computer (`commands`).
+    Media,
     /// The note's subpages as a table, a board or a calendar
     /// (`Store::embed_view`).
     View(Layout),
@@ -194,7 +196,7 @@ pub enum Block {
 
 /// The `/` menu: each block, its label, the words it is found by (accents
 /// and case aside, `text::fold`) and what it makes.
-pub const BLOCKS: [(Block, &str, &str, &str); 17] = [
+pub const BLOCKS: [(Block, &str, &str, &str); 18] = [
     (
         Block::Text,
         "Văn bản",
@@ -256,6 +258,12 @@ pub const BLOCKS: [(Block, &str, &str, &str); 17] = [
         "Bảng",
         "table",
         "Bảng 3 × 3, thêm hàng và cột sau",
+    ),
+    (
+        Block::Media,
+        "Ảnh hoặc video",
+        "image picture photo video movie hinh phim",
+        "Chọn tệp; cũng có thể dán hoặc kéo thả",
     ),
     (
         Block::View(Layout::Kanban),
@@ -409,7 +417,8 @@ pub fn apply_block(session: &EditorSession, block: Block) {
             true
         }
         // Its view is saved first, off the UI thread: the menu asks the store.
-        Block::View(_) => return,
+        // So is a file: a dialog picks it.
+        Block::View(_) | Block::Media => return,
         Block::Divider => {
             insert(session, "---\n");
             true
@@ -434,7 +443,7 @@ pub fn turns_into() -> impl Iterator<Item = (Block, &'static str)> {
         .filter(|(b, ..)| {
             !matches!(
                 b,
-                Block::Table | Block::View(_) | Block::Divider | Block::Footnote
+                Block::Table | Block::Media | Block::View(_) | Block::Divider | Block::Footnote
             )
         })
         .map(|(b, label, ..)| (*b, tr(label)))

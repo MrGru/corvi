@@ -197,11 +197,16 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn is_image(target: &str) -> bool {
-    let t = target.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]
-        .iter()
-        .any(|e| t.ends_with(e))
+/// A picture or a video of the page.
+fn media_tag(src: &str, alt: &str) -> String {
+    let (caption, width) = md::media_width(alt);
+    let width = width.map_or(String::new(), |w| format!(" width=\"{w}\""));
+    let (src, caption) = (esc(src), esc(caption));
+    if md::media(&src) == Some(md::Media::Video) {
+        format!("<video controls src=\"{src}\" aria-label=\"{caption}\"{width}></video>")
+    } else {
+        format!("<img src=\"{src}\" alt=\"{caption}\"{width}>")
+    }
 }
 
 /// Inline Markdown to HTML: code, bold, italic, strike, highlight, spoilers,
@@ -262,12 +267,8 @@ fn inline(s: &str) -> String {
                 let inner = &rest[start..start + end];
                 let (target, label) = inner.split_once('|').unwrap_or((inner, inner));
                 let target = target.split('#').next().unwrap_or(target);
-                if embed && is_image(target) {
-                    out.push_str(&format!(
-                        "<img src=\"{}\" alt=\"{}\">",
-                        esc(target),
-                        esc(label)
-                    ));
+                if embed && md::media(target).is_some() {
+                    out.push_str(&media_tag(target, label));
                 } else {
                     let stem = target
                         .rsplit('/')
@@ -290,14 +291,16 @@ fn inline(s: &str) -> String {
             if let Some(close) = rest[start..].find("](") {
                 let label = &rest[start..start + close];
                 let url_at = start + close + 2;
-                if let Some(end) = rest[url_at..].find(')') {
-                    let url = &rest[url_at..url_at + end];
+                // `(<a path (1).png>)` may hold spaces and brackets.
+                let (open, close) = match rest[url_at..].starts_with('<') {
+                    true => (1, ">)"),
+                    false => (0, ")"),
+                };
+                if let Some(end) = rest[url_at..].find(close) {
+                    let url = &rest[url_at + open..url_at + end];
+                    let end = end + close.len() - 1;
                     if image {
-                        out.push_str(&format!(
-                            "<img src=\"{}\" alt=\"{}\">",
-                            esc(url),
-                            esc(label)
-                        ));
+                        out.push_str(&media_tag(url, label));
                     } else {
                         out.push_str(&format!("<a href=\"{}\">{}</a>", esc(url), inline(label)));
                     }
@@ -1218,5 +1221,12 @@ mod tests {
         ] {
             assert!(parse_deep_link(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_page_shows_pictures_and_videos() {
+        let html = note_to_html("![a](<../attachments/x (1).png>)\n\n![[c.mp4|300]]\n", "T");
+        assert!(html.contains("<img src=\"../attachments/x (1).png\" alt=\"a\">"));
+        assert!(html.contains("<video controls src=\"c.mp4\" aria-label=\"\" width=\"300\">"));
     }
 }

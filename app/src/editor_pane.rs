@@ -12,8 +12,8 @@ use nsh_base::{
         EditorSearch, EditorSearchResult, EditorTextPressEvent,
     },
     rich_editor::view::{
-        RichEditorChange, RichEditorClasses, RichEditorEvent, RichEditorSelection,
-        RichEditorTableMenu, rich_editor,
+        RichEditorChange, RichEditorClasses, RichEditorEvent, RichEditorPastedFiles,
+        RichEditorSelection, RichEditorTableMenu, rich_editor,
     },
     text_view,
     text_view::MarkdownPlugins,
@@ -513,6 +513,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         move |href, pos| open_href(store, href, pos),
         nsh_base::rich_editor::view::NodeViews::new()
             .with("paragraph", std::sync::Arc::new(EmbedParagraph))
+            .with("image", std::sync::Arc::new(crate::media::MediaNode))
             .with(
                 "codeBlock",
                 std::sync::Arc::new(crate::code_block::CodeBlock),
@@ -579,6 +580,9 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             room
         }
     });
+    provide_context(crate::media::TextWidth(computed(move || {
+        width.get() - 2.0 * side.get()
+    })));
     let tables = table_ui::Controls::new(&session);
     // The keyboard's way to a row's or column's menu (`commands`).
     let by_key = tables.clone();
@@ -661,6 +665,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         // The Markdown is made when the text is read (a save, the word
         // count), not per key: a 1 MB note takes ~15 ms to write.
         .on_change(move |_: &RichEditorChange| store.rich_edited())
+        .on_paste_files(move |e: &RichEditorPastedFiles| store.pasted(e))
         .test_id("note-editor")
         .accessibility_label(tr("Nội dung note"))
         .text_size(move || px(store.settings.with(|s| s.font_size)))
@@ -771,6 +776,7 @@ pub(crate) fn block_icon(b: rich::Block) -> ui::Icon {
         Block::Callout => ui::Icon::Callout,
         Block::Code => ui::Icon::Code,
         Block::Table => ui::Icon::Table,
+        Block::Media => ui::Icon::Image,
         Block::View(l) => crate::views_ui::layout_icon(l),
         Block::Divider => ui::Icon::Divider,
         Block::Footnote => ui::Icon::Footnote,
@@ -839,6 +845,10 @@ fn slash_menu(
             chosen.set(None);
             match b {
                 rich::Block::View(layout) => store().embed_view(&run, layout),
+                rich::Block::Media => {
+                    rich::clear_slash(&run);
+                    commands::run(store(), "insert-media");
+                }
                 b => rich::apply_block(&run, b),
             }
         }
@@ -1124,6 +1134,7 @@ impl nsh_base::rich_editor::view::NodeView for EmbedParagraph {
                 move || {
                     text_view()
                         .markdown(move || source.get().map(SharedString::from))
+                        .render_image(crate::media::in_reader(store.open_path()))
                         .selectable(true)
                         .on_link_press(move |e: &TextViewLinkPressEvent| {
                             open_href(store, e.url.to_string(), 0)
@@ -1215,7 +1226,6 @@ pub(crate) fn rich_classes() -> RichEditorClasses {
         ("horizontalRule", "h-px bg-border my-3"),
         ("bulletList", "pl-6"),
         ("orderedList", "pl-6"),
-        ("image", "rounded-lg"),
         // The editor draws the lines between cells; below is room for the
         // bar that adds a row (`table_ui`).
         ("table", "mb-5"),
@@ -1293,6 +1303,7 @@ fn reader() -> impl IntoElement {
     scroll().flex_1().child(
         text_view()
             .markdown(move || Some(SharedString::from(source.get())))
+            .render_image(crate::media::in_reader(store.open_path()))
             .selectable(true)
             .on_link_press(move |e: &TextViewLinkPressEvent| open_href(store, e.url.to_string(), 0))
             .gap_3()
@@ -1381,11 +1392,18 @@ pub fn note_view(which: Signal<Option<String>>) -> impl IntoElement {
             .flatten()
             .filter(|_| !store.reading.get() && !store.locked());
         if let Some(session) = live {
+            let width = signal(0.0_f32);
+            // Less the `px-6` of `rich_classes`.
+            provide_context(crate::media::TextWidth(computed(move || {
+                width.get() - 48.0
+            })));
             return rich_editor()
+                .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
                 .editor(session)
                 .editable(move || !store.read_only.get())
                 .classes(rich_classes())
                 .on_change(move |_: &RichEditorChange| store.rich_edited())
+                .on_paste_files(move |e: &RichEditorPastedFiles| store.pasted(e))
                 .accessibility_label(tr("Nội dung note (pane bên)"))
                 .text_size(move || px(store.settings.with(|s| s.font_size)))
                 .line_height(move || px(store.settings.with(|s| (s.font_size * 1.6).round())))
@@ -1395,6 +1413,7 @@ pub fn note_view(which: Signal<Option<String>>) -> impl IntoElement {
                 .into_element();
         }
         let source = signal(String::new());
+        let from = Some(path.clone());
         effect(move || {
             // The open note's text as it changes; another note once.
             if same {
@@ -1413,6 +1432,7 @@ pub fn note_view(which: Signal<Option<String>>) -> impl IntoElement {
             .child(
                 text_view()
                     .markdown(move || Some(SharedString::from(source.get())))
+                    .render_image(crate::media::in_reader(from))
                     .selectable(true)
                     .on_link_press(move |e: &TextViewLinkPressEvent| {
                         open_href(store, e.url.to_string(), 0)

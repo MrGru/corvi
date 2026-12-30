@@ -2113,10 +2113,7 @@ impl Store {
                         Incoming::Link(_) => unreachable!(),
                     }
                     .map_err(|e| e.to_string())?;
-                    let image = [
-                        "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "tiff", "bmp",
-                    ]
-                    .contains(&ext.to_lowercase().as_str());
+                    let image = md::media(&rel).is_some();
                     let target = format!("{}{}", "../".repeat(depth), rel);
                     links.push(format!(
                         "{}[{stem}](<{target}>)",
@@ -2128,11 +2125,15 @@ impl Store {
             .await;
             match r {
                 Ok(links) if links.is_empty() => {}
-                Ok(links) if this.insert_at_caret(&links.join("\n")) => {}
+                // Each a paragraph of its own: pictures one under another.
+                Ok(links) if this.insert_at_caret(&links.join("\n\n")) => {}
                 Ok(links) => {
                     // Reading mode: append to the text instead.
-                    let text =
-                        format!("{}\n{}\n", this.current_text().trim_end(), links.join("\n"));
+                    let text = format!(
+                        "{}\n{}\n",
+                        this.current_text().trim_end(),
+                        links.join("\n\n")
+                    );
                     this.edited(&text);
                     this.flush().await;
                     if let Some(p) = this.open_path() {
@@ -2174,6 +2175,42 @@ impl Store {
         }
     }
 
+    /// Files or a picture pasted into the visual editor.
+    pub fn pasted(&self, e: &nsh_base::rich_editor::view::RichEditorPastedFiles) {
+        for f in &e.too_large {
+            self.say(
+                tf!(
+                    "“{name}” quá lớn để dán: hãy kéo tệp vào note.",
+                    name = f.name
+                ),
+                true,
+            );
+        }
+        let text = e.text.trim();
+        // Word and Excel put a picture of the copied text beside it.
+        if e.uris.is_empty() && !text.is_empty() && !text.starts_with("http") {
+            let html = corvi_core::convert::html_to_md(&e.html);
+            self.insert_at_caret(if html.trim().is_empty() { text } else { &html });
+            return;
+        }
+        let mut items: Vec<Incoming> = e
+            .uris
+            .iter()
+            .filter_map(|u| nsh_core::access::file_url_path(u))
+            .map(Incoming::File)
+            .collect();
+        // A copied file may come with its icon or its bytes too.
+        if items.is_empty() {
+            items.extend(e.files.iter().map(|f| Incoming::Bytes {
+                name: pasted_name(&f.name, &f.mime),
+                data: f.data.clone(),
+            }));
+        }
+        if !items.is_empty() {
+            self.attach(items);
+        }
+    }
+
     /// Pastes the clipboard's text as it is, nothing read as formatting.
     pub fn paste_plain(&self) {
         let this = *self;
@@ -2210,16 +2247,7 @@ impl Store {
             });
             match image {
                 Some((mime, data)) => {
-                    let ext = mime
-                        .strip_prefix("image/")
-                        .unwrap_or("png")
-                        .replace("jpeg", "jpg")
-                        .replace("svg+xml", "svg");
-                    let name = tf!(
-                        "Ảnh dán {a}.{ext}",
-                        a = chrono::Local::now().format("%Y-%m-%d %H%M%S"),
-                        ext = ext
-                    );
+                    let name = pasted_name("", &mime);
                     this.attach(vec![Incoming::Bytes { name, data }]);
                 }
                 None => this.say(tr("Clipboard không có ảnh hay tệp."), false),
@@ -3230,6 +3258,19 @@ fn uuid_v4() -> String {
     corvi_core::vault::new_note_id()
 }
 
+/// The name a pasted file is kept under: its own, or for a picture (which
+/// the system calls `image.png` at best) when it was pasted.
+fn pasted_name(name: &str, mime: &str) -> String {
+    match mime.strip_prefix("image/") {
+        Some(ext) if name.is_empty() || name.starts_with("image.") => tf!(
+            "Ảnh dán {a}.{ext}",
+            a = chrono::Local::now().format("%Y-%m-%d %H%M%S"),
+            ext = ext.replace("jpeg", "jpg").replace("svg+xml", "svg")
+        ),
+        _ => name.to_owned(),
+    }
+}
+
 /// Something to put in `attachments/` (or, for a link, only to link).
 pub enum Incoming {
     File(PathBuf),
@@ -3271,7 +3312,7 @@ mod tests {
 
 /// The first file named `name` under `dir`, hidden folders skipped.
 // ponytail: a plain walk on each press; an index of attachments if vaults get big.
-fn walk_find(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
+pub(crate) fn walk_find(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
         if e.file_name().to_string_lossy().starts_with('.') {

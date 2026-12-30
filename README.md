@@ -28,6 +28,7 @@ The app's interface is in Vietnamese and English.
 ## Features
 
 - Visual editor over plain Markdown files, with a switch to the Markdown source
+- Images and videos in the note: paste, drop or type `/`; `![[file.png|300]]` sets the width
 - `[[Links]]`, backlinks, tags, tasks and properties
 - Full-text search that ignores Vietnamese diacritics
 - Saved views of your notes: table, list, Kanban, calendar and gallery; type `/` to put a board, a calendar or a database in a note
@@ -87,7 +88,7 @@ Shortcuts can be changed in the app.
 | `⌘\` | `Ctrl+\` | Keep this note in a side pane |
 | `⌘W` / `⌘⇧T` | `Ctrl+W` / `Ctrl+Shift+T` | Close tab / reopen the last closed tab |
 | Middle-click a tab | Middle-click a tab | Close that tab |
-| `⌘⇧V` | `Ctrl+Shift+V` | Paste an image or file into `attachments/` |
+| `⌘V` | `Ctrl+V` | Paste; an image or a file goes into `attachments/` (`⌘⇧V` / `Ctrl+Shift+V` in the Markdown source) |
 | `⌘-click` | `Ctrl-click` | Open a `[[link]]` |
 | `⌘⇧S` / `⌘⇧B` | `Ctrl+Shift+S` / `Ctrl+Shift+B` | Show or hide the sidebar / details |
 | `⌘,` | `Ctrl+,` | Display settings |

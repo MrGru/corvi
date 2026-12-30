@@ -675,6 +675,10 @@ impl Index {
             .collect::<Result<_>>()?;
         let mut out = Vec::new();
         for (src, t, line) in rows {
+            // A picture or a video is a file, not a note to be made.
+            if crate::md::media(&t).is_some() {
+                continue;
+            }
             let r = self.resolve(&src, &t)?;
             if !matches!(r, Resolved::One(_)) {
                 out.push((src, t, line as usize, r));
@@ -1457,7 +1461,7 @@ mod tests {
         v.save("Dự án.md", "---\naliases: [Project]\nstatus: doing\n---\n# Dự án\nTiếng Việt đẹp\n- [ ] việc một 📅 2027-01-02\n", None).unwrap();
         v.save(
             "Ideas/Ý tưởng.md",
-            "# Ý tưởng\nXem [[Dự án#Mục tiêu]] và [[Project]] #idea\n- [x] xong\n",
+            "# Ý tưởng\nXem [[Dự án#Mục tiêu]] và [[Project]] #idea ![[ảnh.png]]\n- [x] xong\n",
             None,
         )
         .unwrap();

@@ -155,6 +155,13 @@ pub const ALL: &[Cmd] = &[
     cmd("table-row", "Menu hàng của bảng", "Ghi chú", None, true),
     cmd("merge", "Gộp note khác vào đây…", "Ghi chú", None, true),
     cmd("template", "Chèn mẫu…", "Ghi chú", None, true),
+    cmd(
+        "insert-media",
+        "Chèn ảnh hoặc video…",
+        "Ghi chú",
+        None,
+        true,
+    ),
     cmd("attach", "Chèn tệp đính kèm…", "Ghi chú", None, true),
     cmd(
         "paste-attachment",
@@ -392,15 +399,22 @@ pub fn run(store: Store, id: &str) {
             }
         }
         "template" => store.overlay.set(Overlay::Template),
-        "attach" => {
-            store.spawn(async move {
-                match pick_paths(
-                    OpenDialog::files()
-                        .multiple(true)
-                        .title(tr("Chọn tệp để đính kèm")),
+        "attach" | "insert-media" => {
+            let mut dialog = OpenDialog::files().multiple(true);
+            dialog = if id == "attach" {
+                dialog.title(tr("Chọn tệp để đính kèm"))
+            } else {
+                dialog.title(tr("Chọn ảnh hoặc video")).filter(
+                    nsh_core::file_dialog::FileFilter::new(
+                        tr("Ảnh hoặc video"),
+                        corvi_core::md::IMAGES
+                            .into_iter()
+                            .chain(corvi_core::md::VIDEOS),
+                    ),
                 )
-                .await
-                {
+            };
+            store.spawn(async move {
+                match pick_paths(dialog).await {
                     Ok(Some(files)) => store.attach(
                         files
                             .into_iter()

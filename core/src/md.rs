@@ -477,7 +477,7 @@ fn scan_links(line: &str, line_no: usize, context: &str, out: &mut Vec<Link>) {
     }
 }
 
-pub(crate) fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1138,6 +1138,41 @@ pub fn split_frontmatter(src: &str) -> (&str, &str) {
     src.split_at(frontmatter(src).range.map_or(0, |r| r.end))
 }
 
+/// What an embedded file is shown as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    Image,
+    Video,
+}
+
+pub const IMAGES: [&str; 11] = [
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "heic", "tif", "tiff", "bmp",
+];
+pub const VIDEOS: [&str; 6] = ["mp4", "m4v", "mov", "webm", "mkv", "ogv"];
+
+/// What `target` (a path or a web address) is, by its extension.
+pub fn media(target: &str) -> Option<Media> {
+    let path = target.split(['?', '#']).next().unwrap_or(target);
+    let ext = path.rsplit_once('.')?.1.trim().to_lowercase();
+    if IMAGES.contains(&ext.as_str()) {
+        Some(Media::Image)
+    } else {
+        VIDEOS.contains(&ext.as_str()).then_some(Media::Video)
+    }
+}
+
+/// An embed's caption and the width it asks for, as Obsidian writes it:
+/// `caption|300`, `300` or `300x200` (the height follows the picture).
+pub fn media_width(alt: &str) -> (&str, Option<f32>) {
+    let (caption, size) = alt.rsplit_once('|').unwrap_or(("", alt));
+    let width = size.split('x').next().unwrap_or(size).trim();
+    let number = size.trim().chars().all(|c| c.is_ascii_digit() || c == 'x');
+    match width.parse::<u16>() {
+        Ok(w) if number && w > 0 => (caption.trim(), Some(f32::from(w))),
+        _ => (alt, None),
+    }
+}
+
 /// A note body as the WYSIWYG editor reads it: wikilinks become links to
 /// `wiki:target` (`wiki:!target` for embeds), so they show as links and
 /// [`from_rich`] can write them back.
@@ -1300,7 +1335,12 @@ fn links_to_wiki(line: &str) -> String {
         } else {
             target
         };
-        out.push_str(&rest[..open]);
+        // A picture's own `!` (`wiki_segment`) is the embed's.
+        let before = &rest[..open];
+        out.push_str(match before.strip_suffix('!') {
+            Some(b) if !embed.is_empty() && media(target).is_some() => b,
+            _ => before,
+        });
         if alias == default {
             out.push_str(&format!("{embed}[[{target}]]"));
         } else {
@@ -1481,7 +1521,11 @@ fn wiki_segment(out: &mut String, mut rest: &str, keep_embeds: bool) {
                 inner.split('#').next().unwrap_or(inner).trim(),
             ),
         };
-        if embed && keep_embeds {
+        if embed && media(target).is_some() {
+            // Drawn where it is, by the editor and the reader alike.
+            let alt = inner.split_once('|').map_or(target, |_| alias);
+            out.push_str(&format!("![{alt}](<wiki:!{target}>)"));
+        } else if embed && keep_embeds {
             out.push_str(&format!("[{target}](<wiki:!{target}>)"));
         } else {
             out.push_str(&format!("[{alias}](<wiki:{target}>)"));
@@ -1633,6 +1677,25 @@ mod tests {
     }
 
     #[test]
+    fn embedded_media_travel_as_images_and_come_back() {
+        let src = "Xem ![[ảnh 1.png]] và ![[clip.mp4|300]], ![[note]]\n";
+        let rich = to_rich(src);
+        assert_eq!(
+            rich,
+            "Xem ![ảnh 1.png](<wiki:!ảnh 1.png>) và ![300](<wiki:!clip.mp4>), [note](<wiki:!note>)\n"
+        );
+        assert_eq!(from_rich(&rich), src);
+        assert!(for_reading(src).contains("![300](<wiki:!clip.mp4>)"));
+        assert_eq!(media("https://x.y/a.MOV?t=1"), Some(Media::Video));
+        assert_eq!(media("a/b.JPG"), Some(Media::Image));
+        assert_eq!(media("Báo cáo.pdf"), None);
+        assert_eq!(media_width("Sơ đồ|300"), ("Sơ đồ", Some(300.0)));
+        assert_eq!(media_width("300x200"), ("", Some(300.0)));
+        assert_eq!(media_width("Hình 3"), ("Hình 3", None));
+        assert_eq!(media_width("a|b"), ("a|b", None));
+    }
+
+    #[test]
     fn a_section_is_cut_out_with_a_link_in_its_place() {
         let text =
             "# A\n\nintro\n\n## B\n\nb text\n\n### B1\n\ndeep\n\n```\n## not\n```\n\n## C\n\nc\n";
@@ -1734,7 +1797,7 @@ mod tests {
         let src = "Xem [[Kế hoạch|đây]] và ![[ảnh.png]]\n```\n[[giữ]]\n```\n[[A#B]]\n";
         assert_eq!(
             for_reading(src),
-            "Xem [đây](<wiki:Kế hoạch>) và [ảnh.png](<wiki:ảnh.png>)\n```\n[[giữ]]\n```\n[A](<wiki:A#B>)\n"
+            "Xem [đây](<wiki:Kế hoạch>) và ![ảnh.png](<wiki:!ảnh.png>)\n```\n[[giữ]]\n```\n[A](<wiki:A#B>)\n"
         );
         assert_eq!(for_reading("---\nicon: x\n---\n# T\n"), "# T\n");
         // A guessed language is for reading only, and never over a named one.
@@ -1756,7 +1819,7 @@ mod tests {
         let rich = to_rich(body);
         assert_eq!(
             rich,
-            "Xem [đây](<wiki:Kế hoạch>), [A](<wiki:A#B>), [X](<wiki:X>) và [ảnh.png](<wiki:!ảnh.png>)\n```\n[[giữ]]\n```\nviết `[[Tên]]` nhé\n"
+            "Xem [đây](<wiki:Kế hoạch>), [A](<wiki:A#B>), [X](<wiki:X>) và ![ảnh.png](<wiki:!ảnh.png>)\n```\n[[giữ]]\n```\nviết `[[Tên]]` nhé\n"
         );
         assert_eq!(from_rich(&rich), body);
         // What the Markdown writer escapes.

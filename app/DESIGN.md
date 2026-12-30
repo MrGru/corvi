@@ -106,6 +106,10 @@ controls directly; palettes and menus get their classes from one place
 | Tab bar | title follows the first line typed | text swap | instant |
 | Tab bar | close refused on a pinned tab | notice bar (above) | as notice bar |
 | Note pane | file dropped / pasted into a note | link inserted at the caret (notice only on failure); no drop-zone animation | — |
+| Note pane | image or video in the text (`media.rs`): at its own size, never wider than the text or taller than 560 pt unless `\|300` asks | `muted` box until it loads, then `fade_duration`; the box takes its shape at once | 150 ms fade / instant |
+| Note pane | image pressed in the editor, or an image or video reached with ← → (selected; Backspace takes it out) | `primary` frame | instant |
+| Note pane | video played, sought, muted | the system's own controls; never plays by itself | platform |
+| Note pane | image or video missing, or in a format the system cannot show | a line with its name instead, with “Mở bằng app khác” when the file is there | instant |
 | Kanban / calendar | card moves after “Chuyển sang…” / “Dời…” | list re-keys; the card appears in its new column | instant (keyed `each`) |
 | Inspector | property edited / added / removed | row re-keyed by its value; instant, the field is the feedback | — |
 | Inspector | invalid value | field returns to the file's value + notice bar | as notice bar |
