@@ -35,7 +35,7 @@ use serde_json::json;
 
 use corvi_core::{md, views::Layout};
 
-use crate::tables;
+use crate::{spoiler, tables};
 
 /// The starter kit without what Markdown cannot store (underline, colors,
 /// alignment, sub/superscript) or would rewrite as typed (smart quotes),
@@ -46,7 +46,7 @@ fn manager() -> &'static ExtensionManager {
         let starter = kit::starter_kit().configure(json!({
             "underline": false, "highlight": false, "subscript": false, "superscript": false,
             "textStyle": false, "textAlign": false, "typography": false,
-            "codeBlockHighlight": false,
+            "codeBlockHighlight": false, "code": false,
         }));
         // Code blocks are colored by their language; one that names none (the
         // `/` menu's) by the one its code seems to be in, which is only shown,
@@ -75,8 +75,16 @@ fn manager() -> &'static ExtensionManager {
             "table": { "fullWidth": true, "cellMinWidth": 64 },
         }));
         let looks = tables::extension();
-        ExtensionManager::with_core(vec![starter, table_kit, cell_align, looks, highlight])
-            .expect("the kits resolve")
+        ExtensionManager::with_core(vec![
+            starter,
+            table_kit,
+            cell_align,
+            looks,
+            highlight,
+            spoiler::code(),
+            spoiler::extension(),
+        ])
+        .expect("the kits resolve")
     })
 }
 
@@ -94,7 +102,7 @@ fn parse(body: &str) -> Node {
                 .parse(schema(), "")
                 .expect("an empty document")
         });
-    tables::read(doc)
+    tables::read(spoiler::read(&src, doc))
 }
 
 /// An editor over the body of `text`. `open` gets a link's target and its
@@ -670,7 +678,7 @@ pub fn toggle_highlight(session: &EditorSession) {
     session.focus();
 }
 
-/// Takes bold, italic, strike, code and highlight off the selection; its
+/// Takes bold, italic, strike, code, highlight and spoiler off the selection; its
 /// links and footnotes stay.
 pub fn clear_marks(session: &EditorSession) {
     let state = session.state();
@@ -1158,11 +1166,11 @@ pub fn paste_plain(session: &EditorSession, text: &str) {
 }
 
 pub fn body(session: &EditorSession) -> String {
-    let md = md::from_rich(
-        &MarkdownFormat::default()
-            .serialize(&tables::write(schema(), session.state().doc()))
-            .unwrap_or_default(),
-    );
+    let doc = spoiler::write(&tables::write(schema(), session.state().doc()));
+    let md = MarkdownFormat::default()
+        .serialize(&doc)
+        .unwrap_or_default();
+    let md = md::from_rich(&spoiler::bars(&md));
     let md = md::unfold_table_looks(&md);
     let md = md.trim_end();
     if md.is_empty() {
@@ -1204,14 +1212,7 @@ pub fn set_body(session: &EditorSession, body: &str) {
 /// Inserts Markdown at the selection (a template, links to attachments).
 pub fn insert(session: &EditorSession, markdown: &str) {
     let state = session.state();
-    let content = if md::fold_table_looks(markdown) != markdown {
-        parse(markdown).content().clone()
-    } else if let Ok(c) = MarkdownFormat::default().parse_fragment(schema(), &md::to_rich(markdown))
-    {
-        c
-    } else {
-        return;
-    };
+    let content = parse(markdown).content().clone();
     let mut tr = state.tr();
     tr.replace_selection(Slice::new(content, 0, 0))
         .scroll_into_view();
@@ -1673,6 +1674,132 @@ mod tests {
         assert_eq!(body_of(&s), "Xem [[Dự án|kế hoạch]] nhé 😀\n");
         set_link(&s, None);
         assert_eq!(body_of(&s), "Xem kế hoạch nhé 😀\n");
+    }
+
+    #[test]
+    fn spoilers_are_read_written_and_mixed_with_the_other_marks() {
+        let body = "Mã ||bí mật 😀|| và ||**đậm** `pa|ss` [[A]]||, a **||b||** ==||c||==\n||dòng hai||\n\n- [ ] ||# việc||\n\n| a | \\|\\|ô\\|\\| |\n| --- | --- |\n| 1 | \\|\\|`x`\\|\\| c |\n";
+        let s = session(body, |_, _| {});
+        let mut hidden = Vec::new();
+        let mut all = String::new();
+        s.state().doc().descendants(&mut |n, _, _, _| {
+            if let Some(t) = n.text() {
+                all.push_str(t);
+                if n.marks().iter().any(|m| m.ty().name() == spoiler::NAME) {
+                    hidden.push(t.to_owned());
+                }
+            }
+            true
+        });
+        assert_eq!(
+            hidden,
+            [
+                "bí mật 😀",
+                "đậm",
+                " ",
+                "pa|ss",
+                " ",
+                "A",
+                "b",
+                "c",
+                "dòng hai",
+                "# việc",
+                "ô",
+                "x"
+            ]
+        );
+        assert!(!all.contains("||"), "{all}");
+        let out = body_of(&s);
+        // The bars go around the other marks.
+        assert_eq!(
+            out,
+            body.replace("**||b||**", "||**b**||")
+                .replace("==||c||==", "||==c==||")
+        );
+        assert_eq!(body_of(&session(&out, |_, _| {})), out);
+        // What is no spoiler stays none.
+        for body in ["`a||b||c`\n", "```\n||x||\n```\n"] {
+            assert_eq!(body_of(&session(body, |_, _| {})), body);
+        }
+    }
+
+    #[test]
+    fn spoilers_are_toggled_typed_and_shown_around_the_caret() {
+        let shown = |s: &EditorSession| {
+            let state = s.state();
+            let plugins = state.plugins();
+            let p = plugins
+                .iter()
+                .find(|p| p.key().name() == "corviSpoilers")
+                .unwrap();
+            p.decorations(&state).is_some()
+        };
+        let caret = |s: &EditorSession, at: usize| {
+            let mut tr = s.state().tr();
+            tr.set_selection(TextSelection::create(s.state().doc(), at, None));
+            s.dispatch(tr).unwrap();
+        };
+        let toggle = |s: &EditorSession| {
+            let ty = schema().mark_type(spoiler::NAME).unwrap();
+            s.run(&nsh_base::rich_editor::commands::toggle_mark(
+                ty, None, true,
+            ));
+        };
+        let s = session("Có bí mật này.\ndòng `hai` hết\n", |_, _| {});
+        select(&s, " bí", "hai");
+        toggle(&s);
+        assert_eq!(
+            body_of(&s),
+            "Có ||bí mật này.||\n||dòng `hai`|| hết\n",
+            "a line each, without the spaces around"
+        );
+        assert!(!shown(&s), "just made: hidden");
+        select(&s, "mật", "mật");
+        assert!(shown(&s));
+        select(&s, "bí", "hai");
+        toggle(&s);
+        assert_eq!(body_of(&s), "Có bí mật này.\ndòng `hai` hết\n");
+        // The caret before it, as in a note just opened, does not show it.
+        let s = session("||ẩn|| x\n", |_, _| {});
+        let tell = |s: &EditorSession, what: serde_json::Value| {
+            let mut tr = s.state().tr();
+            tr.set_meta("corviSpoilers", what);
+            s.dispatch(tr).unwrap();
+        };
+        for (at, want) in [(1, false), (2, true), (3, true), (4, false)] {
+            caret(&s, at);
+            if at == 4 {
+                assert!(shown(&s), "until the veil is over it");
+                tell(&s, json!({}));
+            }
+            assert_eq!(shown(&s), want, "{at}");
+        }
+        // Pressed open, it stays so wherever the caret goes, and moves with
+        // the text before it, until it is pressed again.
+        tell(&s, json!({ "show": 1 }));
+        caret(&s, 5);
+        tell(&s, json!({}));
+        assert!(shown(&s));
+        let mut tr = s.state().tr();
+        let plain = schema().text("Đã ", vec![]);
+        tr.insert(1, Fragment::from(vec![plain])).unwrap();
+        s.dispatch(tr).unwrap();
+        assert_eq!(body_of(&s), "Đã ||ẩn|| x\n");
+        assert!(shown(&s));
+        tell(&s, json!({ "hide": 5 }));
+        tell(&s, json!({}));
+        assert!(!shown(&s));
+        select(&s, "ẩn", "x");
+        clear_marks(&s);
+        assert_eq!(body_of(&s), "Đã ẩn x\n");
+        // As a tag, on the clipboard and in a table that has to be HTML.
+        let s = session("", |_, _| {});
+        s.paste_html("<p>a <span class=\"spoiler\">b</span></p>");
+        assert_eq!(body_of(&s), "a ||b||\n");
+        let table = "<table><tbody><tr><td colspan=\"2\"><p>a <span class=\"spoiler\">b</span></p></td></tr></tbody></table>\n";
+        let out = body_of(&session(table, |_, _| {}));
+        assert!(out.contains("<span class=\"spoiler\">b</span>"), "{out}");
+        assert!(!out.contains('|') && !out.contains('\u{E003}'), "{out}");
     }
 
     #[test]

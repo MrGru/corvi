@@ -204,8 +204,8 @@ fn is_image(target: &str) -> bool {
         .any(|e| t.ends_with(e))
 }
 
-/// Inline Markdown to HTML: code, bold, italic, strike, highlight, links,
-/// images and wikilinks (to `name.html`).
+/// Inline Markdown to HTML: code, bold, italic, strike, highlight, spoilers,
+/// links, images and wikilinks (to `name.html`).
 fn inline(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -219,6 +219,16 @@ fn inline(s: &str) -> String {
         {
             out.push_str(&format!("<code>{}</code>", esc(&rest[1..1 + end])));
             rest = next(end + 2);
+            continue;
+        }
+        if rest.starts_with("||")
+            && let Some(r) = md::spoilers(rest, "||").first().filter(|r| r.start == 2)
+        {
+            out.push_str(&format!(
+                "<span class=\"spoiler\" tabindex=\"0\">{}</span>",
+                inline(&rest[r.clone()])
+            ));
+            rest = next(r.end + 2);
             continue;
         }
         for (mark, tag) in [
@@ -388,7 +398,7 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
             flush(&mut out, &mut para);
             close(&mut out, &mut list);
             out.push_str("<hr>\n");
-        } else if t.starts_with('|') {
+        } else if t.starts_with('|') && md::spoilers(t, "||").first().is_none_or(|r| r.start != 2) {
             flush(&mut out, &mut para);
             close(&mut out, &mut list);
             let mut rows = vec![t];
@@ -398,6 +408,8 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
             }
             out.push_str("<table>\n");
             for (i, r) in rows.iter().enumerate() {
+                // `\|` is a cell's own bar.
+                let r = r.replace("\\|", "\u{E002}");
                 let cells: Vec<&str> = r
                     .trim()
                     .trim_matches('|')
@@ -413,7 +425,10 @@ pub fn note_to_html(src: &str, fallback_title: &str) -> String {
                 let tag = if i == 0 { "th" } else { "td" };
                 out.push_str("<tr>");
                 for c in cells {
-                    out.push_str(&format!("<{tag}>{}</{tag}>", inline(c)));
+                    out.push_str(&format!(
+                        "<{tag}>{}</{tag}>",
+                        inline(&c.replace('\u{E002}', "|"))
+                    ));
                 }
                 out.push_str("</tr>\n");
             }
@@ -448,6 +463,9 @@ pre{background:#f4f4f5;padding:.75rem;overflow:auto;border-radius:6px}code{font-
 blockquote{border-left:3px solid #d4d4d8;margin:0;padding-left:1rem;color:#52525b}table{border-collapse:collapse}
 th,td{border:1px solid #e4e4e7;padding:.25rem .5rem;text-align:left}table.props{font-size:.85em;margin-bottom:1rem}
 img{max-width:100%}li{list-style-position:outside}
+.spoiler{border-radius:6px;background:#f7f7f5;cursor:pointer;transition:background .24s ease-out}.spoiler:not(:hover,:focus){background:#efefed}
+.spoiler,.spoiler *{transition:color .24s ease-out,text-shadow .24s ease-out}.spoiler:not(:hover,:focus),.spoiler:not(:hover,:focus) *{color:transparent;text-shadow:0 0 .6em #6b6a66}.spoiler:not(:hover,:focus) *{background:none;text-decoration:none}.spoiler:not(:hover,:focus) img{visibility:hidden}
+@media (prefers-reduced-motion:reduce){.spoiler,.spoiler *{transition:none}}
 @media print{body{margin:0;max-width:none}a{color:inherit}pre{white-space:pre-wrap}}
 ";
 
@@ -1057,6 +1075,24 @@ mod tests {
         let csv = records_to_csv(&def.columns, &recs);
         assert!(csv.starts_with("title,due\r\nA,2027-01-02\r\n"));
         assert_eq!(parse_csv(&csv).len(), recs.len() + 1);
+    }
+
+    #[test]
+    fn html_hides_spoilers_in_text_and_tables() {
+        let html = note_to_html(
+            "||**a** `b`|| x || y || z\n\n| a | b |\n|---|---|\n| \\|\\|c\\|\\| | d\\|e |\n",
+            "x",
+        );
+        let hidden = |s: &str| format!("<span class=\"spoiler\" tabindex=\"0\">{s}</span>");
+        for want in [
+            format!(
+                "<p>{} x || y || z</p>",
+                hidden("<strong>a</strong> <code>b</code>")
+            ),
+            format!("<tr><td>{}</td><td>d|e</td></tr>", hidden("c")),
+        ] {
+            assert!(html.contains(&want), "missing {want} in\n{html}");
+        }
     }
 
     #[test]

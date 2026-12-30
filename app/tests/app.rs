@@ -7,7 +7,7 @@ use nsh_core::{
     EventKind, EventPayload, MouseButton, MouseEvent,
     platform::{Idiom, Os},
 };
-use nsh_engine::{EngineConfig, Points, Root, Size};
+use nsh_engine::{EngineConfig, Point, Points, Root, Size};
 use nsh_testing::{Headless, MemoryStorage};
 
 fn temp_vault(sample: bool) -> PathBuf {
@@ -1130,6 +1130,8 @@ fn selected_text_gets_a_bar_to_format_it() -> Result<(), String> {
     app.wait_for_within(&format!("{bar} >> label:Chuyển thành: Danh sách số"), LONG)?;
     app.press(&format!("{bar} >> label:Tô sáng"))?;
     file_has(&mut app, file.clone(), "==")?;
+    app.press(&format!("{bar} >> label:Che chữ (spoiler)"))?;
+    file_has(&mut app, file.clone(), "||==**Ánh sáng**==||")?;
     app.press(&format!("{bar} >> label:Bỏ định dạng"))?;
     file_has(&mut app, file.clone(), "1. Ánh sáng\n")?;
     // Its link: typed, then taken off.
@@ -1154,6 +1156,38 @@ fn selected_text_gets_a_bar_to_format_it() -> Result<(), String> {
     app.wait_for_within(bar, LONG)?;
     app.press_key("ArrowRight")?;
     app.wait_for_gone(bar, LONG)
+}
+
+/// `||text||` typed is a spoiler, written as such.
+#[test]
+fn a_spoiler_typed_is_hidden_and_kept() -> Result<(), String> {
+    let vault = note_vault("Che", "\n");
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Che")?;
+    app.wait_for_within("id:note-editor", LONG)?;
+    app.type_text("id:note-editor", "Mã ||bí mật|| hết")?;
+    // The bars are gone from the text, not from the file.
+    app.wait_for_within("text:Mã bí mật hết", LONG)?;
+    file_has(&mut app, vault.join("Che.md"), "Mã ||bí mật|| hết")?;
+    // Its veil goes when pressed, here and while reading, and a press on
+    // the text brings it back; the line stays as it is.
+    let veil = "role:button[Hiện chữ bị che]";
+    let line = "text:Mã bí mật hết";
+    for reading in [false, true] {
+        if reading {
+            more(&mut app, "Đọc")?;
+        }
+        app.wait_for_within(veil, LONG)?;
+        let at = |what: &str| app.screen().layout(what).unwrap().unwrap().bounds;
+        let (over, text) = (at(veil), at(line));
+        let middle = over.origin.x + over.size.width * 0.5 - text.origin.x;
+        app.press(veil)?;
+        app.wait_for_gone(veil, LONG)?;
+        assert_eq!(app.screen().layout(line)?.unwrap().bounds, text, "still");
+        app.press_at(line, Point::new(middle, Points(10.0)))?;
+        app.wait_for_within(veil, LONG)?;
+    }
+    Ok(())
 }
 
 /// Read, a table is the editor's own, colors and all.
@@ -1388,7 +1422,7 @@ fn a_section_splits_off_and_a_note_merges_back() -> Result<(), String> {
 fn a_folded_section_stays_folded_for_that_note() -> Result<(), String> {
     let vault = note_vault(
         "Gập",
-        "# Gập\n\n## Mở\n\nchữ còn thấy\n\n## Đóng\n\nchữ bị gập\n",
+        "# Gập\n\n## Mở\n\nchữ còn thấy\n\n## Đóng\n\nchữ ||bị|| gập\n",
     );
     let mut app = start(Some(&vault), true);
     open_note(&mut app, "Gập")?;
@@ -1403,6 +1437,7 @@ fn a_folded_section_stays_folded_for_that_note() -> Result<(), String> {
             .is_none_or(|l| l.hidden)
     };
     app.wait_until("section hidden", LONG, hidden)?;
+    app.wait_for_gone("role:button[Hiện chữ bị che]", LONG)?;
     assert!(app.shows("chữ còn thấy"));
     // Another note and back: the fold is the note's.
     open_note(&mut app, "Kế hoạch Corvi")?;
@@ -1411,10 +1446,16 @@ fn a_folded_section_stays_folded_for_that_note() -> Result<(), String> {
     app.wait_until("still hidden", LONG, hidden)?;
     // The Markdown source folds the same section.
     more(&mut app, "Markdown")?;
-    app.wait_until("source folded", LONG, hidden)?;
+    let source = |s: &nsh_testing::Screen| {
+        s.layout("text:chữ ||bị|| gập")
+            .ok()
+            .flatten()
+            .is_none_or(|l| l.hidden)
+    };
+    app.wait_until("source folded", LONG, source)?;
     app.wait_for_within("label:Gập mục >> nth=2", LONG)?;
     app.press("label:Gập mục >> nth=2")?;
-    app.wait_for_within("text:chữ bị gập", LONG)?;
+    app.wait_for_within("text:chữ ||bị|| gập", LONG)?;
     Ok(())
 }
 

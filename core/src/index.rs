@@ -1277,7 +1277,7 @@ fn around(body: &str, m: Range<usize>) -> (String, Vec<Range<usize>>) {
     while !body.is_char_boundary(end) {
         end += 1;
     }
-    let s = body[start..end].replace('\n', " ");
+    let s = crate::md::hide_spoilers(body)[start..end].replace('\n', " ");
     (s, vec![m.start - start..m.end - start])
 }
 
@@ -1393,9 +1393,11 @@ fn snippet(body: &str, terms: &[String]) -> (String, Vec<Range<usize>>) {
         .unwrap_or(body);
     let body = &*crate::md::without_table_looks(body);
     let (folded, map) = fold_with_map(body);
+    // Found by what it hides, never shown.
+    let shown = &*crate::md::hide_spoilers(body);
     let first = terms.iter().filter_map(|t| folded.find(t.as_str())).min();
     let Some(at) = first else {
-        let s: String = body.trim_start().chars().take(140).collect();
+        let s: String = shown.trim_start().chars().take(140).collect();
         return (s.replace('\n', " "), Vec::new());
     };
     let orig_at = map[at];
@@ -1407,7 +1409,7 @@ fn snippet(body: &str, terms: &[String]) -> (String, Vec<Range<usize>>) {
     while !body.is_char_boundary(end) {
         end += 1;
     }
-    let window = &body[start..end];
+    let window = &shown[start..end];
     let mut marks = Vec::new();
     for t in terms {
         let mut from = 0;
@@ -1469,6 +1471,18 @@ mod tests {
         let mut idx = Index::open_in_memory().unwrap();
         idx.sync(&v, |_, _| {}).unwrap();
         (v, idx)
+    }
+
+    #[test]
+    fn a_snippet_shows_no_spoiler() {
+        let body = "Mã ||bí mật|| ở đây";
+        let (text, marks) = snippet(body, &["mat".into()]);
+        assert_eq!(text, "Mã ||*********|| ở đây");
+        assert_eq!(marks.len(), 1);
+        assert!(text.get(marks[0].clone()).is_some());
+        assert!(!snippet(body, &["xyz".into()]).0.contains("mật"));
+        let at = body.find("bí").unwrap();
+        assert!(!around(body, at..at + 3).0.contains("bí"));
     }
 
     #[test]

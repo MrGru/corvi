@@ -54,7 +54,7 @@ soft lavender-on-night in dark mode.
 `btn` / `btn_icon` (Primary, Secondary, Ghost, Outline × Sm, Md), `icon_btn` (icon or
 text glyph, with tooltip), `tab`, `nav_row`, `inline_field`, `tip`, `check`, `field`,
 `cell_field`, `row`, `row_label`, `muted`, `section`, `title`, `badge`, `kbd`,
-`dot`, `add_bar`, `popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`; for settings
+`dot`, `add_bar`, `veil`, `popup_surface`, `top_bar`, `scrim`, `empty`, `banner`, `marked`; for settings
 (`ui/form.rs`) `settings_list`, `setting`, `toggle`, `segmented`, `stepper`, `theme_picker`. Features never style `nsh_base`
 controls directly; palettes and menus get their classes from one place
 (`overlays.rs` `ITEM_CLASS`, `views_ui.rs` `item`).
@@ -130,6 +130,7 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | text selected, or cells of a table → `format_bar` over it once the selection rests 180 ms (under it on touch, where the system's menu is above); hidden under a dialog | enters with `popup_enter`, leaves instantly | `FAST` |
 | Note pane | format bar: block name pressed → what it turns into; link → its field; a mark on | menu grows from it (`popup`); field in a popup; glyph turns `primary` | the menu's own / `INSTANT` |
 | Note pane | pointer over a code block → its language (menu to change it) and copy at the corner | opacity 0 → 1 with `group_hover`; also shown by keyboard focus, while the menu is open, and always on touch | `INSTANT` |
+| Note pane | spoiler `\|\|text\|\|` (format bar, ⌘⇧P, or typed) pressed open; pressed again, hidden; also shown while the caret is in it. The reader draws its paragraph with the editor, so it does the same | `ui::veil`, an `accent` pill per line with a blurred smudge per word, laid over transparent text (nothing reflows): opacity 1 ↔ 0, the text staying until it is covered; `input` wash on hover and press | `BASE` / `INSTANT`; instant with reduced motion |
 | Note pane | callout `> [!kind]`, `==highlight==`, footnote `[^1]` | styled by node / mark classes as typed; footnote press scrolls to its note and back | instant (scroll is the feedback) |
 | Note pane | `[[note#heading]]`, `[[note#^id]]` followed; bookmark `note#heading` opened | note opens, then caret + scroll to the heading or block (120 ms after it shows) | the scroll is the feedback |
 | Reading mode | `![[note#section]]`, `![[view:Name]]`, `![[query:…]]` | quoted block filled in when read off the UI thread (text first, embeds a moment later) | instant swap |

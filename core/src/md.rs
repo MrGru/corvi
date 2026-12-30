@@ -140,7 +140,7 @@ pub fn line_title(body: &str) -> Option<String> {
             t = next.trim_start();
         }
         let mut s = plain_links(&unescape(&link_labels(t)));
-        for m in ["**", "__", "~~", "==", "`"] {
+        for m in ["**", "__", "~~", "==", "||", "`"] {
             s = s.replace(m, "");
         }
         let s = s.trim().trim_matches(|c| matches!(c, '*' | '_')).trim();
@@ -943,7 +943,9 @@ fn plain_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("[[") {
-        let Some(len) = rest[start + 2..].find("]]") else { break };
+        let Some(len) = rest[start + 2..].find("]]") else {
+            break;
+        };
         out.push_str(&rest[..start]);
         let inner = &rest[start + 2..start + 2 + len];
         out.push_str(inner.rsplit_once('|').map_or(inner, |(_, l)| l));
@@ -951,6 +953,47 @@ fn plain_links(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The texts `line` hides between two `bar`s (`||text||`), as byte ranges.
+/// `a || b || c` (spaces inside) hides nothing.
+pub fn spoilers(line: &str, bar: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = line[at..].find(bar) {
+        let start = at + i + bar.len();
+        let text = line[start..].find(bar).map(|len| &line[start..start + len]);
+        at = match text.filter(|t| !t.is_empty() && t.trim().len() == t.len()) {
+            Some(t) => {
+                out.push(start..start + t.len());
+                start + t.len() + bar.len()
+            }
+            None => start,
+        };
+    }
+    out
+}
+
+/// `src` with an asterisk for each byte its spoilers hide, for the places
+/// that show a piece of a note as it is written: every position stays.
+// ponytail: `a||b||c` in code is starred there too.
+pub fn hide_spoilers(src: &str) -> std::borrow::Cow<'_, str> {
+    // In a table the bars are escaped: a bare one ends the cell.
+    let bars = ["||", "\\|\\|"];
+    if !bars.iter().any(|b| src.contains(b)) {
+        return src.into();
+    }
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive('\n') {
+        let mut line = line.to_owned();
+        for bar in bars {
+            for r in spoilers(&line, bar) {
+                line.replace_range(r.clone(), &"*".repeat(r.len()));
+            }
+        }
+        out.push_str(&line);
+    }
+    out.into()
 }
 
 /// The block id a line ends with (`text ^id`), as `[[note#^id]]` finds it.
@@ -1571,10 +1614,16 @@ mod tests {
     fn an_unnamed_note_is_called_by_its_first_line() {
         let t = |src: &str| parse(src, "Untitled 2027-01-02 030405").title;
         assert_eq!(t(""), "Untitled");
-        assert_eq!(t("---\nnote_id: \"x\"\n---\n\n  \nMua sữa\nvà bánh\n"), "Mua sữa");
+        assert_eq!(
+            t("---\nnote_id: \"x\"\n---\n\n  \nMua sữa\nvà bánh\n"),
+            "Mua sữa"
+        );
         assert_eq!(t("Dòng đầu\n# Mục\n"), "Dòng đầu");
         assert_eq!(t("---\n# \n## Kế **hoạch** quý\n"), "Kế hoạch quý");
-        assert_eq!(t("- [ ] Gọi [An](tel:1) về [[a/b|dự án]]\n"), "Gọi An về dự án");
+        assert_eq!(
+            t("- [ ] Gọi [An](tel:1) về [[a/b|dự án]]\n"),
+            "Gọi An về dự án"
+        );
         assert_eq!(t("\\#tag và snake\\_case\n"), "#tag và snake_case");
         assert_eq!(t(&"dài ".repeat(60)).chars().count(), 80);
         // A name the person gave stays, whatever the first line says.
@@ -1585,7 +1634,8 @@ mod tests {
 
     #[test]
     fn a_section_is_cut_out_with_a_link_in_its_place() {
-        let text = "# A\n\nintro\n\n## B\n\nb text\n\n### B1\n\ndeep\n\n```\n## not\n```\n\n## C\n\nc\n";
+        let text =
+            "# A\n\nintro\n\n## B\n\nb text\n\n### B1\n\ndeep\n\n```\n## not\n```\n\n## C\n\nc\n";
         let (rest, note, title) = cut_section(text, 4, "[[B]]").unwrap();
         assert_eq!(title, "B");
         assert_eq!(rest, "# A\n\nintro\n\n[[B]]\n## C\n\nc\n");
@@ -1626,6 +1676,21 @@ mod tests {
         for s in ["![[ảnh.png]]\n", "x ![[A]] y\n", "```\n![[A]]\n```\n"] {
             assert_eq!(expand_embeds(s, &read), s);
         }
+    }
+
+    #[test]
+    fn spoilers_are_starred_byte_for_byte() {
+        for (src, want) in [
+            ("a ||mật|| b ||x||\n", "a ||*****|| b ||*||\n"),
+            ("| \\|\\|x y\\|\\| | b |", "| \\|\\|***\\|\\| | b |"),
+            ("a || b || c", "a || b || c"),
+            ("a || b ||c||", "a || b ||*||"),
+            ("||một\nhai||", "||một\nhai||"),
+            ("||||", "||||"),
+        ] {
+            assert_eq!(hide_spoilers(src), want);
+        }
+        assert_eq!(line_title("||Bí mật||").as_deref(), Some("Bí mật"));
     }
 
     #[test]
@@ -1677,7 +1742,10 @@ mod tests {
         assert_eq!(for_reading(code), code.replacen("```", "```rust", 1));
         assert_eq!(to_rich(code), code);
         assert_eq!(block_id("Một ý ^ab-12"), Some("ab-12"));
-        assert_eq!(parse("# Tin [[Kế hoạch]] và [[a/b|B]]\n", "x").title, "Tin Kế hoạch và B");
+        assert_eq!(
+            parse("# Tin [[Kế hoạch]] và [[a/b|B]]\n", "x").title,
+            "Tin Kế hoạch và B"
+        );
         assert_eq!(block_id("^ab"), None);
         assert_eq!(block_id("giá 2^3"), None);
     }

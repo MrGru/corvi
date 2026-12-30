@@ -870,7 +870,7 @@ fn append(text: &str, add: &str) -> String {
 
 /// A task's text without its date, priority and reminder markers.
 pub fn clean_task_text(text: &str) -> String {
-    let mut t = text.to_owned();
+    let mut t = md::hide_spoilers(text).into_owned();
     for (m, _) in md::PRIORITIES {
         t = t.replace(m, "");
     }

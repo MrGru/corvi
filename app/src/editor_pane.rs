@@ -28,7 +28,7 @@ use nsh_core::{
 use corvi_core::{index::Resolved, md};
 
 use crate::{
-    commands, format_bar, rich,
+    commands, format_bar, rich, spoiler,
     store::{FileEdit, Main, Overlay, SaveState, Settings, Spot, Store, stem_of, store},
     table_ui,
     tables::{self, Line},
@@ -588,12 +588,14 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             untracked(|| by_key.open_menu_at_caret(column));
         }
     });
-    let (grown, scrolled, resized, pressed) = (
-        tables.clone(),
-        tables.clone(),
-        tables.clone(),
-        tables.clone(),
-    );
+    let veils = spoiler::Veils::new(&session);
+    let over = (tables.clone(), veils.clone());
+    let relayout = move || {
+        over.0.relayout();
+        over.1.relayout();
+    };
+    let (grown, scrolled, resized) = (relayout.clone(), relayout.clone(), relayout);
+    let pressed = tables.clone();
     let numbers = session.clone();
     let layer = view()
         .absolute()
@@ -603,6 +605,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             move || numbered.get(),
             move || line_numbers(numbers.clone(), ask, view_at, digits, side),
         ))
+        .child(veils.layer())
         .child(block_grip(&session, side))
         .child(tables.layer());
     let editor = rich_editor()
@@ -621,7 +624,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         })
         .on_content_size_change(move |_: &RichEditorEvent| {
             ask.update(|n| *n += 1);
-            grown.relayout();
+            grown();
         })
         .placeholder(tr("Viết gì đó, hoặc gõ / để chèn khối"))
         .auto_focus(is_desktop())
@@ -654,7 +657,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             };
             pressed.open_menu(m.table as usize, line);
         })
-        .on_table_scroll(move || scrolled.relayout())
+        .on_table_scroll(scrolled)
         // The Markdown is made when the text is read (a save, the word
         // count), not per key: a 1 MB note takes ~15 ms to write.
         .on_change(move |_: &RichEditorChange| store.rich_edited())
@@ -673,7 +676,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             .on_layout(move |b: &Bounds<Points>| {
                 room.set(b.size.height.0);
                 width.set(b.size.width.0);
-                resized.relayout();
+                resized();
             })
             .child(editor)
             .child(slash)
@@ -1235,6 +1238,7 @@ pub(crate) fn rich_classes() -> RichEditorClasses {
         ("bold", "font-bold"),
         ("italic", "italic"),
         ("strike", "line-through"),
+        (spoiler::NAME, spoiler::HIDDEN),
         ("code", "font-mono bg-muted rounded-sm"),
         ("link", "text-primary underline"),
         (

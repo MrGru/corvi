@@ -402,7 +402,7 @@ fn preview_of(text: &str) -> String {
         out.push_str(l);
         out.push('\n');
     }
-    out.trim_end().to_owned()
+    md::hide_spoilers(out.trim_end()).into_owned()
 }
 
 fn now_ms() -> f64 {

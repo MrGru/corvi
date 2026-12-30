@@ -75,6 +75,7 @@ icons! {
     Settings = "settings",
     Sidebar = "sidebar",
     Sort = "sort",
+    Spoiler = "spoiler",
     Star = "star",
     Strike = "strike",
     Table = "table",

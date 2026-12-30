@@ -6,19 +6,19 @@ use std::sync::Arc;
 
 use nsh_base::{
     MenuEvent, menu, menu_item,
-    rich_editor::view::{EditorSession, NodeViews, SessionEventKind, rich_editor},
+    rich_editor::view::{EditorSession, NodeViews, RichEditorEvent, SessionEventKind, rich_editor},
     submenu,
     text_view::{Block, CustomNode, MarkdownPlugin, ParseContext, mdast},
     theme,
 };
 use nsh_core::prelude::*;
 
-use corvi_core::md::LOOK_MARKS;
+use corvi_core::md::{self, LOOK_MARKS};
 
 use crate::{
     editor_pane::{open_href, rich_classes},
     lang::tr,
-    rich,
+    rich, spoiler,
     store::store,
     tables::{self, COLORS, INK, Line, TINT},
     ui,
@@ -378,7 +378,7 @@ pub(crate) fn put<T: PartialEq + 'static>(to: Signal<T>, value: T) {
     }
 }
 
-fn clip(b: Bounds<Points>, to: Bounds<Points>) -> Bounds<Points> {
+pub(crate) fn clip(b: Bounds<Points>, to: Bounds<Points>) -> Bounds<Points> {
     let left = b.origin.x.max(to.origin.x);
     let right = b.right().min(to.right());
     Bounds::new(
@@ -494,7 +494,8 @@ fn swatch(key: &'static str, id: &'static str) -> View {
 const READ_TABLE: &str = "corvi-table";
 
 /// Draws a note's tables for reading with the editor itself, so that they
-/// look as they do while written.
+/// look as they do while written; and the paragraphs and headings with a
+/// spoiler, which only the editor hides and shows.
 pub struct ReadTables;
 
 /// What only the reader's own table shows: formulas, pictures, HTML and
@@ -516,10 +517,22 @@ impl MarkdownPlugin for ReadTables {
         let source = match node {
             mdast::Node::Table(_) => {
                 let source = cx.node_source(node)?;
-                if !source.contains(LOOK_MARKS.0) && readers_own(node) {
+                if !source.contains(LOOK_MARKS.0) && !source.contains("\\|\\|") && readers_own(node)
+                {
                     return None;
                 }
                 // In a quote, its lines still have their marks.
+                source
+                    .lines()
+                    .map(|l| l.trim_start_matches([' ', '\t', '>']))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            mdast::Node::Paragraph(_) | mdast::Node::Heading(_) => {
+                let source = cx.node_source(node)?;
+                if source.lines().all(|l| md::spoilers(l, "||").is_empty()) {
+                    return None;
+                }
                 source
                     .lines()
                     .map(|l| l.trim_start_matches([' ', '\t', '>']))
@@ -556,8 +569,13 @@ fn read_table(source: &str) -> impl IntoElement {
     if let Some(nodes) = &mut classes.nodes {
         nodes.remove("table");
     }
+    let veils = spoiler::Veils::new(&session);
+    let (grown, scrolled) = (veils.clone(), veils.clone());
     rich_editor()
         .editor(session)
+        .content_layer(veils.layer())
+        .on_content_size_change(move |_: &RichEditorEvent| grown.relayout())
+        .on_table_scroll(move || scrolled.relayout())
         .editable(false)
         .classes(classes)
         .accessibility_label(tr("Bảng"))

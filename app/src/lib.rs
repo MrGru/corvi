@@ -15,6 +15,7 @@ mod rich;
 pub mod sample;
 mod settings;
 mod shell;
+mod spoiler;
 mod store;
 mod table_ui;
 mod tables;

@@ -16,7 +16,7 @@ use nsh_core::prelude::*;
 use crate::{
     editor_pane::block_icon,
     lang::tr,
-    rich,
+    rich, spoiler,
     store::{Overlay, store},
     table_ui::{self, colors, put},
     tables::{self, INK, TINT},
@@ -123,6 +123,13 @@ pub fn bar(session: &EditorSession, tables: &table_ui::Controls) -> impl IntoEle
                 .child(mark(s, rev, ui::Icon::Bold, tr("Đậm"), "bold"))
                 .child(mark(s, rev, ui::Icon::Italic, tr("Nghiêng"), "italic"))
                 .child(mark(s, rev, ui::Icon::Strike, tr("Gạch ngang"), "strike"))
+                .child(mark(
+                    s,
+                    rev,
+                    ui::Icon::Spoiler,
+                    tr("Che chữ (spoiler)"),
+                    spoiler::NAME,
+                ))
                 .child(mark(s, rev, ui::Icon::Code, tr("Code"), "code"))
                 .child(
                     lights(

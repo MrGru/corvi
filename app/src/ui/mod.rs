@@ -291,6 +291,72 @@ pub fn add_bar(
         .child(icon(Icon::Plus).size(px(12.0)))
 }
 
+/// The veil over a line of hidden text, a soft smudge for each of its
+/// `words` (from the veil's left, and how wide): `on` or faded away, when
+/// presses go through it. It takes no part in the text's layout.
+pub fn veil(
+    label: &'static str,
+    on: impl Fn() -> bool + Copy + 'static,
+    words: Memo<Vec<(f32, f32)>>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let count = computed(move || (0..words.with(Vec::len)).collect::<Vec<_>>());
+    let smudge = move |i: usize| {
+        let word = move || words.with(|w| w.get(i).copied().unwrap_or_default());
+        // Only its shadow is seen: it lies outside the veil, which clips it.
+        view()
+            .absolute()
+            .left(move || px(word().0 - 2000.0))
+            .w(move || px(word().1))
+            .top(percentage(0.3))
+            .bottom(percentage(0.26))
+            .rounded_full()
+            .app_class("shadow-[2000px_0_8px_#000] shadow-muted-foreground/60")
+            .pointer_events(PointerEvents::None)
+    };
+    view()
+        .opacity(move || if on() { 1.0_f32 } else { 0.0 })
+        .transition_opacity()
+        .duration(motion::BASE)
+        .ease_out()
+        .pointer_events(move || {
+            if on() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .accessibility_elements_hidden(move || !on())
+        .child(
+            button()
+                .on_press(on_press)
+                .accessibility_label(label)
+                .focusable(on)
+                .size_full()
+                .cursor_pointer()
+                .overflow_hidden()
+                .rounded(move || theme().radius)
+                .bg(move || theme().accent)
+                .transition_colors()
+                .duration(motion::INSTANT)
+                .ease_out()
+                .hover(|s| s.bg(move || theme().input.opacity(0.6)))
+                .active(|s| s.bg(move || theme().input))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(each(count, |i| *i, move |i, _| smudge(i.get_untracked()))),
+        )
+}
+
+/// The box of a [`veil`] over text whose line is `line`: a little wider than
+/// the text, and lower than the line, so that lines stay apart.
+pub fn veil_box(line: Bounds<Points>) -> Bounds<Points> {
+    let (x, y) = (px(2.0), line.size.height * 0.09);
+    Bounds::new(
+        Point::new(line.origin.x - x, line.origin.y + y),
+        nsh_core::prelude::Size::new(line.size.width + x * 2.0, line.size.height - y * 2.0),
+    )
+}
+
 /// The hint over an icon-only control (desktops, after the pointer rests).
 pub fn tip(label: impl IntoReactive<SharedString>) -> View {
     view()
