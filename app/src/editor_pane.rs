@@ -28,7 +28,7 @@ use nsh_core::{
 use corvi_core::{index::Resolved, md};
 
 use crate::{
-    commands, rich,
+    commands, format_bar, rich,
     store::{FileEdit, Main, Overlay, SaveState, Settings, Spot, Store, stem_of, store},
     table_ui,
     tables::{self, Line},
@@ -639,7 +639,13 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
         })
         .auto_correct(move || store.settings.with(|s| s.spellcheck))
         .content_layer(layer)
-        .bubble_menu(tables.toolbar())
+        .bubble_menu(format_bar::bar(&session, &tables))
+        // Touch systems put their own menu (copy, paste) above it.
+        .bubble_menu_placement(if is_desktop() {
+            Placement::Top
+        } else {
+            Placement::Bottom
+        })
         .on_table_menu(move |m: &RichEditorTableMenu| {
             let line = match (m.row, m.column) {
                 (Some(r), _) => Line::Row(r as usize),
@@ -746,14 +752,15 @@ fn menu_top((top, bottom): (f32, f32), height: f32, room: f32) -> f32 {
     }
 }
 
-/// The icon of a block in the `/` menu.
-fn block_icon(b: rich::Block) -> ui::Icon {
+/// The icon of a block in the `/` and the turn-into menus.
+pub(crate) fn block_icon(b: rich::Block) -> ui::Icon {
     use rich::Block;
     match b {
         Block::Text => ui::Icon::Text,
         Block::Heading(1) => ui::Icon::Heading1,
         Block::Heading(2) => ui::Icon::Heading2,
-        Block::Heading(_) => ui::Icon::Heading3,
+        Block::Heading(3) => ui::Icon::Heading3,
+        Block::Heading(_) => ui::Icon::Heading4,
         Block::Bullets => ui::Icon::List,
         Block::Numbers => ui::Icon::Numbers,
         Block::Tasks => ui::Icon::Check,

@@ -7,6 +7,7 @@ mod actions;
 mod code_block;
 mod commands;
 mod editor_pane;
+mod format_bar;
 mod overlays;
 mod pages;
 mod rich;

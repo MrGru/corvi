@@ -127,7 +127,8 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | caret in a table, or its right / bottom edge hovered → `ui::add_bar` | bar fades in and out; `accent` wash on hover | `INSTANT` |
 | Note pane | caret or selection moves between table cells → `primary` frame | the frame moves at once: it follows the caret | instant |
 | Note pane | table grip pressed → the row's or column's menu | grip turns `primary`; menu grows from it (`popup`), colors and Align open as submenus | the menu's own |
-| Note pane | text or cells selected in a table → toolbar over them | enters with `popup_enter`, leaves instantly | `FAST` |
+| Note pane | text selected, or cells of a table → `format_bar` over it once the selection rests 180 ms (under it on touch, where the system's menu is above); hidden under a dialog | enters with `popup_enter`, leaves instantly | `FAST` |
+| Note pane | format bar: block name pressed → what it turns into; link → its field; a mark on | menu grows from it (`popup`); field in a popup; glyph turns `primary` | the menu's own / `INSTANT` |
 | Note pane | pointer over a code block → its language (menu to change it) and copy at the corner | opacity 0 → 1 with `group_hover`; also shown by keyboard focus, while the menu is open, and always on touch | `INSTANT` |
 | Note pane | callout `> [!kind]`, `==highlight==`, footnote `[^1]` | styled by node / mark classes as typed; footnote press scrolls to its note and back | instant (scroll is the feedback) |
 | Note pane | `[[note#heading]]`, `[[note#^id]]` followed; bookmark `note#heading` opened | note opens, then caret + scroll to the heading or block (120 ms after it shows) | the scroll is the feedback |

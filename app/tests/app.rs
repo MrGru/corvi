@@ -1104,6 +1104,58 @@ fn a_table_from_the_slash_menu_grows_and_aligns() -> Result<(), String> {
     Ok(())
 }
 
+/// The bar over selected text: what its blocks turn into, marks and a link.
+#[test]
+fn selected_text_gets_a_bar_to_format_it() -> Result<(), String> {
+    let vault = note_vault("Chữ", "nh sáng\n");
+    let mut app = start(Some(&vault), true);
+    open_note(&mut app, "Chữ")?;
+    let bar = "role:toolbar[Định dạng chữ đã chọn]";
+    let file = vault.join("Chữ.md");
+    app.wait_for_within("id:note-editor", LONG)?;
+    // Typed, so that the editor has the keyboard before ⌘A.
+    app.type_text("id:note-editor", "Á")?;
+    app.wait_for_within("text:Ánh sáng", LONG)?;
+    assert!(!app.screen().matches(bar)?, "nothing is selected");
+    app.press_key("Meta+A")?;
+    app.wait_for_within(bar, LONG)?;
+    app.press(&format!("{bar} >> label:Đậm"))?;
+    file_has(&mut app, file.clone(), "**Ánh sáng**")?;
+    assert!(app.screen().selected(&format!("{bar} >> label:Đậm"))?);
+    // The selection stays, and with it the bar.
+    app.press(&format!("{bar} >> label:Chuyển thành: Văn bản"))?;
+    app.wait_for_within("role:menuitem[Danh sách số]", LONG)?;
+    app.press("role:menuitem[Danh sách số]")?;
+    file_has(&mut app, file.clone(), "1. **Ánh sáng**")?;
+    app.wait_for_within(&format!("{bar} >> label:Chuyển thành: Danh sách số"), LONG)?;
+    app.press(&format!("{bar} >> label:Tô sáng"))?;
+    file_has(&mut app, file.clone(), "==")?;
+    app.press(&format!("{bar} >> label:Bỏ định dạng"))?;
+    file_has(&mut app, file.clone(), "1. Ánh sáng\n")?;
+    // Its link: typed, then taken off.
+    app.press(&format!("{bar} >> label:Gắn link"))?;
+    app.wait_for_within("id:link-field", LONG)?;
+    app.type_text("id:link-field", "corvi.app\n")?;
+    file_has(&mut app, file.clone(), "1. [Ánh sáng](https://corvi.app)")?;
+    app.wait_for_gone("id:link-field", LONG)?;
+    assert!(!app.screen().enabled(&format!("{bar} >> label:Tô sáng"))?);
+    app.press(&format!("{bar} >> label:Gắn link"))?;
+    app.wait_for_within("label:Bỏ link", LONG)?;
+    assert_eq!(
+        app.screen().input_text("id:link-field")?,
+        Some("https://corvi.app")
+    );
+    app.press("label:Bỏ link")?;
+    file_has(&mut app, file, "1. Ánh sáng\n")?;
+    // No bar over a dialog, or over a caret.
+    app.press_key("Meta+P")?;
+    app.wait_for_gone(bar, LONG)?;
+    app.press_key("Escape")?;
+    app.wait_for_within(bar, LONG)?;
+    app.press_key("ArrowRight")?;
+    app.wait_for_gone(bar, LONG)
+}
+
 /// Read, a table is the editor's own, colors and all.
 #[test]
 fn a_table_reads_as_it_is_written() -> Result<(), String> {

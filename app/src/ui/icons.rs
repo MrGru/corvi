@@ -55,6 +55,8 @@ icons! {
     Heading1 = "heading-1",
     Heading2 = "heading-2",
     Heading3 = "heading-3",
+    Heading4 = "heading-4",
+    Highlight = "highlight",
     History = "history",
     Italic = "italic",
     Kanban = "kanban",

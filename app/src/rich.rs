@@ -6,24 +6,29 @@ use crate::lang::tr;
 use std::sync::{Arc, OnceLock};
 
 use nsh_base::rich_editor::{
-    commands::{BoxCommand, set_block_type, wrap_in, wrap_in_list},
+    commands::{
+        BoxCommand, chain, command, get_mark_range, set_block_type,
+        tiptap::{clear_nodes, toggle_list},
+        wrap_in, wrap_in_list,
+    },
     extensions::{
         Extension, ExtensionManager, GlobalAttributes,
         code_block::CodeBlockHighlightOptions,
         kit,
-        link::{LinkOptions, link},
+        link::{LinkOptions, link, unset_link},
         markdown::markdown,
         suggestion::{
             SuggestionOptions, SuggestionTrigger, replace_suggestion, suggestion, suggestion_state,
         },
     },
     formats::{DocFormat, MarkdownFormat},
-    model::{AttrSpec, Fragment, Node, Schema, Slice},
+    model::{AttrSpec, Fragment, Mark, Node, ResolvedPos, Schema, Slice},
     state::{
         ADD_TO_HISTORY, Decoration, DecorationKind, DecorationSet, EditorState, EditorStateConfig,
         PluginKey, PluginSpec, PluginState, TextSelection, Transaction,
     },
     tables::commands::insert_table,
+    transform::MarkMatch,
     view::{EditorSession, NodeViews},
 };
 use serde_json::json;
@@ -181,7 +186,7 @@ pub enum Block {
 
 /// The `/` menu: each block, its label, the words it is found by (accents
 /// and case aside, `text::fold`) and what it makes.
-pub const BLOCKS: [(Block, &str, &str, &str); 16] = [
+pub const BLOCKS: [(Block, &str, &str, &str); 17] = [
     (
         Block::Text,
         "Văn bản",
@@ -196,6 +201,12 @@ pub const BLOCKS: [(Block, &str, &str, &str); 16] = [
     ),
     (Block::Heading(2), "Tiêu đề 2", "h2 heading", "Tiêu đề vừa"),
     (Block::Heading(3), "Tiêu đề 3", "h3 heading", "Tiêu đề nhỏ"),
+    (
+        Block::Heading(4),
+        "Tiêu đề 4",
+        "h4 heading",
+        "Tiêu đề nhỏ nhất",
+    ),
     (
         Block::Bullets,
         "Danh sách",
@@ -400,6 +411,356 @@ pub fn apply_block(session: &EditorSession, block: Block) {
             true
         }
     };
+    session.focus();
+}
+
+// -- formatting what is selected --------------------------------------------
+
+/// The `href` a highlight travels as (`md::to_rich`).
+const HIGHLIGHT: &str = "hl:";
+
+/// The blocks a selection turns into; the others of [`BLOCKS`] are inserted.
+pub fn turns_into() -> impl Iterator<Item = (Block, &'static str)> {
+    BLOCKS
+        .iter()
+        .filter(|(b, ..)| {
+            !matches!(
+                b,
+                Block::Table | Block::View(_) | Block::Divider | Block::Footnote
+            )
+        })
+        .map(|(b, label, ..)| (*b, tr(label)))
+}
+
+/// What the text block at `at` is, by the innermost node that says.
+fn kind_at(at: &ResolvedPos) -> Block {
+    (1..=at.depth)
+        .rev()
+        .find_map(|d| {
+            let node = at.node(d);
+            Some(match node.ty().name() {
+                "heading" => Block::Heading(node.attrs().get("level")?.as_u64()? as u8),
+                "codeBlock" => Block::Code,
+                "bulletList" => Block::Bullets,
+                "orderedList" => Block::Numbers,
+                "taskList" => Block::Tasks,
+                "blockquote" if callout_family(node).is_some() => Block::Callout,
+                "blockquote" => Block::Quote,
+                _ => return None,
+            })
+        })
+        .unwrap_or(Block::Text)
+}
+
+/// The selected text blocks, each by where its selected text starts and ends.
+/// One with none of it selected is left out: the empty line kept last in a
+/// note, the block after one selected by its whole line. None in or over a
+/// table: a Markdown cell holds only text.
+fn selected_blocks(state: &EditorState) -> Vec<(usize, usize)> {
+    let sel = state.selection();
+    let (from, to) = (sel.from(), sel.to());
+    let mut blocks = Vec::new();
+    let mut table = false;
+    state.doc().nodes_between(from, to, &mut |n, pos, _, _| {
+        table |= n.ty().name() == "table";
+        if n.is_textblock() {
+            let (start, end) = (from.max(pos + 1), to.min(pos + n.node_size() - 1));
+            if start < end {
+                blocks.push((start, end));
+            }
+        }
+        !n.is_textblock()
+    });
+    if table { Vec::new() } else { blocks }
+}
+
+/// The kinds of the selected text blocks, each once.
+pub fn selected_kinds(state: &EditorState) -> Vec<Block> {
+    let mut kinds = Vec::new();
+    for (start, _) in selected_blocks(state) {
+        if let Ok(at) = state.doc().resolve(start) {
+            let kind = kind_at(&at);
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+    }
+    kinds
+}
+
+/// Takes the `[!kind]` out of the callouts whose first line is selected.
+fn drop_callout_markers() -> BoxCommand {
+    command(|state, dispatch| {
+        let sel = state.selection();
+        let mut tr = state.tr();
+        let mut marks = Vec::new();
+        state
+            .doc()
+            .nodes_between(sel.from(), sel.to(), &mut |n, pos, _, _| {
+                if n.ty().name() == "blockquote" && callout_family(n).is_some() {
+                    let first = n.child(0);
+                    if first.is_textblock() && sel.from() <= pos + 1 + first.node_size() {
+                        let text = first.text_content();
+                        let rest = text.split_once(']').map_or("", |(_, r)| r);
+                        let rest = rest.strip_prefix(['+', '-']).unwrap_or(rest).trim_start();
+                        let len = text[..text.len() - rest.len()].encode_utf16().count();
+                        marks.push((pos + 2, pos + 2 + len));
+                    }
+                }
+                true
+            });
+        for (from, to) in marks.into_iter().rev() {
+            if tr.delete(from, to).is_err() {
+                return false;
+            }
+        }
+        if let Some(dispatch) = dispatch {
+            dispatch(tr);
+        }
+        true
+    })
+}
+
+/// Starts the selected quote with `[!note]`: a callout.
+fn mark_callout() -> BoxCommand {
+    command(|state, dispatch| {
+        let from = state.selection().resolved_from().clone();
+        let mut tr = state.tr();
+        // Not `insert_text`: it would take the first word's marks.
+        let marker = Fragment::from(vec![schema().text("[!note] ", vec![])]);
+        if tr.insert(from.start(from.depth), marker).is_err() {
+            return false;
+        }
+        if let Some(dispatch) = dispatch {
+            dispatch(tr);
+        }
+        true
+    })
+}
+
+/// Turns the selected blocks into `block`, their text and the selection
+/// kept, in one undo step. A list that becomes another kind of list changes
+/// as a whole, so its nested items stay nested.
+pub fn turn_into(session: &EditorSession, block: Block) {
+    let ty = |n: &str| schema().node_type(n).expect("the kit has it");
+    let kinds = selected_kinds(&session.state());
+    let list = |b: &Block| matches!(b, Block::Bullets | Block::Numbers | Block::Tasks);
+    if !kinds.is_empty() && kinds != [block] {
+        // Only the blocks counted above.
+        let state = session.state();
+        let blocks = selected_blocks(&state);
+        if let (Some((from, _)), Some((_, to))) = (blocks.first(), blocks.last()) {
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::create(state.doc(), *from, Some(*to)));
+            let _ = session.dispatch(tr);
+        }
+        let mut steps = Vec::new();
+        if !(list(&block) && kinds.iter().all(list)) {
+            steps = vec![drop_callout_markers(), clear_nodes()];
+        }
+        match block {
+            Block::Heading(l) => steps.push(set_block_type(
+                ty("heading"),
+                Some([("level".to_owned(), json!(l))].into()),
+            )),
+            Block::Code => steps.push(set_block_type(ty("codeBlock"), None)),
+            Block::Bullets | Block::Numbers | Block::Tasks => {
+                let (list, item) = match block {
+                    Block::Bullets => ("bulletList", "listItem"),
+                    Block::Numbers => ("orderedList", "listItem"),
+                    _ => ("taskList", "taskItem"),
+                };
+                steps.push(toggle_list(ty(list), ty(item), false, Default::default()));
+            }
+            Block::Quote => steps.push(wrap_in(ty("blockquote"), None)),
+            Block::Callout => steps.extend([wrap_in(ty("blockquote"), None), mark_callout()]),
+            // Cleared, they are paragraphs. The rest are not in `turns_into`.
+            _ => {}
+        }
+        session.run(&chain(steps));
+    }
+    session.focus();
+}
+
+/// The marks of `href` as the document has them.
+fn link_mark(href: &str) -> Option<Mark> {
+    schema()
+        .mark_type("link")?
+        .create(Some([("href".to_owned(), json!(href))].into()))
+        .ok()
+}
+
+/// The first link in the selection, highlights aside.
+pub fn selected_link(state: &EditorState) -> Option<String> {
+    let mut found = None;
+    for range in state.selection().ranges() {
+        state
+            .doc()
+            .nodes_between(range.from.pos, range.to.pos, &mut |n, _, _, _| {
+                if found.is_none() && n.is_text() {
+                    found = n
+                        .marks()
+                        .iter()
+                        .filter(|m| m.ty().name() == "link")
+                        .find_map(|m| m.attrs().get("href")?.as_str())
+                        .filter(|h| *h != HIGHLIGHT)
+                        .map(str::to_owned);
+                }
+                found.is_none()
+            });
+    }
+    found
+}
+
+/// Whether all the selected text is highlighted.
+pub fn is_highlighted(session: &EditorSession) -> bool {
+    session.is_active(
+        Some("link"),
+        Some([("href".to_owned(), json!(HIGHLIGHT))].into()),
+    )
+}
+
+/// Adds `mark` to the selected text, line by line and without the spaces
+/// around: `md::from_rich` reads a line at a time, and `== x ==` is no
+/// highlight.
+fn mark_lines(tr: &mut Transaction, state: &EditorState, mark: &Mark) {
+    for range in state.selection().ranges() {
+        let (from, to) = (range.from.pos, range.to.pos);
+        state.doc().nodes_between(from, to, &mut |n, pos, _, _| {
+            if !n.is_textblock() {
+                return true;
+            }
+            if n.ty().allows_mark_type(mark.ty()) {
+                let start = from.max(pos + 1);
+                let end = to.min(pos + n.node_size() - 1);
+                // Positions count UTF-16 units; what is not text is one.
+                let text = state.doc().text_between(start, end, None, Some("\n"));
+                let mut at = start;
+                for line in text.split('\n') {
+                    let units = |s: &str| s.encode_utf16().count();
+                    let lead = units(line) - units(line.trim_start());
+                    let word = units(line.trim());
+                    if word > 0 {
+                        let _ = tr.add_mark(at + lead, at + lead + word, mark.clone());
+                    }
+                    at += units(line) + 1;
+                }
+            }
+            false
+        });
+    }
+}
+
+/// Highlights the selection (`==text==`), or takes the highlight off. A
+/// selection with a link in it stays: both travel as the one link mark.
+pub fn toggle_highlight(session: &EditorSession) {
+    let state = session.state();
+    let Some(mark) = link_mark(HIGHLIGHT).filter(|_| selected_link(&state).is_none()) else {
+        return;
+    };
+    let mut tr = state.tr();
+    if is_highlighted(session) {
+        for range in state.selection().ranges() {
+            let _ = tr.remove_mark(range.from.pos, range.to.pos, MarkMatch::Mark(mark.clone()));
+        }
+    } else {
+        mark_lines(&mut tr, &state, &mark);
+    }
+    let _ = session.dispatch(tr);
+    session.focus();
+}
+
+/// Takes bold, italic, strike, code and highlight off the selection; its
+/// links and footnotes stay.
+pub fn clear_marks(session: &EditorSession) {
+    let state = session.state();
+    let mut tr = state.tr();
+    for range in state.selection().ranges() {
+        for ty in state.schema().mark_types() {
+            let what = match ty.name() {
+                "link" => link_mark(HIGHLIGHT).map(MarkMatch::Mark),
+                _ => Some(MarkMatch::Type(ty)),
+            };
+            if let Some(what) = what {
+                let _ = tr.remove_mark(range.from.pos, range.to.pos, what);
+            }
+        }
+    }
+    let _ = session.dispatch(tr);
+    session.focus();
+}
+
+/// What is typed for a link as its `href`: an address as it is (a bare
+/// `corvi.app` gets its `https://`), anything else a note's name, with or
+/// without `[[ ]]`. None for nothing, or an address that runs code.
+pub fn link_href(typed: &str) -> Option<String> {
+    let t = typed.trim();
+    let note = t.strip_prefix("[[").and_then(|t| t.strip_suffix("]]"));
+    let web = |t: &str| {
+        let host = t.split(['/', '?', '#']).next().unwrap_or_default();
+        let end = host
+            .rsplit_once('.')
+            .map(|(name, end)| (name.is_empty(), end));
+        !t.contains(char::is_whitespace)
+            && end.is_some_and(|(bare, end)| {
+                !bare
+                    && end.len() > 1
+                    && end != "md"
+                    && end.chars().all(|c| c.is_ascii_alphabetic())
+            })
+    };
+    let href = match note {
+        None if t.contains("://") || t.starts_with("mailto:") => t.to_owned(),
+        None if web(t) => format!("https://{t}"),
+        _ => {
+            // What a `[[…]]` cannot hold.
+            let name: String = note
+                .unwrap_or(t)
+                .chars()
+                .filter(|c| !matches!(c, '[' | ']' | '|' | '<' | '>'))
+                .collect();
+            let name = name.trim();
+            (!name.is_empty()).then(|| format!("wiki:{name}"))?
+        }
+    };
+    safe_uri(&href).then_some(href)
+}
+
+/// An `href` as it is typed ([`link_href`]).
+pub fn link_typed(href: &str) -> String {
+    match href.strip_prefix("wiki:") {
+        Some(note) => format!("[[{note}]]"),
+        None => href.to_owned(),
+    }
+}
+
+/// Links the selection to `href`, or unlinks it; within a link, all of it.
+pub fn set_link(session: &EditorSession, href: Option<&str>) {
+    let state = session.state();
+    let sel = state.selection();
+    let around = schema()
+        .mark_type("link")
+        .and_then(|ty| get_mark_range(sel.resolved_from(), &ty, None))
+        .filter(|(from, to)| *from <= sel.from() && *to >= sel.to());
+    if let Some((from, to)) = around {
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+        let _ = session.dispatch(tr);
+    }
+    let state = session.state();
+    match href.map(link_mark) {
+        Some(Some(mark)) => {
+            let mut tr = state.tr();
+            mark_lines(&mut tr, &state, &mark);
+            let _ = session.dispatch(tr);
+        }
+        Some(None) => {}
+        None => {
+            if let Some(ty) = schema().mark_type("link") {
+                session.run(&unset_link(ty));
+            }
+        }
+    }
     session.focus();
 }
 
@@ -1185,6 +1546,154 @@ mod tests {
         assert!(def > reference, "moved to the definition");
         jump_footnote(&s, def, "fnd:");
         assert_eq!(s.state().selection().from(), reference, "and back");
+    }
+
+    /// Selects from the first `from` to the end of the first `to` after it.
+    fn select(s: &EditorSession, from: &str, to: &str) {
+        let state = s.state();
+        let find = |what: &str| {
+            let mut at = None;
+            state.doc().descendants(&mut |n, pos, _, _| {
+                if let (None, Some(t)) = (at, n.text()) {
+                    at = t.find(what).map(|i| pos + t[..i].encode_utf16().count());
+                }
+                at.is_none()
+            });
+            at.unwrap_or_else(|| panic!("no {what}"))
+        };
+        let end = find(to) + to.encode_utf16().count();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), find(from), Some(end)));
+        s.dispatch(tr).unwrap();
+    }
+
+    fn selected(s: &EditorSession) -> String {
+        let state = s.state();
+        let sel = state.selection();
+        state
+            .doc()
+            .text_between(sel.from(), sel.to(), Some("\n"), None)
+    }
+
+    #[test]
+    fn selected_blocks_turn_into_each_other_in_one_undo() {
+        use nsh_base::rich_editor::extensions::history::undo;
+        let turned = |body: &str, from: &str, to: &str, block: Block| {
+            let s = session(body, |_, _| {});
+            select(&s, from, to);
+            let (was, text) = (body_of(&s), selected(&s));
+            turn_into(&s, block);
+            let out = body_of(&s);
+            assert_eq!(selected(&s), text, "the selection stays: {out}");
+            assert_eq!(selected_kinds(&s.state()), [block], "{out}");
+            // What is written reads back as the same blocks.
+            assert_eq!(body_of(&session(&out, |_, _| {})), out);
+            let st = s.state();
+            undo(&st, Some(&mut |tr| s.dispatch(tr).unwrap()));
+            assert_eq!(body_of(&s), was, "one undo");
+            out
+        };
+        let one = |body: &str, block| turned(body, "một", "một", block);
+        // Every kind into every other, and back to text without a trace.
+        for (b, _) in turns_into() {
+            let out = one("một\n", b);
+            for (to, _) in turns_into().filter(|(to, _)| *to != b) {
+                one(&out, to);
+            }
+            if b != Block::Text {
+                assert_eq!(one(&out, Block::Text), "một\n", "{b:?}");
+            }
+        }
+        assert_eq!(one("một\n", Block::Heading(4)), "#### một\n");
+        assert_eq!(one("**một**\n", Block::Callout), "> [!note] **một**\n");
+        // Out of the middle of a list, the rest stays one.
+        let out = one("1. a\n2. một\n3. c\n", Block::Text);
+        assert!(out.contains("\nmột\n") && out.contains("1. a"), "{out}");
+        // From list to list, what is nested stays nested.
+        assert_eq!(
+            one("- một\n  - con\n- hai\n", Block::Tasks).replace("\n\n", "\n"),
+            "- [ ] một\n  - [ ] con\n- [ ] hai\n"
+        );
+        // Several blocks at once.
+        let out = turned("# một\n\nhai\n", "một", "hai", Block::Bullets);
+        assert_eq!(out.replace("\n\n", "\n"), "- một\n- hai\n");
+        // All of a note, its last empty line too: that one stays as it is.
+        let s = session("- một\n- hai\n", |_, _| {});
+        let mut tr = s.state().tr();
+        tr.set_selection(nsh_base::rich_editor::state::AllSelection::new(s.state().doc()).into());
+        s.dispatch(tr).unwrap();
+        assert_eq!(selected_kinds(&s.state()), [Block::Bullets]);
+        turn_into(&s, Block::Numbers);
+        assert_eq!(body_of(&s), "1. một\n2. hai\n");
+        // Not in a table: its cells hold only text.
+        let s = session("| một | b |\n| --- | --- |\n| c | d |\n", |_, _| {});
+        select(&s, "một", "một");
+        assert!(selected_kinds(&s.state()).is_empty());
+        let was = body_of(&s);
+        turn_into(&s, Block::Heading(1));
+        assert_eq!(body_of(&s), was);
+    }
+
+    #[test]
+    fn highlights_and_links_are_written_as_markdown_reads_them() {
+        let s = session("Có tô sáng này.\ndòng hai **đậm** 😀 hết\n", |_, _| {});
+        // The spaces around stay out; a line is a highlight of its own.
+        select(&s, " tô", "hai ");
+        toggle_highlight(&s);
+        let lit = "Có ==tô sáng này.==\n==dòng hai== **đậm** 😀 hết\n";
+        assert_eq!(body_of(&s), lit);
+        select(&s, "tô", "này.");
+        assert!(is_highlighted(&s));
+        toggle_highlight(&s);
+        assert_eq!(
+            body_of(&s),
+            lit.replacen("==tô sáng này.==", "tô sáng này.", 1)
+        );
+        // Clearing takes the marks, not a link or a footnote.
+        let s = session(
+            "**a** ==b== [c](https://c.vn) [[D]] ~~e~~[^1] `f`\n",
+            |_, _| {},
+        );
+        select(&s, "a", "f");
+        toggle_highlight(&s);
+        assert!(body_of(&s).contains("==b=="), "links in it: left alone");
+        clear_marks(&s);
+        assert_eq!(body_of(&s), "a b [c](https://c.vn) [[D]] e[^1] f\n");
+        // A link is set, changed from a part of it, and taken off.
+        let s = session("Xem kế hoạch nhé 😀\n", |_, _| {});
+        select(&s, "kế", "hoạch");
+        set_link(&s, link_href("corvi.app/a").as_deref());
+        assert_eq!(body_of(&s), "Xem [kế hoạch](https://corvi.app/a) nhé 😀\n");
+        select(&s, "hoạch", "hoạch");
+        assert_eq!(
+            selected_link(&s.state()).as_deref(),
+            Some("https://corvi.app/a")
+        );
+        set_link(&s, link_href("[[Dự án]]").as_deref());
+        assert_eq!(body_of(&s), "Xem [[Dự án|kế hoạch]] nhé 😀\n");
+        set_link(&s, None);
+        assert_eq!(body_of(&s), "Xem kế hoạch nhé 😀\n");
+    }
+
+    #[test]
+    fn what_is_typed_for_a_link_is_an_address_or_a_note() {
+        for (typed, href) in [
+            (" https://a.vn/x y ", Some("https://a.vn/x y")),
+            ("mailto:a@b.vn", Some("mailto:a@b.vn")),
+            ("a.vn", Some("https://a.vn")),
+            ("Kế hoạch", Some("wiki:Kế hoạch")),
+            ("[[Dự án#Mục tiêu]]", Some("wiki:Dự án#Mục tiêu")),
+            ("ghi chú.md", Some("wiki:ghi chú.md")),
+            ("v1.2", Some("wiki:v1.2")),
+            ("  ", None),
+            ("[[]]", None),
+        ] {
+            assert_eq!(link_href(typed).as_deref(), href, "{typed}");
+        }
+        // A scheme that runs code is only ever a note's name.
+        assert!(link_href("javascript:alert(1)").is_none_or(|h| h.starts_with("wiki:")));
+        assert!(link_href("javascript://a.vn/%0Aalert(1)").is_none());
+        assert_eq!(link_typed("wiki:Dự án"), "[[Dự án]]");
     }
 
     fn body_of(s: &EditorSession) -> String {

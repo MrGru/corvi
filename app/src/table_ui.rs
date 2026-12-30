@@ -1,15 +1,12 @@
 //! A table's controls in the WYSIWYG note: the bars that add a row or a
-//! column, the menu of a row's or column's grip, the toolbar over what is
-//! selected in it; and the same table drawn for reading.
+//! column, the menu of a row's or column's grip; and the same table drawn
+//! for reading.
 
 use std::sync::Arc;
 
 use nsh_base::{
     MenuEvent, menu, menu_item,
-    rich_editor::{
-        commands::{BoxCommand, tiptap::unset_all_marks, toggle_mark},
-        view::{EditorSession, NodeViews, SessionEventKind, rich_editor},
-    },
+    rich_editor::view::{EditorSession, NodeViews, SessionEventKind, rich_editor},
     submenu,
     text_view::{Block, CustomNode, MarkdownPlugin, ParseContext, mdast},
     theme,
@@ -58,8 +55,6 @@ pub struct Controls {
     /// Around the caret's cell, or the selected ones.
     frame: Signal<Option<Bounds<Points>>>,
     menu: Signal<Option<Target>>,
-    /// Text or cells are selected in a table.
-    picked: Signal<bool>,
     /// Moves on when the layout may have: the controls are placed again.
     moved: Signal<u32>,
 }
@@ -71,7 +66,6 @@ impl Controls {
             spots: signal(Vec::new()),
             frame: signal(None),
             menu: signal(None),
-            picked: signal(false),
             moved: signal(0),
         };
         for kind in [
@@ -96,6 +90,11 @@ impl Controls {
             });
         });
         this
+    }
+
+    /// Whether a row's or column's menu is open.
+    pub fn menu_open(&self) -> bool {
+        self.menu.with(Option::is_some)
     }
 
     /// The layout changed without a change of the document.
@@ -127,7 +126,6 @@ impl Controls {
         batch(|| {
             put(self.spots, spots);
             put(self.frame, frame);
-            put(self.picked, tables::has_picked(s));
         });
     }
 
@@ -372,77 +370,9 @@ impl Controls {
                 act(tables::delete),
             ))
     }
-
-    /// The toolbar over text or cells selected in a table.
-    pub fn toolbar(&self) -> impl IntoElement {
-        let (picked, open) = (self.picked, self.menu);
-        let (session, rev) = (self.session.clone(), self.moved);
-        when(
-            move || picked.get() && open.with(Option::is_none),
-            move || {
-                let s = &session;
-                let mark = |glyph: ui::Icon, label: &'static str, name: &'static str| {
-                    let (run, on) = (s.clone(), s.clone());
-                    let on = stored(on);
-                    let on = move || {
-                        rev.get();
-                        on.with(|s| s.is_active(Some(name), None))
-                    };
-                    ui::icon_btn(glyph, label, move || {
-                        if let Some(ty) = run.state().schema().mark_type(name) {
-                            act(&run, toggle_mark(ty, None, true));
-                        }
-                    })
-                    .selected(on)
-                    .style_with(move |st| {
-                        if on() {
-                            st.text_color(theme().primary)
-                        } else {
-                            st
-                        }
-                    })
-                };
-                // Built again as the selection's colors change: a drag starts
-                // the toolbar at its first cell.
-                let (of, painted) = (stored(s.clone()), s.clone());
-                let paints = computed(move || {
-                    rev.get();
-                    of.with(|s| vec![[INK, TINT].map(|key| tables::paint_of(s, key))])
-                });
-                let plain = s.clone();
-                ui::popup_surface()
-                    .flex_row()
-                    .items_center()
-                    .gap_0p5()
-                    .p_1()
-                    .role(AccessibilityRole::Toolbar)
-                    .label(tr("Định dạng trong bảng"))
-                    .bind_motion(&motion().entering(ui::motion::popup_enter()))
-                    .child(
-                        popup(menu())
-                            .trigger(ui::icon_btn(ui::Icon::Paint, tr("Màu ô"), || {}))
-                            .child(each(paints, |p| p.clone(), move |_, _| colors(&painted))),
-                    )
-                    .child(mark(ui::Icon::Bold, tr("Đậm"), "bold"))
-                    .child(mark(ui::Icon::Italic, tr("Nghiêng"), "italic"))
-                    .child(mark(ui::Icon::Strike, tr("Gạch ngang"), "strike"))
-                    .child(mark(ui::Icon::Code, tr("Code"), "code"))
-                    .child(ui::icon_btn(
-                        ui::Icon::Unformat,
-                        tr("Bỏ định dạng"),
-                        move || act(&plain, unset_all_marks()),
-                    ))
-            },
-        )
-    }
 }
 
-fn act(s: &EditorSession, command: BoxCommand) {
-    s.run(&command);
-    s.focus();
-}
-
-fn put<T: PartialEq + 'static>(to: Signal<T>, value: T) {
+pub(crate) fn put<T: PartialEq + 'static>(to: Signal<T>, value: T) {
     if to.with_untracked(|v| *v != value) {
         to.set(value);
     }
@@ -498,7 +428,7 @@ fn aligns(s: &EditorSession) -> impl IntoElement {
 
 /// The text and background colors of the selected cells: a submenu each, as
 /// both lists in one are taller than a small window.
-fn colors(s: &EditorSession) -> impl IntoElement + use<> {
+pub(crate) fn colors(s: &EditorSession) -> impl IntoElement + use<> {
     let list = |key: &'static str, title: &'static str| {
         let now = tables::paint_of(s, key).unwrap_or_default();
         let all = || std::iter::once(("", "Mặc định")).chain(COLORS);
