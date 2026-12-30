@@ -1409,6 +1409,10 @@ fn resting_on_a_note_previews_it() -> Result<(), String> {
     app.wait_for_within("text:Xem trước", LONG)?;
     app.hover("text:Xem trước")?;
     app.wait_for_within("text:dòng đầu của note", LONG)?;
+    // One right click closes the preview and opens the row's menu.
+    app.right_click("text:Xem trước >> nth=0")?;
+    app.wait_for_within("role:menuitem >> text:Chuyển vào thùng rác", LONG)?;
+    app.wait_for_gone("text:dòng đầu của note", LONG)?;
     Ok(())
 }
 

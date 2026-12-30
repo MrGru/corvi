@@ -144,7 +144,7 @@ controls directly; palettes and menus get their classes from one place
 | Outline | section fold ▸ ↔ ▾ | `ui::fold` glyph swap; the folded heading gets a dashed underline and the blocks after it are hidden (decorations) | instant: the hidden text is the feedback |
 | Note pane | ⠿ block grip follows the caret's block; drag moves the block | grip repositioned per transaction; the editor's own drag preview follows the pointer | direct manipulation |
 | Note pane | block moved with ⌥⇧↑/↓ | blocks swap in one step (one undo) | instant |
-| Sidebar, backlinks | pointer rests on a note → preview card | `nsh_base::hover_card`: opens after 600 ms, closes 300 ms after leaving; popup grows from the trigger (platform) | platform; keyboard users get the same text by opening the note |
+| Sidebar, backlinks | pointer rests on a note → preview card | `nsh_base::tooltip`: opens after 600 ms, closes on leaving, a press or a right click (which opens the row's menu at once) | platform; keyboard users get the same text by opening the note |
 | Main area | second pane opens / swaps / closes; side ↔ below | pane inserted beside or under; ⇄ swaps notes | instant |
 | Note pane | `cover:` band | `image` `fade_duration(150)` as the picture arrives | 150 ms fade |
 | Desktop | vault / note in a new window | native window open | platform |

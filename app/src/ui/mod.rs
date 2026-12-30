@@ -3,7 +3,7 @@
 //! Features pass layout (width, flex, margins), never colors or radii.
 
 use crate::lang::tr;
-use nsh_base::{button, hover_card, input, theme};
+use nsh_base::{TooltipEvent, button, input, theme, tooltip};
 use nsh_core::prelude::*;
 
 mod form;
@@ -720,28 +720,34 @@ pub fn marked(snippet: String, marks: Vec<std::ops::Range<usize>>) -> impl IntoE
 }
 
 /// A preview of what `trigger` points at, while the pointer rests on it
-/// (desktops; a press on touch screens). `content` is made on each opening.
+/// (desktops). `content` is made on each opening. A tooltip, not a hover
+/// card: a card watches presses outside it, so a right click on the trigger
+/// would only close it and never reach the trigger's context menu.
 /// The trigger keeps its own role and press, so the keyboard loses nothing.
 pub fn hover_preview<E: IntoElement>(
     trigger: impl IntoElement,
     enabled: impl Fn() -> bool + 'static,
-    content: impl Fn() -> E + 'static,
+    content: impl Fn() -> E + Clone + 'static,
 ) -> impl IntoElement {
-    hover_card()
-        .open_delay(move || if enabled() { 600.0 } else { f64::INFINITY })
-        .placement(Placement::Right)
-        .offset(px(8.0))
-        .popup_style(|s| {
-            s.w(px(320.0))
-                .max_h(px(260.0))
-                .p_3()
-                .gap_1()
-                .rounded_lg()
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-                .shadow_md()
-        })
-        .trigger(trigger)
-        .child(dynamic(move || content().into_element()))
+    let shown = signal(false);
+    view().child(trigger).tooltip(
+        tooltip()
+            .delay(600.0)
+            .disabled(move || !enabled())
+            .placement(Placement::Right)
+            .offset(px(8.0))
+            .on_open_change(move |e: &TooltipEvent| {
+                shown.set(matches!(e, TooltipEvent::OpenChange(true, _)))
+            })
+            .w(px(320.0))
+            .max_h(px(260.0))
+            .p_3()
+            .gap_1()
+            .rounded_lg()
+            .bg(move || theme().popover)
+            .border_1()
+            .border_color(move || theme().border)
+            .shadow_md()
+            .child(when(move || shown.get(), content)),
+    )
 }
