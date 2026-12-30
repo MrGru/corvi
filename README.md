@@ -59,9 +59,10 @@ sudo apt install ./Corvi-<version>-linux-x64.deb
 
 ### Updates
 
-Corvi looks for a new version when it starts and every 6 hours. When there is one, a button appears at the bottom
-of the sidebar: press it to download, then again to restart into the new version (or it installs when you quit).
-The `.deb`, and any copy in a folder you cannot write to, opens the download page instead.
+Corvi looks for a new version when it starts, when you come back to it, and every hour while it is open. When there
+is one, a button appears at the bottom of the sidebar: press it to download, then again to restart into the new
+version (or it installs when you quit). The `.deb`, and any copy in a folder you cannot write to, opens the download
+page instead.
 
 ## Your files
 

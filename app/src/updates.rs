@@ -8,6 +8,7 @@ use std::time::Duration;
 use nsh_core::{
     prelude::*,
     runtime::{UpdatePrompt, UpdatePromptOptions, prompt_for_update, set_update_presenter},
+    time::unix_ms,
 };
 
 use crate::{commands, lang::tr, store::Store};
@@ -15,8 +16,11 @@ use crate::{commands, lang::tr, store::Store};
 /// Where one gets it by hand: for a copy that cannot replace itself (the
 /// `.deb`, which the system owns).
 const RELEASES: &str = "https://github.com/MrGru/corvi/releases/latest";
-/// Between two looks for a newer version.
-const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// Between two looks for a newer version while the app stays open. A timer
+/// stands still while the computer sleeps; coming back to the app looks too.
+const EVERY: Duration = Duration::from_secs(60 * 60);
+/// Coming back to the app looks again when the last look is this old.
+const STALE_MS: f64 = 10.0 * 60.0 * 1000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stage {
@@ -33,6 +37,8 @@ pub struct Updates {
     found: Signal<Option<(SharedString, Stage)>>,
     /// The engine's side of `found`: downloads and installs it.
     prompt: Stored<Option<UpdatePrompt>>,
+    /// When the last look began, in wall time (it counts sleep).
+    looked: Stored<f64>,
 }
 
 impl Updates {
@@ -40,6 +46,7 @@ impl Updates {
         Self {
             found: signal(None),
             prompt: stored(None),
+            looked: stored(0.0),
         }
     }
 
@@ -80,11 +87,25 @@ impl Updates {
             loop {
                 // A check would replace the one being downloaded.
                 if matches!(untracked(|| self.stage()), None | Some(Stage::Available)) {
-                    prompt_for_update(UpdatePromptOptions::default().quiet(true)).await;
+                    self.look().await;
                 }
                 timer(EVERY).await;
             }
         });
+    }
+
+    async fn look(self) {
+        self.looked.replace(unix_ms());
+        prompt_for_update(UpdatePromptOptions::default().quiet(true)).await;
+    }
+
+    /// Looks again as the user comes back to one of the app's windows. Not
+    /// with a version found: its button may be pressed during the look.
+    pub fn on_focus(self, store: Store) {
+        let stale = (unix_ms() - self.looked.get()).abs() >= STALE_MS;
+        if stale && untracked(|| self.stage()).is_none() {
+            store.spawn(self.look());
+        }
     }
 
     /// The button: downloads the new version, then restarts into it. Left

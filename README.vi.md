@@ -59,9 +59,9 @@ sudo apt install ./Corvi-<phiên bản>-linux-x64.deb
 
 ### Cập nhật
 
-Corvi kiểm tra bản mới khi mở app và mỗi 6 giờ. Khi có, một nút hiện ở cuối thanh bên: bấm để tải, bấm lần nữa để
-khởi động lại vào bản mới (hoặc bản mới tự cài khi bạn thoát app). Bản `.deb`, và bản nằm trong thư mục bạn không có
-quyền ghi, sẽ mở trang tải về.
+Corvi kiểm tra bản mới khi mở app, khi bạn quay lại app, và mỗi giờ khi app đang mở. Khi có, một nút hiện ở cuối
+thanh bên: bấm để tải, bấm lần nữa để khởi động lại vào bản mới (hoặc bản mới tự cài khi bạn thoát app). Bản `.deb`,
+và bản nằm trong thư mục bạn không có quyền ghi, sẽ mở trang tải về.
 
 ## Tệp của bạn
 

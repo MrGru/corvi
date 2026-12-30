@@ -117,6 +117,11 @@ fn in_language<E: IntoElement + 'static>(
 
 /// A window's page: the vault's shell, or the welcome page without one.
 fn content(store: Store) -> impl IntoElement {
+    nsh_core::element::desktop::current_window().on_focus_change(move |focused| {
+        if focused {
+            store.updates.on_focus(store);
+        }
+    });
     in_language(store, move || page(store))
 }
 
