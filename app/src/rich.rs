@@ -47,6 +47,9 @@ fn manager() -> &'static ExtensionManager {
             "underline": false, "highlight": false, "subscript": false, "superscript": false,
             "textStyle": false, "textAlign": false, "typography": false,
             "codeBlockHighlight": false, "code": false,
+            // In the text, where the note has it: a block would split its
+            // paragraph when the note is written back.
+            "image": { "inline": true },
         }));
         // Code blocks are colored by their language; one that names none (the
         // `/` menu's) by the one its code seems to be in, which is only shown,
@@ -1204,17 +1207,89 @@ pub fn first_line(session: &EditorSession) -> Option<String> {
 
 /// Replaces the document with `body`, as one change undo takes back.
 pub fn set_body(session: &EditorSession, body: &str) {
+    become_doc(session, &parse(body), true);
+}
+
+/// Shows `body`, which another editor wrote: undo here leaves it alone.
+pub fn mirror_body(session: &EditorSession, body: &str) {
+    become_doc(session, &parse(body), false);
+}
+
+/// Shows in `to` what `from`, another editor of the same note, holds.
+pub fn mirror(to: &EditorSession, from: &EditorSession) {
+    become_doc(to, from.state().doc(), false);
+}
+
+/// Makes the document `doc`, changing it only where the two differ: the caret
+/// and the folds elsewhere stay.
+// ponytail: compares whole documents (shared blocks by pointer); replay the
+// other editor's steps if typing in a huge note shown twice ever lags.
+fn become_doc(session: &EditorSession, doc: &Node, undo: bool) {
     let state = session.state();
-    let mut tr = state.tr();
-    if tr
-        .replace_with(
-            0,
-            state.doc().content().size(),
-            parse(body).content().clone(),
-        )
-        .is_ok()
-    {
-        let _ = session.dispatch(tr);
+    let (old, new) = (state.doc().content(), doc.content());
+    let Some(start) = old.find_diff_start(new, 0) else {
+        return;
+    };
+    let (mut a, mut b) = diff_end(old, new, old.size(), new.size()).unwrap_or((start, start));
+    // The same letter twice: the ends may reach back past the start.
+    let over = start.saturating_sub(a.min(b));
+    a += over;
+    b += over;
+    let begin = || {
+        let mut tr = state.tr();
+        if !undo {
+            tr.set_add_to_history(false);
+        }
+        tr
+    };
+    let mut tr = begin();
+    let fits = doc
+        .slice(start, b, false)
+        .is_ok_and(|part| tr.replace(start, a, part).is_ok())
+        && tr.doc().content() == new;
+    if !fits {
+        tr = begin();
+        if tr.replace_with(0, old.size(), new.clone()).is_err() {
+            return;
+        }
+    }
+    if let Err(e) = session.dispatch(tr) {
+        log::warn!("the editor refused another one's change: {e}");
+    }
+}
+
+/// Where `a` and `b` start to be the same up to their ends (ProseMirror's
+/// `findDiffEnd`, counted from `at_a` and `at_b`); none when they are equal.
+fn diff_end(a: &Fragment, b: &Fragment, at_a: usize, at_b: usize) -> Option<(usize, usize)> {
+    let (mut at_a, mut at_b) = (at_a, at_b);
+    let (mut i, mut j) = (a.child_count(), b.child_count());
+    loop {
+        if i == 0 || j == 0 {
+            return (i != j).then_some((at_a, at_b));
+        }
+        (i, j) = (i - 1, j - 1);
+        let (x, y) = (a.child(i), b.child(j));
+        if x != y {
+            if !x.same_markup(y) {
+                return Some((at_a, at_b));
+            }
+            if let (Some(x), Some(y)) = (x.text(), y.text()) {
+                let same: usize = x
+                    .chars()
+                    .rev()
+                    .zip(y.chars().rev())
+                    .take_while(|(x, y)| x == y)
+                    .map(|(c, _)| c.len_utf16())
+                    .sum();
+                return Some((at_a - same, at_b - same));
+            }
+            let inside = diff_end(x.content(), y.content(), at_a - 1, at_b - 1);
+            if inside.is_some() {
+                return inside;
+            }
+        }
+        at_a -= x.node_size();
+        at_b -= y.node_size();
     }
 }
 
@@ -1510,6 +1585,52 @@ mod tests {
         assert_eq!(body_of(&s), "- [x] một\n");
         insert(&s, "Xem [[A]]");
         assert!(body_of(&s).contains("[[A]]"));
+    }
+
+    /// Two editors of one note: what one types shows in the other, whose
+    /// caret stays in the words it was in and whose undo is its own.
+    #[test]
+    fn a_change_shows_in_another_editor_of_the_note() {
+        let text = "# Đầu\n\nmột hai hai ba\n\n- a\n- b\n";
+        let (a, b) = (session(text, |_, _| {}), session(text, |_, _| {}));
+        let caret = |s: &EditorSession| s.state().selection().from();
+        // After "ba" in `b`.
+        let at = {
+            let mut at = 0;
+            b.state().doc().descendants(&mut |n, pos, _, _| {
+                if let Some(i) = n.text().and_then(|t| t.find("ba")) {
+                    at = pos + n.text().unwrap()[..i].encode_utf16().count() + 2;
+                }
+                true
+            });
+            at
+        };
+        {
+            let state = b.state();
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::create(state.doc(), at, None));
+            b.dispatch(tr).unwrap();
+        }
+        assert_eq!(caret(&b), at);
+        for next in [
+            "# Đầu 🎉\n\nmột hai hai hai ba\n\n- a\n- b\n",
+            "# Đầu 🎉\n\nmột hai hai hai ba\n\n- a\n  - c\n- b\n\n```rust\nlet x;\n```\n",
+            "một hai hai hai ba\n",
+            "",
+            "| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+        ] {
+            set_body(&a, next);
+            mirror(&b, &a);
+            assert_eq!(body_of(&b), body_of(&a), "{next:?}");
+            if next.contains("ba\n\n- a") {
+                let (state, from) = (b.state(), caret(&b));
+                let before = state.doc().text_between(0, from, None, None);
+                assert!(before.ends_with("hai ba"), "{before:?}");
+            }
+        }
+        let undo: BoxCommand = Arc::new(nsh_base::rich_editor::extensions::history::undo);
+        b.run(&undo);
+        assert_eq!(body_of(&b), body_of(&a), "undo leaves the other's words");
     }
 
     /// Syntax the editor's Markdown has no node for still comes back as typed.

@@ -378,7 +378,7 @@ impl Veils {
                 word = false;
                 continue;
             }
-            let (a, b) = (s.coords_at_pos(from)?, s.coords_at_pos(pos)?);
+            let (a, b) = (s.coords_at_pos(from, 1)?, s.coords_at_pos(pos, 1)?);
             // The caret after a line's last character may be on the next:
             // it is taken to be as wide as the one before.
             if a.origin.y == b.origin.y {

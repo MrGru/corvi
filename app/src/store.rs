@@ -17,9 +17,13 @@ use corvi_core::{
     vault::{META, TrashEntry, Version, moved_path},
     views::{self, Record, ViewDef},
 };
+use nsh_base::rich_editor::view::EditorSession;
 use nsh_core::prelude::*;
 
-use crate::updates::Updates;
+use crate::{
+    layout::{Layout, Side},
+    updates::Updates,
+};
 
 pub struct Engine {
     pub vault: Vault,
@@ -170,40 +174,100 @@ pub struct Spot {
     pub scroll: f32,
 }
 
-/// What comes back when the vault opens again (kept per vault, on this machine).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// What a pane shows, as kept in a [`Session`].
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-struct Session {
+struct PaneSession {
     tabs: Vec<String>,
     /// The tab only looked at ([`Store::temp`]).
     temp: Option<String>,
     open: Option<String>,
     /// The database view shown instead of the open note.
     view: Option<String>,
-    side: Option<String>,
-    side_below: bool,
+    source: bool,
+    reading: bool,
+}
+
+/// A window, as kept in a [`Session`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct WindowSession {
+    /// The window's id, under which the system keeps where it was.
+    id: String,
     sidebar: bool,
     inspector: bool,
-    source: bool,
+    layout: Layout,
+    panes: BTreeMap<u32, PaneSession>,
+    active: u32,
+}
+
+/// What comes back when the vault opens again (kept per vault, on this machine).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Session {
+    /// The windows, the main one first.
+    windows: Vec<WindowSession>,
     collapsed: std::collections::BTreeSet<String>,
     spots: BTreeMap<String, Spot>,
+    // Before `windows`: one pane, and a note read beside it.
+    #[serde(flatten, skip_serializing)]
+    pane: PaneSession,
+    #[serde(skip_serializing)]
+    side: Option<String>,
+    #[serde(skip_serializing)]
+    side_below: bool,
+    #[serde(skip_serializing)]
+    sidebar: bool,
+    #[serde(skip_serializing)]
+    inspector: bool,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Session {
-            tabs: Vec::new(),
-            temp: None,
-            open: None,
-            view: None,
+            windows: Vec::new(),
+            collapsed: Default::default(),
+            spots: BTreeMap::new(),
+            pane: PaneSession::default(),
             side: None,
             side_below: false,
             sidebar: true,
             inspector: false,
-            source: false,
-            collapsed: Default::default(),
-            spots: BTreeMap::new(),
         }
+    }
+}
+
+impl Session {
+    /// The windows it kept; one from before there were several.
+    fn windows(&mut self) -> Vec<WindowSession> {
+        if !self.windows.is_empty() {
+            return std::mem::take(&mut self.windows);
+        }
+        let mut layout = Layout::Pane(0);
+        let mut panes = BTreeMap::from([(0, std::mem::take(&mut self.pane))]);
+        if let Some(note) = self.side.take() {
+            let side = if self.side_below {
+                Side::Bottom
+            } else {
+                Side::Right
+            };
+            layout.split(0, side, 1);
+            panes.insert(
+                1,
+                PaneSession {
+                    tabs: vec![note.clone()],
+                    open: Some(note),
+                    ..Default::default()
+                },
+            );
+        }
+        vec![WindowSession {
+            id: "main".into(),
+            sidebar: self.sidebar,
+            inspector: self.inspector,
+            layout,
+            panes,
+            active: 0,
+        }]
     }
 }
 
@@ -213,6 +277,244 @@ const DOUBLE_PRESS_MS: f64 = 500.0;
 /// A stop of Back and Forward: a page, and the note open under it.
 type Place = (Main, Option<String>);
 
+/// An editor showing a [`Doc`], told when another one changes it.
+#[derive(Clone)]
+enum View {
+    Rich(EditorSession),
+    /// The source editor, and the text it was last given: hearing it back is
+    /// no edit.
+    Source(ComponentRef<nsh_base::Editor>, Stored<Option<String>>),
+}
+
+/// An open note: its text and what saves it. The panes that show the same
+/// note, in any window, share one, so there is one writer and one text.
+/// `Copy`, as [`Store`].
+#[derive(Clone, Copy)]
+pub struct Doc {
+    id: u32,
+    pub loaded: Signal<Option<Loaded>>,
+    pub save_state: Signal<SaveState>,
+    pub words: Signal<Counts>,
+    pub inspector: Signal<Inspector>,
+    /// The note and its title as typed so far, while its title follows its
+    /// first line; read it with [`Store::title_of`].
+    live_title: Signal<Option<(String, String)>>,
+    // Not displayed: the editor's latest text and the save machinery.
+    text: Stored<String>,
+    /// The WYSIWYG editor changed since `text` was last written from it:
+    /// its Markdown is made when read ([`Doc::sync_rich`]), not per key.
+    stale: Stored<Option<EditorSession>>,
+    rev: Stored<Option<Rev>>,
+    save_timer: Stored<Option<Spawned<()>>>,
+    dirty_since: Stored<Option<f64>>,
+    saving: Stored<bool>,
+    /// The editors showing it, by the key they were given.
+    views: Stored<Vec<(u32, View)>>,
+    /// One editor's change is being shown in the others: theirs are no edits.
+    mirroring: Stored<bool>,
+    /// An edit to show soon in the other editors: the one it was made in, and
+    /// whether that is a visual one (those follow one another at once).
+    mirror: Stored<Option<(u32, bool)>>,
+}
+
+impl PartialEq for Doc {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Doc {
+    fn new(id: u32) -> Self {
+        Doc {
+            id,
+            loaded: signal(None),
+            save_state: signal(SaveState::Saved),
+            words: signal(Counts::default()),
+            inspector: signal(Inspector::default()),
+            live_title: signal(None),
+            text: stored(String::new()),
+            stale: stored(None),
+            rev: stored(None),
+            save_timer: stored(None),
+            dirty_since: stored(None),
+            saving: stored(false),
+            views: stored(Vec::new()),
+            mirroring: stored(false),
+            mirror: stored(None),
+        }
+    }
+
+    pub fn path(&self) -> Option<String> {
+        self.loaded.with(|l| l.as_ref().map(|l| l.path.clone()))
+    }
+
+    fn is(&self, path: &str) -> bool {
+        self.loaded
+            .with(|l| l.as_ref().is_some_and(|l| l.path == path))
+    }
+
+    /// No pane shows it any more: it holds nothing, ready for another note.
+    fn clear(&self) {
+        if let Some(t) = self.save_timer.replace(None) {
+            t.cancel();
+        }
+        self.stale.replace(None);
+        self.dirty_since.replace(None);
+        batch(|| {
+            self.loaded.set(None);
+            self.inspector.set(Inspector::default());
+            self.live_title.set(None);
+            self.save_state.set(SaveState::Saved);
+        });
+    }
+
+    /// Its text as last typed.
+    pub fn current_text(&self) -> String {
+        self.sync_rich();
+        self.text.get()
+    }
+
+    /// Writes the WYSIWYG editor's document into `text` if it changed since.
+    fn sync_rich(&self) {
+        if let Some(s) = self.stale.replace(None) {
+            let body = crate::rich::body(&s);
+            self.text.with(|t| {
+                let fm_end = md::split_frontmatter(t).0.len();
+                t.replace_range(fm_end.., &body);
+            });
+        }
+    }
+
+    fn set_live_title(&self, to: Option<(String, String)>) {
+        if self.live_title.with_untracked(|l| *l != to) {
+            self.live_title.set(to);
+        }
+    }
+
+    /// Starts or stops following the first line, by the text as loaded or
+    /// saved.
+    fn follow_title(&self, path: &str, text: &str) {
+        let stem = stem_of(path);
+        let live = md::is_untitled(stem)
+            && md::split_frontmatter(text)
+                .0
+                .lines()
+                .all(|l| !l.starts_with("title:"));
+        self.set_live_title(live.then(|| (path.to_owned(), md::parse(text, stem).title)));
+    }
+
+    /// The first line changed: the tab and the sidebar say so at once.
+    fn retitle(&self, first_line: impl FnOnce() -> Option<String>) {
+        if let Some((path, _)) = self.live_title.get_untracked() {
+            let title = first_line().unwrap_or_else(|| md::UNTITLED.to_owned());
+            self.set_live_title(Some((path, title)));
+        }
+    }
+
+    /// Takes the editor `key` off; what it holds is kept.
+    pub fn unview(&self, key: u32) {
+        self.show_mirror();
+        self.sync_rich();
+        self.views.with(|v| v.retain(|(k, _)| *k != key));
+    }
+
+    /// Shows an edit waiting for the other editors now. A pane calls it as it
+    /// takes the keyboard, so nothing is typed over an older text.
+    pub fn show_mirror(&self) {
+        if let Some((from, rich)) = self.mirror.replace(None) {
+            if !self.show_text(from, rich, crate::rich::mirror_body) {
+                self.mirror.replace(Some((from, rich)));
+            }
+        }
+    }
+
+    /// Puts the text in the editors but `from`, and the visual ones if `rich`
+    /// says they have it. False when one is not ready for it yet.
+    fn show_text(&self, from: u32, rich: bool, set: fn(&EditorSession, &str)) -> bool {
+        let text = self.current_text();
+        let mut all = true;
+        self.mirroring.replace(true);
+        for (key, view) in self.views.get() {
+            match view {
+                _ if key == from => {}
+                View::Rich(_) if rich => {}
+                View::Rich(s) => set(&s, md::split_frontmatter(&text).1),
+                View::Source(editor, given) => match editor.api::<nsh_base::EditorApi>() {
+                    Some(api) => {
+                        if let Some(edit) = text_edit(&api.value(), &text) {
+                            given.replace(Some(text.clone()));
+                            api.edit(vec![edit]);
+                        }
+                    }
+                    None => all = false,
+                },
+            }
+        }
+        self.mirroring.replace(false);
+        all
+    }
+}
+
+/// The one edit that makes `old` into `new`: carets outside it stay.
+fn text_edit(old: &str, new: &str) -> Option<nsh_base::editor::EditorEdit> {
+    use nsh_base::editor::{EditorEdit, EditorPosition, EditorRange};
+    if old == new {
+        return None;
+    }
+    let start: usize = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let end: usize = old[start..]
+        .chars()
+        .rev()
+        .zip(new[start..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let at = |byte: usize| {
+        let before = &old[..byte];
+        let line = before.rfind('\n').map_or(0, |i| i + 1);
+        EditorPosition::new(
+            before.matches('\n').count() as u32,
+            before[line..].encode_utf16().count() as u32,
+        )
+    };
+    Some(EditorEdit::new(
+        EditorRange::new(at(start), at(old.len() - end)),
+        new[start..new.len() - end].to_owned(),
+    ))
+}
+
+/// A tab being dragged, over whichever window it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drag {
+    pub path: String,
+    /// The pane it comes from.
+    pub from: u32,
+    /// The window it is over, and where there. None: outside every one.
+    pub over: Option<(String, Point<Points>)>,
+    /// Where it goes if it is let go now: none where nothing takes it.
+    pub drop: Option<DropAt>,
+}
+
+/// Where a dragged tab goes when it is let go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DropAt {
+    /// Among the tabs of a pane, at this place.
+    Tab(u32, usize),
+    /// On a pane: into it, or beside it on a side.
+    Pane(u32, Option<Side>),
+    /// In a window of its own, here on the screen where that is known.
+    Window(Option<Point<Points>>),
+}
+
+/// A pane of a window: its tabs and the note it shows ("Pane" below). What
+/// its window ("Window") and the whole vault ("Vault") hold it shares with
+/// the other panes. Outside the panes (the sidebar, a command) it stands for
+/// its window: [`Store::at`] is the pane to act on.
 /// `Copy`: closures capture it as they do a signal.
 #[derive(Clone, Copy)]
 pub struct Store {
@@ -229,9 +531,6 @@ pub struct Store {
     /// What the open dialog is about: the folder to make one in or to
     /// rename, or a view's file.
     pub subject: Signal<String>,
-    /// The open note and its title as typed so far, while its title follows
-    /// its first line; read it with [`Store::title_of`].
-    live_title: Signal<Option<(String, String)>>,
     /// Bumped when a shortcut changes, so the keys are bound again.
     pub keys_rev: Signal<u32>,
     pub tags: Signal<Vec<(String, usize)>>,
@@ -240,7 +539,6 @@ pub struct Store {
     /// The newer version of Corvi there is, if any: shows the update button
     /// in the sidebar's footer. Shared by every window's store.
     pub updates: Updates,
-    pub loaded: Signal<Option<Loaded>>,
     pub tabs: Signal<Vec<String>>,
     /// The one tab only looked at: the next note opened takes its place,
     /// unless [`Store::keep_tab`] made it stay.
@@ -249,8 +547,6 @@ pub struct Store {
     pressed: Stored<Option<(String, f64)>>,
     /// Tabs kept first and not closed by Close Tab (kept per vault).
     pub pinned: Signal<Vec<String>>,
-    pub save_state: Signal<SaveState>,
-    pub inspector: Signal<Inspector>,
     pub overlay: Signal<Overlay>,
     pub main: Signal<Main>,
     pub notice: Signal<Option<Notice>>,
@@ -272,7 +568,6 @@ pub struct Store {
     pub found: Signal<Option<(u32, Option<u32>)>>,
     pub favorites: Signal<Vec<String>>,
     pub settings: Signal<Settings>,
-    pub words: Signal<Counts>,
     pub can_back: Signal<bool>,
     /// Notes opened lately, newest first (kept per vault).
     pub recent: Signal<Vec<String>>,
@@ -283,13 +578,9 @@ pub struct Store {
     pub extract_line: Signal<Option<usize>>,
     /// Bumped when a note's folds change, for the outline's markers.
     pub fold_rev: Signal<u64>,
-    /// The note in the second pane; it stays while the main pane moves on.
-    pub side: Signal<Option<String>>,
     /// Bumped each time the lists are read again from the index (after a
     /// reindex), for what shows index results live (embedded views).
     pub index_rev: Signal<u64>,
-    /// The second pane under the first instead of beside it.
-    pub side_below: Signal<bool>,
     /// Asks the visual editor for the menu of the caret's table column
     /// (true) or row.
     pub table_menu: Signal<Option<bool>>,
@@ -302,9 +593,8 @@ pub struct Store {
     /// The editor of the open note, for edits made elsewhere (a checkbox in
     /// the tasks list, a card moved on a board) to join its undo history.
     pub editor: ComponentRef<nsh_base::Editor>,
-    /// The WYSIWYG editor's session while it is the one shown; replace it
-    /// with [`Store::set_rich`], which keeps what it holds.
-    pub rich: Stored<Option<nsh_base::rich_editor::view::EditorSession>>,
+    /// The WYSIWYG editor's session while it is the one shown.
+    pub rich: Stored<Option<EditorSession>>,
     /// The visual editor's view, for its scroll and selection.
     pub rich_view: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
     spots: Stored<BTreeMap<String, Spot>>,
@@ -313,19 +603,43 @@ pub struct Store {
     session_due: Stored<bool>,
     /// Bumped by each navigation: a slower, older one gives way.
     nav: Stored<u64>,
-    // Not displayed: the editor's latest text and the save machinery.
-    text: Stored<String>,
-    /// The WYSIWYG editor changed since `text` was last written from it:
-    /// its Markdown is made when read ([`Store::sync_rich`]), not per key.
-    rich_stale: Stored<bool>,
-    rev: Stored<Option<Rev>>,
-    save_timer: Stored<Option<Spawned<()>>>,
-    dirty_since: Stored<Option<f64>>,
-    saving: Stored<bool>,
     reindexing: Stored<bool>,
     reindex_again: Stored<bool>,
     generation: Stored<u64>,
     notice_id: Stored<u64>,
+    /// Vault: the notes open in some pane, and spare ones.
+    pub(crate) docs: Signal<Vec<Doc>>,
+    /// Vault: a pane of each window, the main one's first.
+    pub(crate) windows: Signal<Vec<Store>>,
+    /// Vault: the windows' ids, the last focused first: which is on top.
+    pub(crate) order: Stored<Vec<String>>,
+    /// Vault: the next id of a pane, a document or an editor.
+    next: Stored<u32>,
+    /// Vault: the tab being dragged.
+    pub drag: Signal<Option<Drag>>,
+    /// Vault: the pointer that drags one is still down.
+    pub(crate) dragging: Stored<bool>,
+    /// Window: its id.
+    pub window: Stored<String>,
+    /// Window: the system's, while it is open.
+    pub window_ref: Stored<Option<nsh_core::element::desktop::WindowRef>>,
+    /// Window: how its panes share its room.
+    pub layout: Signal<Layout>,
+    pub(crate) panes: Stored<Vec<Store>>,
+    /// Window: the pane commands and the sidebar act on.
+    pub active: Signal<u32>,
+    /// Window: the view the panes share.
+    pub area: ElementRef,
+    /// Window: where that view is in it, and its size.
+    pub(crate) area_at: Stored<Bounds<Points>>,
+    /// Pane: its id.
+    pub id: u32,
+    /// Pane: the note it shows.
+    pub(crate) doc: Signal<Doc>,
+    /// Pane: its row of tabs.
+    pub strip: ElementRef,
+    /// Pane: where that row starts in the window, while a tab is dragged.
+    pub(crate) strip_at: Stored<f32>,
 }
 
 pub fn store() -> Store {
@@ -333,6 +647,8 @@ pub fn store() -> Store {
 }
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+/// How long an edit waits to show in an editor of the other kind.
+const MIRROR_DELAY: Duration = Duration::from_millis(150);
 const SAVE_MAX_WAIT_MS: f64 = 2000.0;
 const LAST_VAULT: &str = "corvi.last-vault";
 const SETTINGS: &str = "corvi.settings";
@@ -418,6 +734,13 @@ fn kept_settings() -> Settings {
     s
 }
 
+/// The same pane.
+impl PartialEq for Store {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
 impl Store {
     /// A store for another vault, living as long as this one: a window that
     /// closes must not cancel its last save.
@@ -430,7 +753,7 @@ impl Store {
         // `commands::open_stores` by the time the app quits.
         self.owner.run(|| {
             nsh_core::element::desktop::on_app_quit(move || async move {
-                store.leave().await;
+                store.leave_every().await;
                 if store.session_due.get() {
                     store.save_session();
                 }
@@ -440,7 +763,8 @@ impl Store {
     }
 
     pub fn new() -> Self {
-        Self {
+        let doc = Doc::new(0);
+        let store = Self {
             owner: Owner::current(),
             engine: stored(None),
             vault_name: signal(None),
@@ -449,19 +773,15 @@ impl Store {
             notes: signal(Vec::new()),
             folders: signal(Vec::new()),
             subject: signal(String::new()),
-            live_title: signal(None),
             keys_rev: signal(0),
             tags: signal(Vec::new()),
             views: signal(Vec::new()),
             indexing: signal(None),
             updates: Updates::new(),
-            loaded: signal(None),
             tabs: signal(Vec::new()),
             temp: signal(None),
             pressed: stored(None),
             pinned: signal(Vec::new()),
-            save_state: signal(SaveState::Saved),
-            inspector: signal(Inspector::default()),
             overlay: signal(Overlay::None),
             main: signal(Main::Note),
             notice: signal(None),
@@ -479,16 +799,13 @@ impl Store {
             found: signal(None),
             favorites: signal(Vec::new()),
             settings: signal(kept_settings()),
-            words: signal(Counts::default()),
             can_back: signal(false),
             recent: signal(Vec::new()),
             can_forward: signal(false),
             pending_link: signal(None),
             extract_line: signal(None),
             fold_rev: signal(0),
-            side: signal(None),
             index_rev: signal(0),
-            side_below: signal(false),
             table_menu: signal(None),
             back: stored(Vec::new()),
             anchor: stored(None),
@@ -502,17 +819,229 @@ impl Store {
             restored: stored(false),
             session_due: stored(false),
             nav: stored(0),
-            text: stored(String::new()),
-            rich_stale: stored(false),
-            rev: stored(None),
-            save_timer: stored(None),
-            dirty_since: stored(None),
-            saving: stored(false),
             reindexing: stored(false),
             reindex_again: stored(false),
             generation: stored(0),
             notice_id: stored(0),
+            docs: signal(vec![doc]),
+            windows: signal(Vec::new()),
+            order: stored(Vec::new()),
+            next: stored(1),
+            drag: signal(None),
+            dragging: stored(false),
+            window: stored("main".to_owned()),
+            window_ref: stored(None),
+            layout: signal(Layout::Pane(0)),
+            panes: stored(Vec::new()),
+            active: signal(0),
+            area: element_ref(),
+            area_at: stored(Bounds::default()),
+            id: 0,
+            doc: signal(doc),
+            strip: element_ref(),
+            strip_at: stored(0.0),
+        };
+        store.panes.replace(vec![store]);
+        store.windows.set(vec![store]);
+        store
+    }
+
+    pub(crate) fn next_id(&self) -> u32 {
+        self.next.with(|n| {
+            *n += 1;
+            *n
+        })
+    }
+
+    /// Another pane of this window, showing nothing yet and in no layout.
+    pub(crate) fn new_pane(&self) -> Store {
+        let id = self.next_id();
+        // ponytail: a closed pane's signals stay until the app goes (under a
+        // kilobyte each); dispose them if someone splits thousands of times.
+        let pane = self.owner.run(|| Store {
+            id,
+            doc: signal(self.spare_doc()),
+            tabs: signal(Vec::new()),
+            temp: signal(None),
+            pressed: stored(None),
+            main: signal(Main::Note),
+            reading: signal(self.reading.get_untracked()),
+            source: signal(self.source.get_untracked()),
+            finding: signal(false),
+            find_query: signal(String::new()),
+            find_rev: signal(0),
+            found: signal(None),
+            can_back: signal(false),
+            can_forward: signal(false),
+            extract_line: signal(None),
+            table_menu: signal(None),
+            back: stored(Vec::new()),
+            forward: stored(Vec::new()),
+            anchor: stored(None),
+            editor: component_ref::<nsh_base::Editor>(),
+            rich: stored(None),
+            rich_view: component_ref::<nsh_base::rich_editor::view::RichEditor>(),
+            nav: stored(0),
+            strip: element_ref(),
+            strip_at: stored(0.0),
+            ..*self
+        });
+        pane.panes.with(|p| p.push(pane));
+        pane
+    }
+
+    /// Another window's store on the same vault, with one pane, not shown
+    /// yet ([`crate::open_pane_window`]).
+    pub(crate) fn new_window(&self, id: String) -> Store {
+        let window = self.owner.run(|| Store {
+            overlay: signal(Overlay::None),
+            subject: signal(String::new()),
+            notice: signal(None),
+            show_editor: signal(true),
+            sidebar_open: signal(false),
+            inspector_open: signal(false),
+            search_query: signal(String::new()),
+            pending_link: signal(None),
+            window: stored(id),
+            window_ref: stored(None),
+            layout: signal(Layout::Pane(0)),
+            panes: stored(Vec::new()),
+            active: signal(0),
+            area: element_ref(),
+            area_at: stored(Bounds::default()),
+            ..*self
+        });
+        let pane = window.new_pane();
+        pane.layout.set(Layout::Pane(pane.id));
+        pane.active.set(pane.id);
+        self.windows.update(|w| w.push(pane));
+        pane
+    }
+
+    /// The first pane of the vault's own window.
+    fn root(&self) -> Store {
+        self.windows
+            .with_untracked(|w| w.first()?.panes.with(|p| p.first().copied()))
+            .unwrap_or(*self)
+    }
+
+    /// Whether its window is the vault's own, which the others came from.
+    pub(crate) fn is_root(&self) -> bool {
+        self.windows.with_untracked(|w| {
+            w.first()
+                .is_none_or(|w| w.window.get() == self.window.get())
+        })
+    }
+
+    /// The pane of this window that commands act on: the last one pressed
+    /// or written in.
+    pub fn at(&self) -> Store {
+        let id = self.active.get();
+        self.pane(id).unwrap_or(*self)
+    }
+
+    /// The pane `id` of this window, while it is open.
+    pub fn pane(&self, id: u32) -> Option<Store> {
+        self.panes.with(|p| p.iter().find(|p| p.id == id).copied())
+    }
+
+    /// The panes of every window of the vault.
+    pub(crate) fn all_panes(&self) -> Vec<Store> {
+        self.windows
+            .with_untracked(|w| w.iter().flat_map(|w| w.panes.get()).collect())
+    }
+
+    /// The pane that shows the note at `path`, this one first.
+    pub(crate) fn showing(&self, path: &str) -> Option<Store> {
+        std::iter::once(*self)
+            .chain(self.all_panes())
+            .find(|p| untracked(|| p.doc().is(path)))
+    }
+
+    /// The document of the note this pane shows.
+    pub fn doc(&self) -> Doc {
+        self.doc.get()
+    }
+
+    /// The document of the note at `path`, open in some pane or still being
+    /// saved after the last one left it.
+    pub(crate) fn doc_of(&self, path: &str) -> Option<Doc> {
+        self.docs
+            .with_untracked(|all| all.iter().find(|d| untracked(|| d.is(path))).copied())
+    }
+
+    /// The documents some pane shows, each once, with one such pane.
+    fn open_docs(&self) -> Vec<(Store, Doc)> {
+        let mut out: Vec<(Store, Doc)> = Vec::new();
+        for p in std::iter::once(*self).chain(self.all_panes()) {
+            let d = p.doc.get_untracked();
+            if d.loaded.with_untracked(Option::is_some) && !out.iter().any(|(_, o)| *o == d) {
+                out.push((p, d));
+            }
         }
+        out
+    }
+
+    /// Shows `doc` in this pane; the one it showed is let go of when no
+    /// other pane has it.
+    pub(crate) fn show_doc(&self, doc: Doc) {
+        let old = self.doc.get_untracked();
+        if old != doc {
+            self.doc.set(doc);
+            self.let_go(old);
+        }
+    }
+
+    /// Whether a pane shows `doc`.
+    fn in_sight(&self, doc: Doc) -> bool {
+        self.all_panes()
+            .iter()
+            .any(|p| p.doc.get_untracked() == doc)
+    }
+
+    /// Empties `doc` if no pane shows it any more, once it is saved.
+    pub(crate) fn let_go(&self, doc: Doc) {
+        if self.in_sight(doc) {
+            return;
+        }
+        if doc.save_state.get_untracked() == SaveState::Dirty || doc.saving.get() {
+            let this = *self;
+            self.spawn(async move {
+                this.flush_doc(doc).await;
+                if !this.in_sight(doc) {
+                    doc.clear();
+                }
+            });
+        } else {
+            doc.clear();
+        }
+    }
+
+    /// A document no pane shows and that holds no note.
+    pub(crate) fn spare_doc(&self) -> Doc {
+        let spare = self.docs.with_untracked(|all| {
+            all.iter()
+                .find(|d| d.loaded.with_untracked(Option::is_none) && !self.in_sight(**d))
+                .copied()
+        });
+        spare.unwrap_or_else(|| {
+            let doc = self.owner.run(|| Doc::new(self.next_id()));
+            self.docs.update(|d| d.push(doc));
+            doc
+        })
+    }
+
+    /// Where the note at `path` goes: the document it is in already, this
+    /// pane's own, or a spare one when another pane shows that too.
+    fn doc_for(&self, path: &str) -> Doc {
+        self.doc_of(path).unwrap_or_else(|| {
+            let mine = self.doc.get_untracked();
+            let shared = self
+                .all_panes()
+                .iter()
+                .any(|p| p.id != self.id && p.doc.get_untracked() == mine);
+            if shared { self.spare_doc() } else { mine }
+        })
     }
 
     /// Runs `future` under the app's root, whatever view asked for it.
@@ -525,15 +1054,12 @@ impl Store {
     }
 
     pub fn open_path(&self) -> Option<String> {
-        self.loaded.with(|l| l.as_ref().map(|l| l.path.clone()))
+        self.doc().path()
     }
 
     /// Whether the note at `path` is the page in view.
     pub fn shows(&self, path: &str) -> bool {
-        self.main.with(|m| *m == Main::Note)
-            && self
-                .loaded
-                .with(|l| l.as_ref().is_some_and(|l| l.path == path))
+        self.main.with(|m| *m == Main::Note) && self.doc().is(path)
     }
 
     /// What the note `path` is called now: as typed for the open one, else
@@ -547,49 +1073,26 @@ impl Store {
 
     /// The title typed so far, while `path` is open and follows its first line.
     pub fn typed_title(&self, path: &str) -> Option<String> {
-        self.live_title.with(|l| {
-            l.as_ref()
-                .filter(|(p, _)| p == path)
-                .map(|(_, t)| t.clone())
+        self.docs.with(|docs| {
+            docs.iter().find_map(|d| {
+                d.live_title.with(|l| {
+                    l.as_ref()
+                        .filter(|(p, _)| p == path)
+                        .map(|(_, t)| t.clone())
+                })
+            })
         })
-    }
-
-    /// Starts or stops following the first line of the open note, by its
-    /// text as loaded or saved.
-    fn follow_title(&self, path: &str, text: &str) {
-        let stem = stem_of(path);
-        let live = md::is_untitled(stem)
-            && md::split_frontmatter(text)
-                .0
-                .lines()
-                .all(|l| !l.starts_with("title:"));
-        self.set_live_title(live.then(|| (path.to_owned(), md::parse(text, stem).title)));
-    }
-
-    fn set_live_title(&self, to: Option<(String, String)>) {
-        if self.live_title.with_untracked(|l| *l != to) {
-            self.live_title.set(to);
-        }
-    }
-
-    /// The first line changed: the tab and the sidebar say so at once.
-    fn retitle(&self, first_line: impl FnOnce() -> Option<String>) {
-        if let Some((path, _)) = self.live_title.get_untracked() {
-            let title = first_line().unwrap_or_else(|| md::UNTITLED.to_owned());
-            self.set_live_title(Some((path, title)));
-        }
     }
 
     /// The open note's text as last typed.
     pub fn current_text(&self) -> String {
-        self.sync_rich();
-        self.text.get()
+        self.doc.get_untracked().current_text()
     }
 
     /// A note's whole text: the open note's as last typed, else the file's.
     pub async fn note_text(&self, path: String) -> Option<String> {
-        if self.open_path().as_deref() == Some(path.as_str()) {
-            return Some(self.current_text());
+        if let Some(d) = self.doc_of(&path) {
+            return Some(d.current_text());
         }
         let engine = self.engine()?;
         with_engine(engine, move |e| e.vault.read(&path).ok().map(|d| d.text)).await
@@ -597,8 +1100,8 @@ impl Store {
 
     /// A note's title and the start of its body, for a hover preview.
     pub async fn preview(&self, path: String) -> Option<(String, String)> {
-        if self.open_path().as_deref() == Some(path.as_str()) {
-            let t = self.current_text();
+        if let Some(d) = self.doc_of(&path) {
+            let t = d.current_text();
             return Some((path, preview_of(&t)));
         }
         let engine = self.engine()?;
@@ -612,36 +1115,14 @@ impl Store {
 
     /// Reads the open note's text as last typed.
     pub fn text_with<R>(&self, f: impl FnOnce(&str) -> R) -> R {
-        self.sync_rich();
-        self.text.with(|t| f(t))
-    }
-
-    /// Writes the WYSIWYG editor's document into `text` if it changed since.
-    fn sync_rich(&self) {
-        if !self.rich_stale.get() {
-            return;
-        }
-        self.rich_stale.replace(false);
-        if let Some(s) = self.rich.get() {
-            let body = crate::rich::body(&s);
-            self.text.with(|t| {
-                let fm_end = md::split_frontmatter(t).0.len();
-                t.replace_range(fm_end.., &body);
-            });
-        }
-    }
-
-    /// Shows `session` as the WYSIWYG editor (or none), keeping what the
-    /// one shown before held.
-    pub fn set_rich(&self, session: Option<nsh_base::rich_editor::view::EditorSession>) {
-        self.sync_rich();
-        self.rich.replace(session);
+        let doc = self.doc.get_untracked();
+        doc.sync_rich();
+        doc.text.with(|t| f(t))
     }
 
     /// Line `n` (from 0) of the open note as last typed.
     pub fn line(&self, n: usize) -> Option<String> {
-        self.sync_rich();
-        self.text.with(|t| t.lines().nth(n).map(str::to_owned))
+        self.text_with(|t| t.lines().nth(n).map(str::to_owned))
     }
 
     /// A short message at the bottom; it goes after a few seconds.
@@ -691,12 +1172,12 @@ impl Store {
 
     /// Opens a vault folder: the file list at once, the index in the background.
     pub fn open_vault(&self, root: PathBuf) {
-        let this = *self;
+        let this = self.root();
         let index_path = Self::index_path(&root);
         self.spawn(async move {
             // Another vault may be open here: nothing typed in it is lost.
             if this.engine().is_some() {
-                this.leave().await;
+                this.leave_every().await;
                 this.save_session();
             }
             this.restored.replace(false);
@@ -735,16 +1216,9 @@ impl Store {
                 this.vault_name.set(Some(name.into()));
                 this.vault_root.set(Some(root.clone()));
                 this.read_only.set(read_only);
-                this.loaded.set(None);
-                this.tabs.set(Vec::new());
-                this.temp.set(None);
                 this.pinned.set(Vec::new());
-                this.side.set(None);
-                this.main.set(Main::Note);
+                this.only_pane();
             });
-            this.back.replace(Vec::new());
-            this.forward.replace(Vec::new());
-            this.nav_changed();
             if read_only {
                 this.say(
                     tr("Kho đang mở ở một cửa sổ Corvi khác: chế độ chỉ đọc."),
@@ -768,7 +1242,7 @@ impl Store {
             .await;
             this.drafts.set(drafts);
             // The first time here: a first note, once they are listed.
-            if first_time && this.loaded.with_untracked(Option::is_none) {
+            if first_time && untracked(|| this.open_path()).is_none() {
                 let first = this.home().or_else(|| {
                     this.notes
                         .with_untracked(|n| n.first().map(|n| n.path.clone()))
@@ -784,26 +1258,56 @@ impl Store {
         nsh_core::storage::Storage::get_item(key).and_then(|s| serde_json::from_str(&s).ok())
     }
 
-    /// Puts back the tabs, the open note, the panes and the carets of the
-    /// last run; notes gone since are left out.
+    /// This pane alone is left, in this window alone, showing nothing.
+    fn only_pane(&self) {
+        for w in self.windows.get_untracked().into_iter().skip(1) {
+            // It comes back where it is with the vault.
+            if let Some(w) = w.window_ref.replace(None) {
+                w.close();
+            }
+        }
+        batch(|| {
+            self.windows.set(vec![*self]);
+            self.panes.replace(vec![*self]);
+            self.layout.set(Layout::Pane(self.id));
+            self.active.set(self.id);
+            self.drag.set(None);
+            for d in self.docs.get_untracked() {
+                d.clear();
+            }
+            self.tabs.set(Vec::new());
+            self.temp.set(None);
+            self.main.set(Main::Note);
+        });
+        self.closed.replace(Vec::new());
+        self.back.replace(Vec::new());
+        self.forward.replace(Vec::new());
+        self.nav_changed();
+    }
+
+    /// Puts back the windows of the last run, their panes and tabs, and the
+    /// carets; notes gone since are left out.
     async fn restore_session(&self) {
         let Some(engine) = self.engine() else { return };
         // Before `Session`, only the tabs were kept, the open note last.
-        let session = Self::stored_json::<Session>(&self.session_key()).unwrap_or_else(|| {
+        let mut session = Self::stored_json::<Session>(&self.session_key()).unwrap_or_else(|| {
             let tabs = Self::stored_json::<Vec<String>>(&self.key("tabs")).unwrap_or_default();
             Session {
-                open: tabs.last().cloned(),
-                tabs,
+                pane: PaneSession {
+                    open: tabs.last().cloned(),
+                    tabs,
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         });
+        let windows = session.windows();
         let recent: Vec<String> = Self::stored_json(&self.key("recent")).unwrap_or_default();
         let pinned: Vec<String> = Self::stored_json(&self.key("pinned")).unwrap_or_default();
-        let wanted: std::collections::BTreeSet<String> = session
-            .tabs
+        let wanted: std::collections::BTreeSet<String> = windows
             .iter()
-            .chain(&session.open)
-            .chain(&session.side)
+            .flat_map(|w| w.panes.values())
+            .flat_map(|p| p.tabs.iter().chain(&p.open))
             .chain(&recent)
             .chain(&pinned)
             .cloned()
@@ -818,52 +1322,122 @@ impl Store {
         let keep = |v: Vec<String>| -> Vec<String> {
             v.into_iter().filter(|p| here.contains(p)).collect()
         };
-        let tabs = keep(session.tabs);
-        let temp = session.temp.filter(|p| tabs.contains(p));
-        let open = session
-            .open
-            .filter(|p| here.contains(p))
-            .or_else(|| tabs.last().cloned())
-            .or_else(|| pinned.iter().find(|p| here.contains(*p)).cloned());
         self.spots.replace(session.spots);
+        let mut opens = Vec::new();
+        let mut apart = Vec::new();
         batch(|| {
             self.recent.set(keep(recent));
             self.pinned.set(keep(pinned));
-            self.side.set(session.side.filter(|p| here.contains(p)));
-            self.side_below.set(session.side_below);
-            self.sidebar_open.set(session.sidebar);
-            self.inspector_open.set(session.inspector);
-            self.source.set(session.source);
             self.collapsed.set(session.collapsed);
-            // A note opened meanwhile keeps its tab.
-            if self.temp.with_untracked(Option::is_none) {
-                self.temp.set(temp);
+            for (i, w) in windows.into_iter().enumerate() {
+                if i == 0 {
+                    opens.extend(self.restore_window(w, &here));
+                } else if is_desktop() {
+                    let window = self.new_window(w.id.clone());
+                    let panes = window.restore_window(w, &here);
+                    // All its notes are gone: so is the window.
+                    if panes
+                        .iter()
+                        .any(|(_, open, view)| open.is_some() || view.is_some())
+                    {
+                        opens.extend(panes);
+                        apart.push(window);
+                    } else {
+                        self.windows.update(|all| all.retain(|w| w.id != window.id));
+                    }
+                }
             }
-            self.tabs.update(|t| {
-                let late = std::mem::replace(t, tabs);
+            // A pinned tab is always somewhere.
+            let panes = self.all_panes();
+            let lost: Vec<String> = self.pinned.with_untracked(|pinned| {
+                let shown = |p: &String| {
+                    panes
+                        .iter()
+                        .any(|s| s.tabs.with_untracked(|t| t.contains(p)))
+                };
+                pinned.iter().filter(|p| !shown(p)).cloned().collect()
+            });
+            self.tabs.update(|t| t.extend(lost));
+            for p in &panes {
+                p.order_tabs();
+            }
+        });
+        for w in apart {
+            crate::open_pane_window(w, None);
+        }
+        for (pane, open, view) in opens {
+            let open = open.or_else(|| {
+                let first = || self.pinned.with_untracked(|p| p.first().cloned());
+                (pane.id == self.id).then(first).flatten()
+            });
+            if let Some(p) = open {
+                if untracked(|| pane.open_path()).is_none() {
+                    pane.load(p, false, false).await;
+                }
+            }
+            if let Some(v) = view {
+                if pane.main.get_untracked() == Main::Note
+                    && self
+                        .views
+                        .with_untracked(|vs| vs.iter().any(|(f, _)| *f == v))
+                {
+                    pane.main.set(Main::View(v));
+                }
+            }
+        }
+        self.restored.replace(true);
+    }
+
+    /// Makes this window, which has this pane alone, what `w` was: the panes,
+    /// each with the note and the view to show in it.
+    fn restore_window(
+        &self,
+        w: WindowSession,
+        here: &std::collections::BTreeSet<String>,
+    ) -> Vec<(Store, Option<String>, Option<String>)> {
+        let mut out = Vec::new();
+        let (mut layout, mut panes) = (w.layout, w.panes);
+        let mut ids = BTreeMap::new();
+        for old in layout.ids() {
+            let mut p = panes.remove(&old).unwrap_or_default();
+            p.tabs.retain(|p| here.contains(p));
+            if p.tabs.is_empty() && p.view.is_none() && layout.ids().len() > 1 {
+                layout.remove(old);
+                continue;
+            }
+            let pane = if ids.is_empty() {
+                *self
+            } else {
+                self.new_pane()
+            };
+            ids.insert(old, pane.id);
+            pane.source.set(p.source);
+            pane.reading.set(p.reading);
+            // A note opened meanwhile keeps its tab.
+            if pane.temp.with_untracked(Option::is_none) {
+                pane.temp.set(p.temp.filter(|t| p.tabs.contains(t)));
+            }
+            let open = p
+                .open
+                .filter(|o| here.contains(o))
+                .or_else(|| p.tabs.last().cloned());
+            pane.tabs.update(|t| {
+                let late = std::mem::replace(t, p.tabs);
                 for p in late {
                     if !t.contains(&p) {
                         t.push(p);
                     }
                 }
             });
-            self.order_tabs();
-        });
-        if let Some(p) = open {
-            if self.loaded.with_untracked(Option::is_none) {
-                self.load(p, false, false).await;
-            }
+            out.push((pane, open, p.view));
         }
-        if let Some(v) = session.view {
-            if self.main.get_untracked() == Main::Note
-                && self
-                    .views
-                    .with_untracked(|vs| vs.iter().any(|(f, _)| *f == v))
-            {
-                self.main.set(Main::View(v));
-            }
-        }
-        self.restored.replace(true);
+        layout.rename(&ids);
+        self.layout.set(layout);
+        self.active
+            .set(ids.get(&w.active).copied().unwrap_or(self.id));
+        self.sidebar_open.set(w.sidebar);
+        self.inspector_open.set(w.inspector);
+        out
     }
 
     async fn refresh_lists(&self) {
@@ -944,7 +1518,13 @@ impl Store {
         self.reindexing.replace(false);
         if changed > 0 {
             self.refresh_lists().await;
-            if let Some(p) = self.open_path() {
+            self.refresh_inspectors().await;
+        }
+    }
+
+    async fn refresh_inspectors(&self) {
+        for (_, d) in self.open_docs() {
+            if let Some(p) = untracked(|| d.path()) {
                 self.refresh_inspector(p).await;
             }
         }
@@ -954,31 +1534,41 @@ impl Store {
     /// disk is reloaded when it has no unsaved edits.
     pub async fn reconcile(&self) {
         let Some(engine) = self.engine() else { return };
-        let open = self.open_path();
-        let rev = self.rev.get();
-        let (changed, disk_rev) = with_engine(engine, move |e| {
-            let changed = e
-                .index
+        let changed = with_engine(engine.clone(), |e| {
+            e.index
                 .sync(&e.vault, |_, _| {})
                 .map(|s| s.updated + s.removed)
-                .unwrap_or(0);
-            let disk_rev = open.as_deref().map(|p| e.vault.read(p).ok().map(|d| d.rev));
-            (changed, disk_rev)
+                .unwrap_or(0)
         })
         .await;
         if changed > 0 {
             self.refresh_lists().await;
         }
-        if let (Some(path), Some(disk)) = (self.open_path(), disk_rev) {
-            let clean = self.save_state.get_untracked() == SaveState::Saved && !self.saving.get();
+        for (pane, doc) in self.open_docs() {
+            let Some(path) = untracked(|| doc.path()) else {
+                continue;
+            };
+            let (rev, p) = (doc.rev.get(), path.clone());
+            let disk = with_engine(engine.clone(), move |e| {
+                e.vault.read(&p).ok().map(|d| d.rev)
+            })
+            .await;
+            let clean = doc.save_state.get_untracked() == SaveState::Saved
+                && !doc.saving.get()
+                && doc.rev.get() == rev
+                && untracked(|| doc.is(&path) && pane.doc() == doc);
             match disk {
-                Some(d) if Some(d) != rev && clean => self.load(path, true, false).await,
+                Some(d) if Some(d) != rev && clean => pane.load(path, true, false).await,
                 None if clean => {
                     self.say(
                         tf!("“{path}” đã bị xóa hoặc đổi tên bên ngoài.", path = path),
                         true,
                     );
-                    self.close_note(&path);
+                    for p in self.all_panes() {
+                        if p.tabs.with_untracked(|t| t.contains(&path)) {
+                            p.close_note(&path);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -997,8 +1587,12 @@ impl Store {
     /// [`Self::open`], then `then` once the note shows (never if another
     /// note was opened meanwhile).
     pub fn open_then(&self, path: String, then: impl FnOnce() + 'static) {
-        self.leaving((Main::Note, Some(path.clone())));
-        self.go(path, then);
+        // Its pane may have closed while the note was made or looked for.
+        let pane = self
+            .pane(self.id)
+            .unwrap_or_else(|| untracked(|| self.at()));
+        pane.leaving((Main::Note, Some(path.clone())));
+        pane.go(path, then);
     }
 
     /// Opens a note in a tab of its own that stays: one just made, or
@@ -1171,7 +1765,7 @@ impl Store {
         }
         self.flush().await;
         if matches!(
-            self.save_state.get_untracked(),
+            self.doc.get_untracked().save_state.get_untracked(),
             SaveState::Conflict(_) | SaveState::Error(_)
         ) {
             let (Some(engine), Some(path)) = (self.engine(), self.open_path()) else {
@@ -1197,49 +1791,81 @@ impl Store {
         }
     }
 
-    /// `reload`: the same note again (no new tab); `show`: bring the note page up.
+    /// [`Self::leave`] of every pane of the vault.
+    pub async fn leave_every(&self) {
+        for p in self.all_panes() {
+            p.leave().await;
+        }
+    }
+
     /// Makes `text`, which the file at `path` holds as `rev`, the open note.
-    fn put(&self, path: &str, text: String, rev: corvi_core::vault::Rev) {
+    fn put(&self, doc: Doc, path: &str, text: String, rev: corvi_core::vault::Rev) {
+        doc.rev.replace(Some(rev));
+        batch(|| {
+            doc.words.set(counts(&text));
+            doc.follow_title(path, &text);
+            self.fill(doc, path, text);
+            doc.save_state.set(SaveState::Saved);
+        });
+    }
+
+    /// Makes `text` what `doc` holds, its editors made afresh.
+    fn fill(&self, doc: Doc, path: &str, text: String) {
         let generation = self.generation.with(|g| {
             *g += 1;
             *g
         });
-        self.text.replace(text.clone());
-        self.rich_stale.replace(false);
-        self.rev.replace(Some(rev));
-        batch(|| {
-            self.words.set(counts(&text));
-            self.follow_title(path, &text);
-            self.loaded.set(Some(Loaded {
-                path: path.to_owned(),
-                text,
-                generation,
-            }));
-            self.save_state.set(SaveState::Saved);
-        });
+        doc.text.replace(text.clone());
+        doc.stale.replace(None);
+        doc.mirror.replace(None);
+        doc.loaded.set(Some(Loaded {
+            path: path.to_owned(),
+            text,
+            generation,
+        }));
     }
 
-    async fn load(&self, path: String, reload: bool, show: bool) {
+    /// `reload`: the same note again, or the next one where a tab closed (no
+    /// new tab); `show`: bring the note page up.
+    pub(crate) async fn load(&self, path: String, reload: bool, show: bool) {
         let Some(engine) = self.engine() else { return };
-        let p = path.clone();
         let nav = self.nav.get();
-        let doc = with_engine(engine, move |e| e.vault.read(&p)).await;
+        let read = || {
+            let p = path.clone();
+            with_engine(engine.clone(), move |e| e.vault.read(&p))
+        };
+        // None: it is open already, in another pane.
+        let mut file = None;
+        if reload || self.doc_of(&path).is_none() {
+            file = Some(read().await);
+        }
+        let open = || untracked(|| self.open_path());
         // Another note was asked for while this one was read.
         if show && self.nav.get() != nav {
             return;
         }
         // Keys typed into the note shown until now.
-        if self.open_path().is_some_and(|o| o != path) {
+        if open().is_some_and(|o| o != path) {
             self.flush().await;
         }
-        // The quiet first open (startup) never replaces a note opened meanwhile.
-        if !reload && !show && self.loaded.with_untracked(Option::is_some) {
+        if file.is_none() && self.doc_of(&path).is_none() {
+            file = Some(read().await);
+        }
+        // The quiet first open (startup) never replaces a note opened
+        // meanwhile; the pane may have closed.
+        if (!reload && !show && open().is_some()) || self.pane(self.id).is_none() {
             return;
         }
-        match doc {
-            Ok(doc) => {
+        match file.transpose() {
+            Ok(file) => {
                 batch(|| {
-                    self.put(&path, doc.text, doc.rev);
+                    let doc = self.doc_for(&path);
+                    // Another pane has it, with what is typed there.
+                    let shared = untracked(|| doc.is(&path)) && open().as_ref() != Some(&path);
+                    if let Some(file) = file.filter(|_| !shared) {
+                        self.put(doc, &path, file.text, file.rev);
+                    }
+                    self.show_doc(doc);
                     if show {
                         self.main.set(Main::Note);
                         self.show_editor.set(true);
@@ -1267,8 +1893,10 @@ impl Store {
     }
 
     pub(crate) async fn refresh_inspector(&self, path: String) {
-        let Some(engine) = self.engine() else { return };
-        let text = self.current_text();
+        let (Some(engine), Some(doc)) = (self.engine(), self.doc_of(&path)) else {
+            return;
+        };
+        let text = doc.current_text();
         let p = path.clone();
         let inspector = with_engine(engine, move |e| {
             let note = md::parse(&text, &p);
@@ -1314,8 +1942,8 @@ impl Store {
             }
         })
         .await;
-        if self.open_path().as_deref() == Some(path.as_str()) {
-            self.inspector.set(inspector);
+        if untracked(|| doc.is(&path)) {
+            doc.inspector.set(inspector);
         }
     }
 
@@ -1327,13 +1955,25 @@ impl Store {
             self.pinned.update(|p| p.retain(|x| *x != path));
             self.save_pinned();
         }
+        self.closed.with(|c| c.push(path.clone()));
+        self.forget_tab(&path);
+    }
+
+    /// Takes the tab of `path` out of this pane, showing the next one; a pane
+    /// with none left closes, unless it is the vault's last.
+    pub(crate) fn forget_tab(&self, path: &str) {
+        let path = path.to_owned();
         if self.temp.with_untracked(|t| t.as_ref() == Some(&path)) {
             self.temp.set(None);
         }
-        self.closed.with(|c| c.push(path.clone()));
         let this = *self;
         self.spawn(async move {
-            if this.open_path().as_deref() == Some(path.as_str()) {
+            let open = || untracked(|| this.open_path());
+            let elsewhere = this
+                .all_panes()
+                .iter()
+                .any(|p| p.id != this.id && untracked(|| p.doc().is(&path)));
+            if open().as_deref() == Some(path.as_str()) && !elsewhere {
                 this.leave().await;
             }
             let mut next = None;
@@ -1343,12 +1983,12 @@ impl Store {
                     next = t.get(i.min(t.len().saturating_sub(1))).cloned();
                 }
             });
-            if this.open_path().as_deref() == Some(path.as_str()) {
+            if open().as_deref() == Some(path.as_str()) {
                 match next {
                     Some(n) => this.load(n, true, false).await,
+                    None if this.main.get_untracked() == Main::Note && this.close_pane() => {}
                     None => {
-                        this.loaded.set(None);
-                        this.inspector.set(Inspector::default());
+                        this.show_doc(this.spare_doc());
                         this.show_editor.set(false);
                     }
                 }
@@ -1356,93 +1996,181 @@ impl Store {
         });
     }
 
-    /// The editor reports new text: schedule a save (300 ms after the last
-    /// key, at most 2 s after the first unsaved one).
-    pub fn edited(&self, text: &str) {
-        if self.read_only.get_untracked() {
+    /// The source editor `key` of `doc` reports new text: schedule a save
+    /// (300 ms after the last key, at most 2 s after the first unsaved one).
+    pub fn edited(&self, doc: Doc, key: u32, text: &str) {
+        let echo = doc.views.with(|v| {
+            v.iter().any(|(k, v)| match v {
+                View::Source(_, given) => {
+                    *k == key && given.replace(None).is_some_and(|g| g == text)
+                }
+                View::Rich(_) => false,
+            })
+        });
+        // An editor on its way out has nothing new to say.
+        let gone = doc.views.with(|v| v.iter().all(|(k, _)| *k != key));
+        if echo || gone || self.read_only.get_untracked() {
             return;
         }
-        self.text.replace(text.to_owned());
-        self.rich_stale.replace(false);
-        self.retitle(|| md::line_title(md::split_frontmatter(text).1));
-        self.mark_dirty();
+        doc.text.replace(text.to_owned());
+        doc.stale.replace(None);
+        doc.retitle(|| md::line_title(md::split_frontmatter(text).1));
+        self.mark_dirty(doc);
+        self.mirror_soon(doc, key, false);
     }
 
-    /// The WYSIWYG editor's document changed: saved like [`Store::edited`],
-    /// its Markdown made only when something reads the text.
-    pub fn rich_edited(&self) {
-        if self.read_only.get_untracked() {
+    /// The document of the WYSIWYG editor `key` changed: saved like
+    /// [`Store::edited`], its Markdown made only when something reads the text.
+    fn rich_edited(&self, doc: Doc, key: u32) {
+        // Shown here from another editor.
+        if doc.mirroring.get() || self.read_only.get_untracked() {
             return;
         }
-        self.rich_stale.replace(true);
-        self.retitle(|| self.rich.get().and_then(|s| crate::rich::first_line(&s)));
-        self.mark_dirty();
+        // One on its way out has nothing new to say.
+        let Some(session) = &doc.views.with(|v| {
+            v.iter().find_map(|(k, v)| match v {
+                View::Rich(s) if *k == key => Some(s.clone()),
+                _ => None,
+            })
+        }) else {
+            return;
+        };
+        doc.stale.replace(Some(session.clone()));
+        doc.retitle(|| crate::rich::first_line(session));
+        self.mark_dirty(doc);
+        doc.mirroring.replace(true);
+        let mut source = false;
+        for (k, view) in doc.views.get() {
+            match view {
+                View::Rich(s) if k != key => crate::rich::mirror(&s, session),
+                View::Rich(_) => {}
+                View::Source(..) => source = true,
+            }
+        }
+        doc.mirroring.replace(false);
+        if source {
+            self.mirror_soon(doc, key, true);
+        }
     }
 
-    fn mark_dirty(&self) {
+    /// Shows an edit in the other editors of `doc` in a moment: making one's
+    /// text into the other's takes longer than a key may.
+    fn mirror_soon(&self, doc: Doc, from: u32, rich: bool) {
+        if doc.views.with(|v| v.len() < 2) || doc.mirror.replace(Some((from, rich))).is_some() {
+            return;
+        }
+        self.spawn(async move {
+            while doc.mirror.with(|m| m.is_some()) {
+                timer(MIRROR_DELAY).await;
+                doc.show_mirror();
+            }
+        });
+    }
+
+    /// Counts a WYSIWYG editor among those showing `doc`, until
+    /// [`Doc::unview`]: its edits are saved and shown in the others.
+    pub fn view_rich(&self, doc: Doc, session: &EditorSession) -> u32 {
+        use nsh_base::rich_editor::view::SessionEventKind;
+        let key = self.next_id();
+        doc.views
+            .with(|v| v.push((key, View::Rich(session.clone()))));
+        let this = *self;
+        session.on(
+            SessionEventKind::Update,
+            Arc::new(move |_| this.rich_edited(doc, key)),
+        );
+        self.rich.replace(Some(session.clone()));
+        key
+    }
+
+    /// As [`Self::view_rich`], for this pane's source editor.
+    pub fn view_source(&self, doc: Doc) -> u32 {
+        let key = self.next_id();
+        let given = self.owner.run(|| stored(None));
+        doc.views
+            .with(|v| v.push((key, View::Source(self.editor, given))));
+        self.rich.replace(None);
+        key
+    }
+
+    fn mark_dirty(&self, doc: Doc) {
         // Written in, it is no longer only looked at.
-        if let Some(p) = self.open_path() {
-            self.keep_tab(&p);
+        if self.doc.get_untracked() == doc {
+            if let Some(p) = untracked(|| doc.path()) {
+                self.keep_tab(&p);
+            }
         }
-        if !matches!(self.save_state.get_untracked(), SaveState::Conflict(_)) {
-            self.save_state.set(SaveState::Dirty);
+        if !matches!(doc.save_state.get_untracked(), SaveState::Conflict(_)) {
+            doc.save_state.set(SaveState::Dirty);
         }
         let now = now_ms();
-        let first = self.dirty_since.with(|d| *d.get_or_insert(now));
+        let first = doc.dirty_since.with(|d| *d.get_or_insert(now));
         let wait = if now - first >= SAVE_MAX_WAIT_MS - SAVE_DEBOUNCE.as_millis() as f64 {
             Duration::ZERO
         } else {
             SAVE_DEBOUNCE
         };
-        if let Some(t) = self.save_timer.replace(None) {
+        if let Some(t) = doc.save_timer.replace(None) {
             t.cancel();
         }
         let this = *self;
-        self.save_timer.replace(Some(self.spawn(async move {
+        doc.save_timer.replace(Some(self.spawn(async move {
             timer(wait).await;
             // Saving now: a key typed meanwhile must not cancel the save
             // halfway (`saving` would stay set and nothing save again); what
-            // it typed is saved after (`save_now` checks).
-            drop(this.save_timer.replace(None));
-            this.save_now().await;
+            // it typed is saved after (`save_doc` checks).
+            drop(doc.save_timer.replace(None));
+            this.save_doc(doc).await;
         })));
     }
 
-    /// Saves now if there is anything to save, and waits for it: a save
-    /// under way too, and what was typed during it.
+    /// Saves the open note now if there is anything to save.
     pub async fn flush(&self) {
+        self.flush_doc(self.doc.get_untracked()).await;
+    }
+
+    /// [`Self::flush`] of every open note of the vault.
+    pub async fn flush_all(&self) {
+        for (_, d) in self.open_docs() {
+            self.flush_doc(d).await;
+        }
+    }
+
+    /// Saves `doc` now if there is anything to save, and waits for it: a save
+    /// under way too, and what was typed during it.
+    async fn flush_doc(&self, doc: Doc) {
         let mut retried = false;
-        while self.engine().is_some() && self.open_path().is_some() {
-            if let Some(t) = self.save_timer.replace(None) {
+        while self.engine().is_some() && doc.loaded.with_untracked(Option::is_some) {
+            if let Some(t) = doc.save_timer.replace(None) {
                 t.cancel();
             }
-            if self.saving.get() {
+            if doc.saving.get() {
                 timer(Duration::from_millis(10)).await;
                 continue;
             }
-            match self.save_state.get_untracked() {
-                SaveState::Dirty => self.save_now().await,
+            match doc.save_state.get_untracked() {
+                SaveState::Dirty => self.save_doc(doc).await,
                 SaveState::Error(_) if !retried => {
                     retried = true;
-                    self.save_now().await;
+                    self.save_doc(doc).await;
                 }
                 _ => return,
             }
         }
     }
 
-    async fn save_now(&self) {
-        let (Some(engine), Some(path)) = (self.engine(), self.open_path()) else {
+    async fn save_doc(&self, doc: Doc) {
+        let (Some(engine), Some(path)) = (self.engine(), untracked(|| doc.path())) else {
             return;
         };
-        if self.saving.get() || matches!(self.save_state.get_untracked(), SaveState::Conflict(_)) {
+        if doc.saving.get() || matches!(doc.save_state.get_untracked(), SaveState::Conflict(_)) {
             return;
         }
-        self.saving.replace(true);
-        self.dirty_since.replace(None);
-        let text = self.current_text();
-        let rev = self.rev.get();
-        self.save_state.set(SaveState::Saving);
+        doc.saving.replace(true);
+        doc.dirty_since.replace(None);
+        let text = doc.current_text();
+        let rev = doc.rev.get();
+        doc.save_state.set(SaveState::Saving);
         let p = path.clone();
         let t = text.clone();
         let result = with_engine(engine, move |e| {
@@ -1463,22 +2191,22 @@ impl Store {
             })
         })
         .await;
-        self.saving.replace(false);
-        if self.open_path().as_deref() != Some(path.as_str()) {
+        doc.saving.replace(false);
+        if !untracked(|| doc.is(&path)) {
             return;
         }
         match result {
             Ok(rev) => {
-                self.rev.replace(Some(rev));
-                self.words.set(counts(&text));
+                doc.rev.replace(Some(rev));
+                doc.words.set(counts(&text));
                 // More was typed while saving: go again.
-                if self.text_with(|now| *now != text) {
-                    self.save_state.set(SaveState::Dirty);
-                    self.edited(&self.current_text());
+                if doc.current_text() != text {
+                    doc.save_state.set(SaveState::Dirty);
+                    self.mark_dirty(doc);
                 } else {
-                    self.save_state.set(SaveState::Saved);
+                    doc.save_state.set(SaveState::Saved);
                 }
-                self.follow_title(&path, &text);
+                doc.follow_title(&path, &text);
                 let title = md::parse(&text, stem_of(&path)).title;
                 let row = self.notes.with_untracked(|n| {
                     n.iter()
@@ -1504,7 +2232,7 @@ impl Store {
                         true,
                     );
                 }
-                self.save_state.set(state);
+                doc.save_state.set(state);
             }
         }
     }
@@ -1516,11 +2244,11 @@ impl Store {
             let (Some(engine), Some(path)) = (this.engine(), this.open_path()) else {
                 return;
             };
-            let p = path.clone();
-            let disk = with_engine(engine, move |e| e.vault.read(&p).ok().map(|d| d.rev)).await;
-            this.rev.replace(disk);
-            this.save_state.set(SaveState::Dirty);
-            this.save_now().await;
+            let doc = this.doc.get_untracked();
+            let disk = with_engine(engine, move |e| e.vault.read(&path).ok().map(|d| d.rev)).await;
+            doc.rev.replace(disk);
+            doc.save_state.set(SaveState::Dirty);
+            this.save_doc(doc).await;
         });
     }
 
@@ -1608,12 +2336,13 @@ impl Store {
         }
     }
 
-    /// Pinned tabs first, in the order they were pinned; the rest keep theirs.
-    fn order_tabs(&self) {
+    /// This pane's pinned tabs first, in the order they were pinned; the rest keep theirs.
+    pub(crate) fn order_tabs(&self) {
         let pinned = self.pinned.get_untracked();
         self.tabs.update(|t| {
             let rest: Vec<String> = t.iter().filter(|p| !pinned.contains(p)).cloned().collect();
-            *t = pinned.iter().cloned().chain(rest).collect();
+            let first = pinned.iter().filter(|p| t.contains(p)).cloned();
+            *t = first.chain(rest).collect();
         });
     }
 
@@ -1779,31 +2508,84 @@ impl Store {
         if !self.restored.get() {
             return;
         }
-        let tabs = self.tabs.get_untracked();
         // Only what may be opened again soon keeps its caret.
+        let panes = self.all_panes();
         self.spots.with(|s| {
-            s.retain(|p, _| tabs.contains(p) || self.recent.with_untracked(|r| r.contains(p)))
+            s.retain(|p, _| {
+                panes
+                    .iter()
+                    .any(|s| s.tabs.with_untracked(|t| t.contains(p)))
+                    || self.recent.with_untracked(|r| r.contains(p))
+            })
         });
-        let session = Session {
-            tabs,
-            temp: self.temp.get_untracked(),
-            open: self.open_path(),
-            view: match self.main.get_untracked() {
-                Main::View(f) => Some(f),
-                _ => None,
-            },
-            side: self.side.get_untracked(),
-            side_below: self.side_below.get_untracked(),
-            sidebar: self.sidebar_open.get_untracked(),
-            inspector: self.inspector_open.get_untracked(),
-            source: self.source.get_untracked(),
-            collapsed: self.collapsed.get_untracked(),
-            spots: self.spots.get(),
-        };
         let _ = nsh_core::storage::Storage::set_item(
             &self.session_key(),
-            serde_json::to_string(&session).unwrap_or_default(),
+            serde_json::to_string(&untracked(|| self.session())).unwrap_or_default(),
         );
+    }
+
+    /// What is on screen, to bring back; read in an effect, it runs again
+    /// with every change worth keeping.
+    fn session(&self) -> Session {
+        let window = |w: &Store| {
+            let layout = w.layout.get();
+            let pane = |id: u32| {
+                let p = w.pane(id)?;
+                Some((
+                    id,
+                    PaneSession {
+                        tabs: p.tabs.get(),
+                        temp: p.temp.get(),
+                        open: p.open_path(),
+                        view: match p.main.get() {
+                            Main::View(f) => Some(f),
+                            _ => None,
+                        },
+                        source: p.source.get(),
+                        reading: p.reading.get(),
+                    },
+                ))
+            };
+            WindowSession {
+                id: w.window.get(),
+                sidebar: w.sidebar_open.get(),
+                inspector: w.inspector_open.get(),
+                panes: layout.ids().into_iter().filter_map(pane).collect(),
+                layout,
+                active: w.active.get(),
+            }
+        };
+        Session {
+            windows: self.windows.with(|w| w.iter().map(window).collect()),
+            collapsed: self.collapsed.get(),
+            spots: self.spots.get(),
+            ..Default::default()
+        }
+    }
+
+    /// Keeps the session from now on, whenever it changes.
+    pub fn watch_session(&self) {
+        let this = *self;
+        effect(move || {
+            this.session();
+            this.session_changed();
+        });
+    }
+
+    /// The app goes: what closes from here on was there to come back to.
+    pub fn end_session(&self) {
+        self.save_session();
+        self.restored.replace(false);
+    }
+
+    /// Whether what changes now is for next time: not while the app goes.
+    pub(crate) fn keeps_session(&self) -> bool {
+        self.restored.get()
+    }
+
+    /// Remembers tabs that closed with their pane, for Reopen Tab.
+    pub(crate) fn closed_tabs(&self, tabs: Vec<String>) {
+        self.closed.with(|c| c.extend(tabs));
     }
 
     pub fn set_settings(&self, f: impl FnOnce(&mut Settings)) {
@@ -1966,29 +2748,22 @@ impl Store {
 
     /// Back to the welcome screen; the files stay where they are.
     pub fn close_vault(&self) {
-        let this = *self;
+        let this = self.root();
         self.spawn(async move {
-            this.leave().await;
-            this.save_session();
-            this.restored.replace(false);
+            this.leave_every().await;
+            this.end_session();
             this.engine.replace(None);
             let _ = nsh_core::storage::Storage::remove_item(LAST_VAULT);
             batch(|| {
                 this.vault_name.set(None);
                 this.vault_root.set(None);
-                this.loaded.set(None);
-                this.tabs.set(Vec::new());
-                this.temp.set(None);
                 this.pinned.set(Vec::new());
                 this.notes.set(Vec::new());
                 this.folders.set(Vec::new());
                 this.favorites.set(Vec::new());
-                this.side.set(None);
                 this.overlay.set(Overlay::None);
+                this.only_pane();
             });
-            this.back.replace(Vec::new());
-            this.forward.replace(Vec::new());
-            this.nav_changed();
         });
     }
 
@@ -1997,7 +2772,6 @@ impl Store {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            this.flush().await;
             let Some(text) = this.note_text(path.clone()).await else {
                 this.say(tf!("Không đọc được “{path}”.", path = path), true);
                 return;
@@ -2134,11 +2908,7 @@ impl Store {
                         this.current_text().trim_end(),
                         links.join("\n\n")
                     );
-                    this.edited(&text);
-                    this.flush().await;
-                    if let Some(p) = this.open_path() {
-                        this.load(p, true, false).await;
-                    }
+                    this.replace_open_text(text).await;
                 }
                 Err(e) => this.say(tf!("Không chèn được tệp: {e}", e = e), true),
             }
@@ -2392,35 +3162,15 @@ impl Store {
     pub fn rename_folder(&self, from: String, name: String) {
         let this = *self;
         self.spawn(async move {
-            let Some(engine) = this.engine() else { return };
-            this.flush().await;
-            if this.open_path().is_some() && this.save_state.get_untracked() != SaveState::Saved {
-                this.say(tr("Note chưa lưu được: xử lý xong rồi hãy đổi tên."), true);
-                return;
-            }
-            // As in `rename_open`: no save to the old place meanwhile.
-            this.saving.replace(true);
-            let before = this.current_text();
-            let (open, f) = (this.open_path(), from.clone());
-            let result = with_engine(engine, move |e| {
-                let (to, changed, failed) = e.index.rename_folder(&e.vault, &f, &name)?;
-                let open = open.map(|p| moved_path(&p, &f, &to).unwrap_or(p));
-                let doc = open.and_then(|p| e.vault.read(&p).ok().map(|d| (p, d)));
-                Ok::<_, String>((to, changed, failed, doc))
-            })
-            .await;
-            this.saving.replace(false);
+            let (f, n) = (from.clone(), name.clone());
+            let result = this
+                .moving(from.clone(), move |e| {
+                    let (to, changed, failed) = e.index.rename_folder(&e.vault, &f, &n)?;
+                    Ok((to, (changed, failed)))
+                })
+                .await;
             match result {
-                Ok((to, changed, failed, doc)) => {
-                    let now = this.open_path();
-                    batch(|| {
-                        this.moved(&from, &to);
-                        if let Some((path, doc)) = doc.filter(|(path, _)| {
-                            now.is_some_and(|p| moved_path(&p, &from, &to).unwrap_or(p) == *path)
-                        }) {
-                            this.put_moved(&path, doc, &before);
-                        }
-                    });
+                Ok((_, (changed, failed))) => {
                     if failed == 0 {
                         this.say(
                             tf!(
@@ -2439,16 +3189,83 @@ impl Store {
                         );
                     }
                     this.refresh_lists().await;
-                    if let Some(p) = this.open_path() {
-                        this.refresh_inspector(p).await;
-                    }
+                    this.refresh_inspectors().await;
                 }
-                Err(e) => {
-                    this.say(tf!("Không đổi tên được: {e}", e = e), true);
-                    this.flush().await;
-                }
+                Err(e) => this.say(e, true),
             }
         });
+    }
+
+    /// Runs `f`, which moves the note or folder `from` and rewrites what links
+    /// to it (to: where it is now, and what it has to say), then shows every
+    /// open note from its file as it is then.
+    async fn moving<R: Send + 'static>(
+        &self,
+        from: String,
+        f: impl FnOnce(&mut Engine) -> Result<(String, R), String> + Send + 'static,
+    ) -> Result<(String, R), String> {
+        let engine = self.engine().ok_or("no vault")?;
+        self.flush_all().await;
+        let docs: Vec<Doc> = self.open_docs().into_iter().map(|(_, d)| d).collect();
+        if docs
+            .iter()
+            .any(|d| d.save_state.get_untracked() != SaveState::Saved)
+        {
+            return Err(tr("Note chưa lưu được: xử lý xong rồi hãy đổi tên.").to_owned());
+        }
+        // What is typed while the files move is kept for their new places: no
+        // save goes to the old ones meanwhile.
+        let open: Vec<(Doc, String, String)> = docs
+            .into_iter()
+            .filter_map(|d| {
+                d.saving.replace(true);
+                Some((d, untracked(|| d.path())?, d.current_text()))
+            })
+            .collect();
+        let paths: Vec<String> = open.iter().map(|(_, p, _)| p.clone()).collect();
+        let old = from.clone();
+        let result = with_engine(engine, move |e| {
+            let (to, r) = f(e)?;
+            let files: Vec<_> = paths
+                .into_iter()
+                .map(|p| {
+                    let p = moved_path(&p, &old, &to).unwrap_or(p);
+                    let file = e.vault.read(&p).ok();
+                    (p, file)
+                })
+                .collect();
+            Ok::<_, String>((to, r, files))
+        })
+        .await;
+        for (d, ..) in &open {
+            d.saving.replace(false);
+        }
+        match result {
+            Ok((to, r, files)) => {
+                batch(|| {
+                    if to != from {
+                        self.moved(&from, &to);
+                    }
+                    for ((doc, was, before), (path, file)) in open.into_iter().zip(files) {
+                        let Some(file) = file.filter(|_| untracked(|| doc.is(&was))) else {
+                            continue;
+                        };
+                        // Neither moved nor rewritten: its editors stay.
+                        if path != was || doc.rev.get() != Some(file.rev) {
+                            self.put_moved(doc, &path, file, &before);
+                        }
+                    }
+                });
+                // Typed meanwhile in one that stayed.
+                self.flush_all().await;
+                Ok((to, r))
+            }
+            Err(e) => {
+                // A save held back meanwhile goes now.
+                self.flush_all().await;
+                Err(tf!("Không đổi tên được: {e}", e = e))
+            }
+        }
     }
 
     /// Calls the view saved as `file` `name`; notes that embed it follow.
@@ -2463,7 +3280,7 @@ impl Store {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            this.flush().await;
+            this.flush_all().await;
             let result = with_engine(engine, move |e| -> Result<(), String> {
                 let def = views::load(&e.vault).into_iter().find(|(f, _)| *f == file);
                 let (_, def) = def.ok_or("entity not found")?;
@@ -2499,7 +3316,7 @@ impl Store {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            this.flush().await;
+            this.flush_all().await;
             let p = path.clone();
             let result = with_engine(engine, move |e| {
                 let name = spoken_path(e.vault.root(), &p);
@@ -2510,16 +3327,15 @@ impl Store {
                 Ok(name) => {
                     this.say(tf!("Đã chuyển “{path}” vào thùng rác.", path = name), false);
                     let gone = |p: &String| moved_path(p, &path, "").is_some();
-                    if this.side.with_untracked(|s| s.as_ref().is_some_and(gone)) {
-                        this.side.set(None);
-                    }
-                    let open = this.open_path();
-                    let mut close = this.tabs.get_untracked();
-                    close.retain(|p| gone(p) && Some(p) != open.as_ref());
-                    // Last: the tab shown next is one that stays.
-                    close.extend(open.filter(gone));
-                    for p in close {
-                        this.close_note(&p);
+                    for pane in this.all_panes() {
+                        let open = untracked(|| pane.open_path());
+                        let mut close = pane.tabs.get_untracked();
+                        close.retain(|p| gone(p) && Some(p) != open.as_ref());
+                        // Last: the tab shown next is one that stays.
+                        close.extend(open.filter(gone));
+                        for p in close {
+                            pane.close_note(&p);
+                        }
                     }
                     this.reindex().await;
                     if !path.ends_with(".md") {
@@ -2624,21 +3440,11 @@ impl Store {
     pub fn rename_open(&self, new_name: String) {
         let this = *self;
         self.spawn(async move {
-            let (Some(engine), Some(path)) = (this.engine(), this.open_path()) else {
+            let Some(path) = this.open_path() else {
                 return;
             };
-            this.flush().await;
-            if this.save_state.get_untracked() != SaveState::Saved {
-                this.say(tr("Note chưa lưu được: xử lý xong rồi hãy đổi tên."), true);
-                return;
-            }
-            // What is typed while the file moves is kept for its new place:
-            // no save goes to the old one meanwhile.
-            this.saving.replace(true);
-            let before = this.current_text();
             let from = path.clone();
-            let shared = engine.clone();
-            let result = with_engine(engine, move |e| -> Result<(String, usize, bool), String> {
+            let result = this.moving(path, move |e| {
                 // "Tên" keeps the folder; "Thư mục/Tên" moves the note there.
                 let to = match new_name.rsplit_once('/') {
                     Some((dir, name)) => {
@@ -2665,7 +3471,7 @@ impl Store {
                     }
                 };
                 if to == from {
-                    return Ok((to, 0, true));
+                    return Ok((to, (0, true)));
                 }
                 let plan = e
                     .index
@@ -2689,25 +3495,11 @@ impl Store {
                     });
                 }
                 let _ = e.index.sync(&e.vault, |_, _| {});
-                Ok((to, changed, titled))
+                Ok((to, (changed, titled)))
             })
             .await;
-            let moved_to = result.as_ref().ok().map(|r| r.0.clone());
-            let doc = match moved_to {
-                Some(to) => with_engine(shared, move |e| e.vault.read(&to)).await.ok(),
-                None => None,
-            };
-            this.saving.replace(false);
             match result {
-                Ok((to, changed, titled)) => {
-                    if let Some(doc) = doc.filter(|_| this.open_path().as_ref() == Some(&path)) {
-                        batch(|| {
-                            this.moved(&path, &to);
-                            this.put_moved(&to, doc, &before);
-                        });
-                    } else if to != path {
-                        this.moved(&path, &to);
-                    }
+                Ok((to, (changed, titled))) => {
                     if titled {
                         this.say(
                             tf!("Đã đổi tên, cập nhật liên kết trong {changed} note.", changed = changed),
@@ -2722,27 +3514,23 @@ impl Store {
                     this.refresh_lists().await;
                     this.refresh_inspector(to).await;
                 }
-                Err(e) => {
-                    this.say(tf!("Không đổi tên được: {e}", e = e), true);
-                    // A save held back meanwhile goes now.
-                    this.flush().await;
-                }
+                Err(e) => this.say(e, true),
             }
         });
     }
 
-    /// Shows the open note from its file at `path`, `doc`, which was moved or
+    /// Shows the open note `doc` from its file at `path`, which was moved or
     /// rewritten while the editor held `before`. What was typed since is kept
     /// under the file's frontmatter, and saved.
-    fn put_moved(&self, path: &str, doc: corvi_core::vault::Doc, before: &str) {
-        let now = self.current_text();
+    fn put_moved(&self, doc: Doc, path: &str, file: corvi_core::vault::Doc, before: &str) {
+        let now = doc.current_text();
         if now == before {
-            self.put(path, doc.text, doc.rev);
+            self.put(doc, path, file.text, file.rev);
             return;
         }
-        let text = md::split_frontmatter(&doc.text).0.to_owned() + md::split_frontmatter(&now).1;
-        self.put(path, text, doc.rev);
-        self.mark_dirty();
+        let text = md::split_frontmatter(&file.text).0.to_owned() + md::split_frontmatter(&now).1;
+        self.put(doc, path, text, file.rev);
+        self.mark_dirty(doc);
     }
 
     /// The note or folder at `from` is now at `to`: everything that names it,
@@ -2755,10 +3543,14 @@ impl Store {
             }
         };
         batch(|| {
-            self.tabs.update(|t| t.iter_mut().for_each(fix));
-            self.temp.update(|t| t.iter_mut().for_each(fix));
+            for p in self.all_panes() {
+                p.tabs.update(|t| t.iter_mut().for_each(fix));
+                p.temp.update(|t| t.iter_mut().for_each(fix));
+                for places in [p.back, p.forward] {
+                    places.with(|b| b.iter_mut().filter_map(|(_, p)| p.as_mut()).for_each(fix));
+                }
+            }
             self.recent.update(|t| t.iter_mut().for_each(fix));
-            self.side.update(|s| s.iter_mut().for_each(fix));
             self.collapsed.update(|c| {
                 *c = std::mem::take(c)
                     .into_iter()
@@ -2772,9 +3564,6 @@ impl Store {
         {
             self.pinned.update(|t| t.iter_mut().for_each(fix));
             self.save_pinned();
-        }
-        for places in [self.back, self.forward] {
-            places.with(|b| b.iter_mut().filter_map(|(_, p)| p.as_mut()).for_each(fix));
         }
         self.closed.with(|c| c.iter_mut().for_each(fix));
         self.spots.with(|s| {
@@ -3034,8 +3823,8 @@ impl Store {
         let Some(engine) = self.engine() else {
             return false;
         };
-        if self.open_path().as_deref() == Some(path.as_str()) {
-            let current = self.current_text();
+        if let Some(pane) = self.showing(&path) {
+            let current = pane.current_text();
             let new = match &edit {
                 FileEdit::Toggle(line) => md::toggle_task(&current, *line)
                     .ok_or_else(|| tr("không có checkbox ở dòng đó").to_owned()),
@@ -3044,7 +3833,7 @@ impl Store {
             };
             return match new {
                 Ok(new) => {
-                    self.replace_open_text(new).await;
+                    pane.replace_open_text(new).await;
                     true
                 }
                 Err(e) => {
@@ -3084,19 +3873,39 @@ impl Store {
         }
     }
 
-    /// Replaces the open note's text through the editor: it reports the
-    /// change, which saves, and undo stays intact.
+    /// Replaces the open note's text, in its editors too: undo takes it back
+    /// there.
     pub async fn replace_open_text(&self, new: String) {
-        // The reader (reading mode, a locked page) has no editor to go through.
-        let reader = self.reading.get_untracked() || untracked(|| self.locked());
-        if let Some(s) = self.rich.get() {
-            self.edited(&new);
-            crate::rich::set_body(&s, md::split_frontmatter(&new).1);
-        } else if let Some(api) = self.editor.api::<nsh_base::EditorApi>().filter(|_| !reader) {
-            api.set_value(new);
-        } else {
-            self.edited(&new);
-            self.flush().await;
+        let doc = self.doc.get_untracked();
+        if self.read_only.get_untracked() {
+            return;
+        }
+        let old = doc.current_text();
+        let body = md::split_frontmatter(&old).1 != md::split_frontmatter(&new).1;
+        doc.mirror.replace(None);
+        doc.text.replace(new);
+        // 0: no editor's own.
+        if !doc.show_text(0, false, crate::rich::set_body) {
+            self.mirror_soon(doc, 0, false);
+        }
+        // The file gets a new body as the editor writes it, like what is typed;
+        // one that is the same stays as it was written.
+        if body {
+            doc.stale.replace(doc.views.with(|v| {
+                v.iter().find_map(|(_, v)| match v {
+                    View::Rich(s) => Some(s.clone()),
+                    View::Source(..) => None,
+                })
+            }));
+        }
+        doc.retitle(|| {
+            doc.text
+                .with(|t| md::line_title(md::split_frontmatter(t).1))
+        });
+        self.mark_dirty(doc);
+        // No editor (reading mode, a locked page): nothing more is typed.
+        if doc.views.with(|v| v.is_empty()) {
+            self.flush_doc(doc).await;
         }
     }
 
@@ -3161,7 +3970,7 @@ impl Store {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            this.flush().await;
+            this.flush_all().await;
             match with_engine(engine, move |e| e.vault.backup(&dest)).await {
                 Ok(r) if r.mismatched.is_empty() => this.say(
                     tf!(
@@ -3190,7 +3999,7 @@ impl Store {
         let this = *self;
         self.spawn(async move {
             let Some(engine) = this.engine() else { return };
-            this.flush().await;
+            this.flush_all().await;
             match with_engine(engine, move |e| corvi_core::vault::compare(e.vault.root(), &copy)).await {
                 Ok(r) if r.matches() => this.say(tf!("Khớp hoàn toàn: {a} tệp ({b} note, {c} tệp khác).", a = r.same, b = r.notes, c = r.assets), false),
                 Ok(r) => {
@@ -3210,18 +4019,11 @@ impl Store {
         self.spawn(async move {
             this.drafts.update(|d| d.retain(|(p, _)| *p != path));
             this.load(path.clone(), false, true).await;
-            this.text.replace(text.clone());
-            this.rich_stale.replace(false);
-            let generation = this.generation.with(|g| {
-                *g += 1;
-                *g
-            });
-            this.loaded.set(Some(Loaded {
-                path,
-                text: text.clone(),
-                generation,
-            }));
-            this.edited(&text);
+            let doc = this.doc.get_untracked();
+            if untracked(|| doc.is(&path)) {
+                this.fill(doc, &path, text);
+                this.mark_dirty(doc);
+            }
         });
     }
 
@@ -3292,6 +4094,28 @@ fn cache_dir_for_index() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the versions with one window kept opens as it was.
+    #[test]
+    fn a_session_from_before_there_were_windows_comes_back() {
+        let old = r#"{"tabs":["a.md","b.md"],"temp":"b.md","open":"a.md","view":null,
+            "side":"c.md","side_below":true,"source":true,"reading":false,
+            "sidebar":false,"inspector":true,"collapsed":["x"],"spots":{}}"#;
+        let windows = serde_json::from_str::<Session>(old).unwrap().windows();
+        let w = &windows[0];
+        assert_eq!((windows.len(), w.sidebar, w.inspector), (1, false, true));
+        assert_eq!(w.layout.ids(), [0, 1]);
+        assert_eq!(w.panes[&0].tabs, ["a.md", "b.md"]);
+        assert!(w.panes[&0].source);
+        assert_eq!(w.panes[&1].open.as_deref(), Some("c.md"));
+        // And what is kept now reads back the same.
+        let now = Session {
+            windows,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&now).unwrap();
+        assert_eq!(serde_json::from_str::<Session>(&text).unwrap(), now);
+    }
 
     #[test]
     fn counts_the_body_only() {

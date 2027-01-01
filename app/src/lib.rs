@@ -8,9 +8,11 @@ mod code_block;
 mod commands;
 mod editor_pane;
 mod format_bar;
+mod layout;
 mod media;
 mod overlays;
 mod pages;
+mod panes;
 mod rich;
 #[doc(hidden)]
 pub mod sample;
@@ -69,6 +71,7 @@ pub fn App() -> impl IntoElement {
     if let Some(root) = Store::last_vault() {
         store.open_vault(root);
     }
+    store.watch_session();
     store.watch_reminders();
     store.watch_links();
     store.updates.watch(store);
@@ -119,10 +122,16 @@ fn in_language<E: IntoElement + 'static>(
 
 /// A window's page: the vault's shell, or the welcome page without one.
 fn content(store: Store) -> impl IntoElement {
-    nsh_core::element::desktop::current_window().on_focus_change(move |focused| {
+    let here = nsh_core::element::desktop::current_window();
+    here.on_focus_change(move |focused| {
         if focused {
+            store.window_focused();
             store.updates.on_focus(store);
         }
+    });
+    store.window_ref.replace(Some(here));
+    cleanup(move || {
+        store.window_ref.replace(None);
     });
     in_language(store, move || page(store))
 }
@@ -153,6 +162,8 @@ pub(crate) fn open_vault_window(from: Store, root: std::path::PathBuf) {
         "vault-{:016x}",
         corvi_core::text::fnv64(root.to_string_lossy().as_bytes())
     );
+    store.window.replace(id.clone());
+    store.watch_session();
     open_window(
         app_window()
             .id(id)
@@ -166,23 +177,58 @@ pub(crate) fn open_vault_window(from: Store, root: std::path::PathBuf) {
     );
 }
 
-/// Shows the note `path` in a window of its own, beside the main one: the
-/// same pane as the second pane (desktops).
-pub(crate) fn open_note_window(store: Store, path: String) {
-    use nsh_core::element::desktop::open_window;
-    let title = untracked(|| store.title_of(&path)).unwrap_or_else(|| path.clone());
-    let id = format!("note-{:016x}", corvi_core::text::fnv64(path.as_bytes()));
-    if !is_desktop() {
-        store.side.set(Some(path));
-        return;
+/// Where a window of `size` goes that is let go at `at`: its first tab under
+/// the pointer, all of it on that screen, clear of its menu bar and dock.
+pub(crate) fn window_origin(at: Point<Points>, size: Size<Points>) -> Point<Points> {
+    let to = Point::new(at.x - px(140.0), at.y - px(ui::TOP_BAR / 2.0));
+    let all = nsh_core::element::desktop::displays();
+    let here = all.iter().find(|d| {
+        let b = d.bounds;
+        (b.origin.x.0..b.origin.x.0 + b.size.width.0).contains(&at.x.0)
+            && (b.origin.y.0..b.origin.y.0 + b.size.height.0).contains(&at.y.0)
+    });
+    let Some(room) = here.or(all.first()).map(|d| d.visible_bounds) else {
+        return to;
+    };
+    let keep = |to: Points, from: Points, all: Points, size: Points| {
+        px(to.0.min(from.0 + all.0 - size.0).max(from.0))
+    };
+    Point::new(
+        keep(to.x, room.origin.x, room.size.width, size.width),
+        keep(to.y, room.origin.y, room.size.height, size.height),
+    )
+}
+
+/// Shows the window `pane` is in: the vault's shell again, its sidebar away.
+/// At `at` on the screen, where it was the last time, or where the system puts
+/// it (desktops).
+pub(crate) fn open_pane_window(pane: Store, at: Option<Point<Points>>) {
+    use nsh_core::{desktop::WindowPosition, element::desktop::open_window};
+    let size = Size::new(px(panes::WINDOW.0), px(panes::WINDOW.1));
+    let mut window = app_window()
+        .id(pane.window.get())
+        .title(move || {
+            let pane = pane.at();
+            pane.open_path()
+                .and_then(|p| pane.title_of(&p))
+                .unwrap_or_else(|| "Corvi".into())
+        })
+        .attributes(own_title_bar())
+        .default_size(size)
+        .restore_bounds(true);
+    if let Some(at) = at {
+        window = window.default_position(WindowPosition::At(window_origin(at, size)));
     }
-    open_window(app_window().id(id).title(title).content(move || {
-        provide_context(store);
-        let which = signal(Some(path.clone()));
-        view()
-            .flex_1()
-            .bg(move || theme().background)
-            .text_color(move || theme().foreground)
-            .child(in_language(store, move || editor_pane::note_view(which)))
-    }));
+    open_window(
+        window
+            .on_open_change(move |e| {
+                if !e.open {
+                    pane.window_closed();
+                }
+            })
+            .content(move || {
+                provide_context(pane);
+                content(pane)
+            }),
+    );
 }

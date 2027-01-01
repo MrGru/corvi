@@ -32,6 +32,8 @@ pub fn overlays() -> impl IntoElement {
     when(
         move || store.overlay.get() != Overlay::None,
         move || {
+            // It is about the pane in use when it opens.
+            provide_context(untracked(|| store.at()));
             let close = move || store.overlay.set(Overlay::None);
             let wide = move || is_desktop() && window().width.0 >= 640.0;
             modal(close)
@@ -176,6 +178,17 @@ fn switcher() -> impl IntoElement {
 
 /// A list overlay with the keys that work in it, under the list.
 fn with_hints(list: impl IntoElement) -> View {
+    let store = store();
+    // Escape closes at once, whatever is typed.
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| store.overlay.set(Overlay::None),
+    );
     let hint = |keys: &'static str, what: &'static str| {
         view()
             .flex_row()
@@ -202,7 +215,9 @@ fn with_hints(list: impl IntoElement) -> View {
 /// Every command, with its shortcut.
 fn palette() -> impl IntoElement {
     let store = store();
-    let has_note = store.loaded.with_untracked(Option::is_some);
+    let has_note = untracked(|| store.doc())
+        .loaded
+        .with_untracked(Option::is_some);
     let items: Vec<CommandItem> = commands::ALL
         .iter()
         .map(|c| {
@@ -281,16 +296,6 @@ fn search() -> impl IntoElement {
             }
         });
     });
-    // Escape closes at once, whatever is typed.
-    on_key_with(
-        "escape",
-        KeyOptions {
-            when: nsh_core::keymap::When::Always,
-            over_focused: nsh_core::keymap::OverFocused::Always,
-            ..Default::default()
-        },
-        move |_| store.overlay.set(Overlay::None),
-    );
     let blank = move || query.with(|q| q.trim().is_empty());
     let items = move || -> Vec<CommandItem> {
         if blank() {
@@ -612,11 +617,12 @@ fn trash() -> impl IntoElement {
         let e = store.trash_list().await;
         entries.set(e);
     });
+    // As tall as its rows: the dialog has no height of its own to share.
     view()
-        .flex_1()
+        .flex_auto()
         .child(header(tr("Thùng rác")))
         .child(when(move || entries.with(Vec::is_empty), || ui::empty(tr("Thùng rác trống."))))
-        .child(scroll().flex_1().child(view().p_2().child(each(
+        .child(scroll().flex_auto().child(view().p_2().child(each(
             move || entries.get(),
             |(e, _)| e.id.clone(),
             move |e, _| {
@@ -856,7 +862,7 @@ fn link_preview(paths: Signal<Option<Vec<String>>>) -> impl IntoElement {
 /// its place; links to that heading follow it.
 fn extract() -> impl IntoElement {
     let store = store();
-    let outline = store.inspector.get_untracked().outline;
+    let outline = untracked(|| store.doc()).inspector.get_untracked().outline;
     let first = store
         .extract_line
         .get_untracked()

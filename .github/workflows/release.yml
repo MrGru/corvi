@@ -28,7 +28,7 @@ jobs:
 
       - uses: native-shell/setup-nsh@v1
         with:
-          version: v0.9.0 # keep equal to the nsh-* crates in app/Cargo.toml
+          version: v0.12.0 # keep equal to the nsh-* crates in app/Cargo.toml
 
       - name: Install Linux build packages
         if: matrix.target == 'linux'
@@ -146,7 +146,7 @@ jobs:
 
       - uses: native-shell/setup-nsh@v1
         with:
-          version: v0.9.0
+          version: v0.12.0
 
       - uses: actions/download-artifact@v8
         with:

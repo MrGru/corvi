@@ -281,6 +281,14 @@ fn a_note_made_in_a_folder_lives_there() -> Result<(), String> {
 
 /// Quit and open again: the tabs, their order, the open note, its words
 /// typed just before, and the page's state are back.
+/// The session the app keeps for its vault.
+fn saved(s: &MemoryStorage) -> Option<serde_json::Value> {
+    s.entries()
+        .into_iter()
+        .find(|(k, _)| k.starts_with("corvi.session."))
+        .map(|(_, v)| serde_json::from_str(&v).unwrap())
+}
+
 #[test]
 fn a_session_comes_back() -> Result<(), String> {
     let vault = temp_vault(true);
@@ -299,17 +307,17 @@ fn a_session_comes_back() -> Result<(), String> {
     file_has(&mut app, untitled(&vault).unwrap(), "Chưa có thư mục")?;
     app.press("role:toolbar[Các note đang mở] >> label:Kế hoạch Corvi")?;
     app.wait_for_within("text:Projects / Kế hoạch Corvi", LONG)?;
-    let saved = |s: &MemoryStorage| {
-        s.entries()
-            .into_iter()
-            .find(|(k, _)| k.starts_with("corvi.session."))
-            .map(|(_, v)| serde_json::from_str::<serde_json::Value>(&v).unwrap())
+    // The one pane of the one window.
+    let one_pane = |v: &serde_json::Value| {
+        let panes = v["windows"][0]["panes"].as_object().unwrap();
+        assert_eq!(panes.len(), 1);
+        panes.values().next().unwrap().clone()
     };
     let st = storage.clone();
     app.wait_on_disk("session kept", LONG, move || {
-        saved(&st).is_some_and(|v| v["open"] == "Projects/Kế hoạch Corvi.md")
+        saved(&st).is_some_and(|v| one_pane(&v)["open"] == "Projects/Kế hoạch Corvi.md")
     })?;
-    let before = saved(&storage).unwrap()["tabs"].clone();
+    let before = one_pane(&saved(&storage).unwrap())["tabs"].clone();
     assert_eq!(before.as_array().unwrap().len(), 4, "{before}");
     drop(app);
 
@@ -318,7 +326,7 @@ fn a_session_comes_back() -> Result<(), String> {
     app.wait_until("every tab is back", LONG, |s| {
         s.count("label:Đóng tab").unwrap_or(0) == 4
     })?;
-    assert_eq!(saved(&storage).unwrap()["tabs"], before);
+    assert_eq!(one_pane(&saved(&storage).unwrap())["tabs"], before);
     app.wait_for_within("text:Chưa có thư mục", LONG)?;
     // Closing a tab leaves its note.
     app.press_key("Meta+W")?;
@@ -354,7 +362,7 @@ fn closing_the_last_window_quits_and_saves() -> Result<(), String> {
 
         let (vault, other) = (temp_vault(true), temp_vault(true));
         let mut app = start_on(os, &vault)?;
-        app.on_pick_paths(vec![other.clone()])?;
+        app.on_open_dialog(vec![other.clone()])?;
         let mod_key = if os == Os::MacOs { "Meta" } else { "Control" };
         app.press_key(&format!("{mod_key}+P"))?;
         app.type_text("text:Gõ tên lệnh…", "cua so moi")?;
@@ -985,9 +993,17 @@ fn open_note(app: &mut Headless, title: &str) -> Result<(), String> {
 /// Double-presses a note's row: its tab stays.
 fn keep_note(app: &mut Headless, title: &str) -> Result<(), String> {
     let row = format!("text:{title} >> nth=0");
+    let kept = format!("role:toolbar[Các note đang mở] >> label:{title}");
     app.wait_for_within(&row, LONG)?;
-    app.press(&row)?;
-    app.press(&row)
+    // Two presses too far apart on a busy machine are not a double one.
+    for _ in 0..5 {
+        app.press(&row)?;
+        app.press(&row)?;
+        if app.wait_for_within(&kept, Duration::from_secs(1)).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(format!("{title} keeps no tab"))
 }
 
 fn file_has(app: &mut Headless, path: PathBuf, want: &str) -> Result<(), String> {
@@ -1579,21 +1595,228 @@ fn resting_on_a_note_previews_it() -> Result<(), String> {
     Ok(())
 }
 
+/// The tab of `title` in the pane or window that is the `nth`.
+fn tab_of(title: &str, nth: usize) -> String {
+    format!("role:toolbar[Các note đang mở] >> label:{title} >> nth={nth}")
+}
+
+/// Drags the tab `tab` by `x`, `y`.
+fn drag(app: &mut Headless, tab: &str, x: f32, y: f32) -> Result<(), String> {
+    app.drag(
+        tab,
+        nsh_engine::Point::new(Points(x), Points(y)),
+        Default::default(),
+    )
+}
+
+fn panes(app: &mut Headless, n: usize) -> Result<(), String> {
+    app.wait_until(&format!("{n} panes"), LONG, |s| s.count("id:pane") == Ok(n))
+}
+
+/// A note shown twice is one note: what is typed in a pane shows in the
+/// other, and the file gets it once.
 #[test]
-fn a_second_pane_keeps_its_note_and_swaps() -> Result<(), String> {
-    let vault = note_vault("Bên", "# Bên\n\nnội dung pane bên\n");
+fn a_note_in_two_panes_stays_the_same() -> Result<(), String> {
+    let vault = note_vault("Đôi", "# Đôi\n\nđoạn đầu\n");
     let mut app = start(Some(&vault), true);
-    open_note(&mut app, "Bên")?;
-    palette(&mut app, "chia doi", "Chia đôi: giữ note này ở pane bên")?;
-    app.wait_for_within("label:Đóng pane bên", LONG)?;
-    // The main pane moves on; the side keeps "Bên", editable on one document.
-    open_note(&mut app, "Kế hoạch Corvi")?;
-    app.wait_for_within("id:side-pane >> text:nội dung pane bên", LONG)?;
-    app.press("label:Đổi chỗ với pane chính")?;
-    app.wait_for_within("id:side-pane >> text:Kế hoạch Corvi", LONG)?;
-    app.press("label:Đóng pane bên")?;
-    app.wait_for_gone("id:side-pane", LONG)?;
+    open_note(&mut app, "Đôi")?;
+    app.wait_for_within("text:đoạn đầu", LONG)?;
+    app.press_key("Meta+\\")?;
+    panes(&mut app, 2)?;
+    app.wait_until("shown twice", LONG, |s| s.count("text:đoạn đầu") == Ok(2))?;
+    app.type_text("id:note-editor >> nth=1", "từ phải ")?;
+    app.wait_until("typed in the other too", LONG, |s| {
+        s.count("text:/từ phải/").unwrap_or(0) >= 2
+    })?;
+    file_has(&mut app, vault.join("Đôi.md"), "từ phải")?;
+    app.type_text("id:note-editor >> nth=0", "từ trái ")?;
+    app.wait_until("and back", LONG, |s| {
+        s.count("text:/từ trái/").unwrap_or(0) >= 2
+    })?;
+    file_has(&mut app, vault.join("Đôi.md"), "từ trái")?;
+    let text = fs::read_to_string(vault.join("Đôi.md")).unwrap();
+    assert_eq!(text.matches("từ phải").count(), 1, "{text}");
+    // The Markdown source in one of them follows too.
+    palette(
+        &mut app,
+        "markdown nguon",
+        "Soạn trực quan / Markdown nguồn",
+    )?;
+    app.type_text("id:note-editor >> nth=0", "từ nguồn ")?;
+    file_has(&mut app, vault.join("Đôi.md"), "từ nguồn")?;
     Ok(())
+}
+
+/// The pane last used is the one in use after a restart, whichever note shows
+/// last; a tab on its way goes back on Escape.
+#[test]
+fn a_pane_in_use_stays_so_and_escape_puts_a_tab_back() -> Result<(), String> {
+    let vault = note_vault("Bên", "nội dung pane bên\n");
+    let (mut app, storage) = start_with(Some(&vault), true);
+    app.wait_for_within("id:note-editor", LONG)?;
+    keep_note(&mut app, "Bên")?;
+    app.press_key("Meta+\\")?;
+    panes(&mut app, 2)?;
+    app.wait_until("shown twice", LONG, |s| s.count("id:note-editor") == Ok(2))?;
+    // Back to the first one.
+    app.press_key("Meta+Alt+\\")?;
+    let first = |v: &serde_json::Value| {
+        let w = &v["windows"][0];
+        w["active"] == w["layout"]["Split"]["a"]["Pane"]
+    };
+    let st = storage.clone();
+    app.wait_on_disk("the first is in use", LONG, move || {
+        saved(&st).is_some_and(|v| first(&v))
+    })?;
+    drop(app);
+    let mut app = relaunch(storage.clone(), true);
+    app.wait_until("both are back", LONG, |s| {
+        s.count("id:note-editor") == Ok(2)
+    })?;
+    app.idle(Duration::from_millis(500))?;
+    assert!(first(&saved(&storage).unwrap()), "{:?}", saved(&storage));
+
+    app.drag_and_hold(
+        &tab_of("Bên", 1),
+        nsh_engine::Point::new(Points(0.0), Points(700.0)),
+        Default::default(),
+    )?;
+    app.wait_for_within("id:drop-part", LONG)?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("id:drop-part", LONG)?;
+    app.drop_held()?;
+    app.idle(Duration::from_millis(200))?;
+    panes(&mut app, 2)
+}
+
+/// Where a tab is let go says what happens: the edge of a pane splits it,
+/// its middle or its row of tabs takes the tab. What is left empty goes, and
+/// the panes come back with the app.
+#[test]
+fn a_dragged_tab_splits_moves_and_comes_back() -> Result<(), String> {
+    let vault = note_vault("Bên", "# Bên\n\nnội dung pane bên\n");
+    let (mut app, storage) = start_with(Some(&vault), true);
+    app.wait_for_within("id:note-editor", LONG)?;
+    keep_note(&mut app, "Chào mừng đến Corvi")?;
+    keep_note(&mut app, "Kế hoạch Corvi")?;
+    keep_note(&mut app, "Bên")?;
+    app.wait_for_within(&tab_of("Bên", 0), LONG)?;
+    panes(&mut app, 1)?;
+
+    // To the right edge: beside.
+    let (x, ..) = frame(&app, &tab_of("Bên", 0));
+    drag(&mut app, &tab_of("Bên", 0), 1180.0 - x, 400.0)?;
+    panes(&mut app, 2)?;
+    let (left, right) = (
+        frame(&app, "id:pane >> nth=0"),
+        frame(&app, "id:pane >> nth=1"),
+    );
+    assert_eq!((left.0, left.1, left.3), (240.0, 0.0, 800.0));
+    assert_eq!((right.0, right.1, right.2), (760.0, 0.0, 520.0));
+    app.wait_for_within("text:nội dung pane bên", LONG)?;
+
+    // To the bottom of the left pane: below.
+    let (x, ..) = frame(&app, &tab_of("Kế hoạch Corvi", 0));
+    drag(&mut app, &tab_of("Kế hoạch Corvi", 0), 500.0 - x, 720.0)?;
+    panes(&mut app, 3)?;
+    app.wait_until("half as high", LONG, |s| {
+        (0..3).any(|i| {
+            let at = s.layout(&format!("id:pane >> nth={i}")).ok().flatten();
+            at.is_some_and(|l| l.bounds.origin.y.0 == 400.0 && l.bounds.origin.x.0 == 240.0)
+        })
+    })?;
+
+    // Kept, and back with the next run.
+    let st = storage.clone();
+    app.wait_on_disk("the panes are kept", LONG, move || {
+        saved(&st).is_some_and(|v| {
+            v["windows"][0]["panes"].as_object().is_some_and(|p| {
+                p.len() == 3 && p.values().all(|p| p["tabs"].as_array().unwrap().len() == 1)
+            })
+        })
+    })?;
+    drop(app);
+    let mut app = relaunch(storage, true);
+    panes(&mut app, 3)?;
+    app.wait_for_within("text:nội dung pane bên", LONG)?;
+    app.wait_until("every note", LONG, |s| s.count("id:note-editor") == Ok(3))?;
+
+    // Into the other pane's row of tabs: its pane was left empty, and goes.
+    let from = frame(&app, &tab_of("Bên", 0));
+    drag(&mut app, &tab_of("Bên", 0), 440.0 - from.0, 0.0)?;
+    panes(&mut app, 2)?;
+    app.wait_until("moved", LONG, |s| {
+        let at = s.layout(&tab_of("Bên", 0)).ok().flatten();
+        at.is_some_and(|l| l.bounds.origin.x.0 < 760.0)
+    })?;
+    app.press_key("Meta+W")?;
+    app.press_key("Meta+W")?;
+    panes(&mut app, 1)?;
+    assert!(vault.join("Bên.md").exists());
+    Ok(())
+}
+
+/// A tab let go outside the window gets one of its own, kept between runs;
+/// its tab goes back where it is dropped.
+#[test]
+fn a_tab_dragged_out_has_a_window_of_its_own() -> Result<(), String> {
+    let vault = note_vault("Riêng", "một mình\n");
+    let (mut app, storage) = start_with(Some(&vault), true);
+    app.wait_for_within("id:note-editor", LONG)?;
+    keep_note(&mut app, "Chào mừng đến Corvi")?;
+    keep_note(&mut app, "Riêng")?;
+    app.wait_for_within("text:một mình", LONG)?;
+    drag(&mut app, &tab_of("Riêng", 0), 1400.0, 200.0)?;
+    app.wait_until("two windows", LONG, |s| s.count("id:note-editor") == Ok(2))?;
+    let id = app.window_ids()?.into_iter().find(|w| w != "main").unwrap();
+    app.wait_until("its tab left the first one", LONG, |s| {
+        s.count("label:Đóng tab") == Ok(2)
+    })?;
+    // One note, whichever window it is typed in.
+    app.type_text("id:note-editor >> nth=1", "gõ ở cửa sổ riêng ")?;
+    file_has(&mut app, vault.join("Riêng.md"), "gõ ở cửa sổ riêng")?;
+
+    // Dragged back over the first window, it is a tab there again; and out.
+    let at = |app: &mut Headless, id: &str| -> Result<(f32, f32), String> {
+        let b = app.window_state(id)?.ok_or("closed")?.content_bounds;
+        Ok((b.origin.x.0, b.origin.y.0))
+    };
+    let (x, y) = at(&mut app, &id)?;
+    drag(&mut app, &tab_of("Riêng", 0), 700.0 - x, 400.0 - y)?;
+    app.wait_until("one window", LONG, |s| s.count("id:note-editor") == Ok(1))?;
+    assert_eq!(app.window_ids()?, ["main"]);
+    app.wait_for_within("text:/gõ ở cửa sổ riêng/", LONG)?;
+    drag(&mut app, &tab_of("Riêng", 0), 1400.0, 200.0)?;
+    app.wait_until("out again", LONG, |s| s.count("id:note-editor") == Ok(2))?;
+    let id = app.window_ids()?.into_iter().find(|w| w != "main").unwrap();
+
+    let st = storage.clone();
+    app.wait_on_disk("the window is kept", LONG, move || {
+        saved(&st).is_some_and(|v| v["windows"].as_array().unwrap().len() == 2)
+    })?;
+    drop(app);
+    let mut app = relaunch(storage.clone(), true);
+    app.wait_until("both are back", LONG, |s| {
+        s.count("id:note-editor") == Ok(2)
+    })?;
+    assert!(app.window_ids()?.contains(&id));
+
+    // Its last tab gone back, the window goes.
+    app.type_text("id:note-editor >> nth=1", "rồi về ")?;
+    palette(&mut app, "pane ke tiep", "Chuyển tab sang pane kế tiếp")?;
+    app.wait_until("one window", LONG, |s| s.count("id:note-editor") == Ok(1))?;
+    assert_eq!(app.window_ids()?, ["main"]);
+    app.wait_for_within("text:/rồi về/", LONG)?;
+    file_has(&mut app, vault.join("Riêng.md"), "rồi về")?;
+
+    // Closed by its button, it does not come back.
+    palette(&mut app, "cua so moi", "Chuyển tab sang cửa sổ mới")?;
+    app.wait_until("out again", LONG, |s| s.count("id:note-editor") == Ok(2))?;
+    let id = app.window_ids()?.into_iter().find(|w| w != "main").unwrap();
+    app.press_window_close(&id)?;
+    app.wait_on_disk("forgotten", LONG, move || {
+        saved(&storage).is_some_and(|v| v["windows"].as_array().unwrap().len() == 1)
+    })
 }
 
 #[test]
@@ -1602,7 +1825,7 @@ fn a_shortcut_that_is_taken_is_refused() -> Result<(), String> {
     let mut app = start(Some(&vault), true);
     app.wait_for_within("text:Chào mừng đến Corvi", LONG)?;
     palette(&mut app, "phim tat", "Phím tắt…")?;
-    app.press("text:Đóng pane bên")?;
+    app.press("text:Đóng pane này")?;
     app.clear("id:key-field")?;
     app.type_text("id:key-field", "mod+o")?;
     app.press("text:Đặt")?;
@@ -1893,9 +2116,10 @@ fn panes_keep_clear_of_the_window_buttons() -> Result<(), String> {
             })
         })
     };
-    palette(&mut app, "chia doi", "Chia đôi: giữ note này ở pane bên")?;
-    clear(&mut app, "label:Đóng pane bên")?;
-    app.press("label:Đóng pane bên")?;
+    palette(&mut app, "chia doi", "Chia đôi sang phải")?;
+    clear(&mut app, "label:Note mới (tab) >> nth=1")?;
+    palette(&mut app, "dong pane", "Đóng pane này")?;
+    app.wait_until("one pane", LONG, |s| s.count("id:pane") == Ok(1))?;
     details(&mut app)?;
     clear(&mut app, "label:Ẩn bảng chi tiết")?;
     // The tabs reach that corner too, once they fill the bar.

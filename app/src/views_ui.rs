@@ -239,7 +239,7 @@ pub fn view_page(file: String) -> impl IntoElement {
     let records = signal(Vec::<Record>::new());
     effect(move || {
         // Again after a save, so a change made in the editor shows here.
-        store.save_state.with(|_| ());
+        store.doc().save_state.with(|_| ());
         let Some(Ok(d)) = def.get() else { return };
         spawn(async move {
             let r = store.records(d).await;

@@ -11,7 +11,7 @@ use corvi_core::{
     md,
     views::ViewDef,
 };
-use nsh_core::{file_dialog::SaveDialog, notifications::Notification, prelude::*};
+use nsh_core::{notifications::Notification, prelude::*};
 
 use crate::store::{Overlay, Store, with_engine};
 
@@ -200,7 +200,7 @@ impl Store {
     /// Whether the open note is locked (`locked: true`): it shows for
     /// reading only, wherever the vault is opened.
     pub fn locked(&self) -> bool {
-        self.inspector.with(|i| {
+        self.doc().inspector.with(|i| {
             i.props
                 .iter()
                 .any(|(k, v)| k == "locked" && *v == md::Value::Bool(true))
@@ -210,7 +210,7 @@ impl Store {
     /// Locks or unlocks the open note.
     pub fn toggle_lock(&self) {
         let this = *self;
-        let lock = !self.inspector.with_untracked(|i| {
+        let lock = !self.doc().inspector.with_untracked(|i| {
             i.props
                 .iter()
                 .any(|(k, v)| k == "locked" && *v == md::Value::Bool(true))
@@ -698,14 +698,13 @@ impl Store {
 
     /// Asks where to save, then writes `bytes` there.
     async fn save_as(&self, name: String, ext: &'static str, bytes: Vec<u8>) {
-        let dialog =
-            SaveDialog::new()
-                .file_name(name)
-                .filter(nsh_core::file_dialog::FileFilter::new(
-                    ext.to_uppercase(),
-                    [ext],
-                ));
-        match pick_save_path(dialog).await {
+        let dialog = file_dialog()
+            .file_name(name)
+            .filter(nsh_core::file_dialog::FileFilter::new(
+                ext.to_uppercase(),
+                [ext],
+            ));
+        match dialog.save_file().await {
             Ok(Some(path)) => match std::fs::write(&path, bytes) {
                 Ok(()) => self.say(tf!("Đã xuất {a}", a = path.display()), false),
                 Err(e) => self.say(

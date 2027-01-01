@@ -8,12 +8,12 @@ use std::collections::BTreeMap;
 use nsh_base::{
     TextViewLinkPressEvent, editor,
     editor::{
-        EditorCommand, EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest,
-        EditorSearch, EditorSearchResult, EditorTextPressEvent,
+        EditorChange, EditorCommand, EditorCompletionItem, EditorCompletionKind,
+        EditorCompletionRequest, EditorSearch, EditorSearchResult, EditorTextPressEvent,
     },
     rich_editor::view::{
-        RichEditorChange, RichEditorClasses, RichEditorEvent, RichEditorPastedFiles,
-        RichEditorSelection, RichEditorTableMenu, rich_editor,
+        RichEditorClasses, RichEditorEvent, RichEditorPastedFiles, RichEditorSelection,
+        RichEditorTableMenu, rich_editor,
     },
     text_view,
     text_view::MarkdownPlugins,
@@ -29,7 +29,7 @@ use corvi_core::{index::Resolved, md};
 
 use crate::{
     commands, format_bar, rich, spoiler,
-    store::{FileEdit, Main, Overlay, SaveState, Settings, Spot, Store, stem_of, store},
+    store::{DropAt, FileEdit, Main, Overlay, SaveState, Settings, Spot, Store, stem_of, store},
     table_ui,
     tables::{self, Line},
     ui::{self, Size, Variant},
@@ -53,7 +53,11 @@ pub fn pane() -> impl IntoElement {
             // typing never comes back through here.
             // The text as last typed, not as loaded: coming back from reading
             // mode must not lose what was typed before it.
-            let Some(path) = store.loaded.with(|l| l.as_ref().map(|l| l.path.clone())) else {
+            let Some(path) = store
+                .doc()
+                .loaded
+                .with(|l| l.as_ref().map(|l| l.path.clone()))
+            else {
                 return view()
                     .flex_1()
                     .items_center()
@@ -70,12 +74,11 @@ pub fn pane() -> impl IntoElement {
                     .into_element();
             };
             if store.reading.get() || locked.get() {
-                store.set_rich(None);
+                store.rich.replace(None);
                 return reader().into_element();
             }
             // Find and replace work on the source.
             if store.source.get() || store.finding.get() {
-                store.set_rich(None);
                 return note_editor(path, store.current_text()).into_element();
             }
             rich_note(path, store.current_text()).into_element()
@@ -85,6 +88,9 @@ pub fn pane() -> impl IntoElement {
 
 fn note_editor(path: String, initial: String) -> impl IntoElement {
     let store = store();
+    let doc = untracked(|| store.doc());
+    let view_key = store.view_source(doc);
+    cleanup(move || doc.unview(view_key));
     let follow_at = move |line: u32, column: u32| {
         let Some(l) = store.line(line as usize) else {
             return false;
@@ -193,11 +199,12 @@ fn note_editor(path: String, initial: String) -> impl IntoElement {
             }
         })
         // While finding, the find field has the keyboard.
-        .auto_focus(is_desktop() && !store.finding.get_untracked())
+        .auto_focus(is_desktop() && store.is_active() && !store.finding.get_untracked())
         .completion(true)
         .completion_trigger_characters(vec!["[".into()])
-        .on_change(move |value: &SharedString| {
-            store.edited(value);
+        .on_change(move |e: &EditorChange| {
+            let value = &e.value;
+            store.edited(doc, view_key, value);
             // Heading lines move with the text; the folds' ranges follow,
             // 400 ms after the last key and only when the heading lines
             // changed: handing the editor new ranges costs a relayout.
@@ -366,7 +373,7 @@ fn marks(
     *near = (range.start + range.end) / 2;
     let mark = |l: &rich::Line| {
         let r = if l.text {
-            session.coords_at_pos(l.at)
+            session.coords_at_pos(l.at, 1)
         } else {
             session.node_rect(l.at)
         }?;
@@ -523,7 +530,9 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
     if !folded.is_empty() {
         rich::set_folds(&session, &folded);
     }
-    store.set_rich(Some(session.clone()));
+    let doc = untracked(|| store.doc());
+    let key = store.view_rich(doc, &session);
+    cleanup(move || doc.unview(key));
     // The editor keeps an input method's composition out of the document
     // until it commits, and Android keyboards may hold the last word (and
     // what follows) composing indefinitely. Going to the background ends it
@@ -566,11 +575,7 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
     // The room beside the text, with the line numbers in it when shown.
     let (width, digits) = (signal(0.0_f32), signal(2_usize));
     let (ask, view_at) = (signal(0_u64), signal((0.0_f32, 1000.0_f32)));
-    // The places of the lines are those of the pane made last: with the same
-    // note in the side pane too, they are not this one's.
-    let numbered = computed(move || {
-        store.settings.with(|s| s.line_numbers) && store.side.get() != store.open_path()
-    });
+    let numbered = computed(move || store.settings.with(|s| s.line_numbers));
     let side = computed(move || {
         let room = store.settings.with(|s| side_room(width.get(), s));
         if numbered.get() {
@@ -631,7 +636,8 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             grown();
         })
         .placeholder(tr("Viết gì đó, hoặc gõ / để chèn khối"))
-        .auto_focus(is_desktop())
+        // Not in a pane nobody is in: the keyboard stays where it is.
+        .auto_focus(is_desktop() && store.is_active())
         .classes({
             // `px-6` would win over the bound room below.
             let mut classes = rich_classes();
@@ -662,9 +668,6 @@ fn rich_note(path: String, initial: String) -> impl IntoElement {
             pressed.open_menu(m.table as usize, line);
         })
         .on_table_scroll(scrolled)
-        // The Markdown is made when the text is read (a save, the word
-        // count), not per key: a 1 MB note takes ~15 ms to write.
-        .on_change(move |_: &RichEditorChange| store.rich_edited())
         .on_paste_files(move |e: &RichEditorPastedFiles| store.pasted(e))
         .test_id("note-editor")
         .accessibility_label(tr("Nội dung note"))
@@ -815,10 +818,12 @@ fn slash_menu(
             if was.as_ref().map(|w| &w.0) != Some(&q) {
                 pick.set(0);
             }
-            let (x, y) = listen.coords_at_pos(from).map_or((24.0, (0.0, 20.0)), |b| {
-                let top = b.origin.y.0;
-                (b.origin.x.0, (top, top + b.size.height.0))
-            });
+            let (x, y) = listen
+                .coords_at_pos(from, 1)
+                .map_or((24.0, (0.0, 20.0)), |b| {
+                    let top = b.origin.y.0;
+                    (b.origin.x.0, (top, top + b.size.height.0))
+                });
             open.set(Some((q, x, y)));
             if was.is_none() {
                 // A count from an earlier `/` is not a key for this one.
@@ -993,10 +998,12 @@ fn link_menu(
                     }
                 });
             }
-            let (x, y) = listen.coords_at_pos(from).map_or((24.0, (0.0, 20.0)), |b| {
-                let top = b.origin.y.0;
-                (b.origin.x.0, (top, top + b.size.height.0))
-            });
+            let (x, y) = listen
+                .coords_at_pos(from, 1)
+                .map_or((24.0, (0.0, 20.0)), |b| {
+                    let top = b.origin.y.0;
+                    (b.origin.x.0, (top, top + b.size.height.0))
+                });
             open.set(Some((q, x, y)));
             if was.is_none() {
                 seen.set(count);
@@ -1324,138 +1331,16 @@ fn reader() -> impl IntoElement {
     )
 }
 
-/// The second pane: the same note as the main pane shares its editor's
-/// document (typing in either shows in both), another note reads as the
-/// reader shows it. It keeps its note while the main pane moves on.
-pub fn side_pane() -> View {
-    let store = store();
-    let title = move || {
-        let p = store.side.get().unwrap_or_default();
-        store.title_of(&p).unwrap_or(p)
-    };
-    let row = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .px_1()
-        .role(AccessibilityRole::Toolbar)
-        .label(tr("Pane bên"))
-        .child(ui::row_label(move || SharedString::from(title())).flex_1())
-        .child(ui::icon_btn(
-            "⇄",
-            tr("Đổi chỗ với pane chính"),
-            move || {
-                let (Some(side), Some(main)) = (store.side.get_untracked(), store.open_path())
-                else {
-                    return;
-                };
-                store.side.set(Some(main));
-                store.open(side);
-            },
-        ))
-        .child(ui::icon_btn("⇅", tr("Chia ngang / dọc"), move || {
-            store.side_below.update(|b| *b = !*b)
-        }))
-        .child(ui::icon_btn(
-            ui::Icon::Close,
-            tr("Đóng pane bên"),
-            move || store.side.set(None),
-        ));
-    view()
-        .flex_1()
-        .min_w(px(0.0))
-        .bg(move || theme().background)
-        .test_id("side-pane")
-        .child(
-            ui::top_bar(row)
-                .h(px(ui::TOP_BAR))
-                .border_b_1()
-                .border_color(move || theme().border),
-        )
-        .child(note_view(store.side))
-}
-
-/// A note in a pane or window of its own: editable on the open note's
-/// document when it is the same note, read otherwise.
-pub fn note_view(which: Signal<Option<String>>) -> impl IntoElement {
-    let store = store();
-    provide_context(MarkdownPlugins::new().with(table_ui::ReadTables));
-    dynamic(move || {
-        let Some(path) = which.get() else {
-            return view().into_element();
-        };
-        let same = store.open_path().as_deref() == Some(path.as_str());
-        let live = same
-            .then(|| store.rich.get())
-            .flatten()
-            .filter(|_| !store.reading.get() && !store.locked());
-        if let Some(session) = live {
-            let width = signal(0.0_f32);
-            // Less the `px-6` of `rich_classes`.
-            provide_context(crate::media::TextWidth(computed(move || {
-                width.get() - 48.0
-            })));
-            return rich_editor()
-                .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
-                .editor(session)
-                .editable(move || !store.read_only.get())
-                .classes(rich_classes())
-                .on_change(move |_: &RichEditorChange| store.rich_edited())
-                .on_paste_files(move |e: &RichEditorPastedFiles| store.pasted(e))
-                .accessibility_label(tr("Nội dung note (pane bên)"))
-                .text_size(move || px(store.settings.with(|s| s.font_size)))
-                .line_height(move || px(store.settings.with(|s| (s.font_size * 1.6).round())))
-                .text_color(move || theme().foreground)
-                .flex_1()
-                .w_full()
-                .into_element();
-        }
-        let source = signal(String::new());
-        let from = Some(path.clone());
-        effect(move || {
-            // The open note's text as it changes; another note once.
-            if same {
-                store.words.with(|_| ());
-                store.save_state.with(|_| ());
-            }
-            let p = path.clone();
-            store.spawn(async move {
-                if let Some(t) = store.note_text(p).await {
-                    source.set(read_source(&t));
-                }
-            });
-        });
-        scroll()
-            .flex_1()
-            .child(
-                text_view()
-                    .markdown(move || Some(SharedString::from(source.get())))
-                    .render_image(crate::media::in_reader(from))
-                    .selectable(true)
-                    .on_link_press(move |e: &TextViewLinkPressEvent| {
-                        open_href(store, e.url.to_string(), 0)
-                    })
-                    .gap_3()
-                    .text_size(move || px(store.settings.with(|s| s.font_size)))
-                    .line_height(move || px(store.settings.with(|s| (s.font_size * 1.6).round())))
-                    .text_color(move || theme().foreground)
-                    .w_full()
-                    .px_6()
-                    .py_6(),
-            )
-            .into_element()
-    })
-}
-
 /// The frontmatter's `cover` image (a vault file or a web address) as a
 /// band over the note, as the note was opened.
 fn cover() -> impl IntoElement {
     let store = store();
     let src = computed(move || {
-        let path = store.loaded.with(|l| l.as_ref().map(|l| l.path.clone()))?;
-        store.save_state.with(|_| ());
+        let path = store
+            .doc()
+            .loaded
+            .with(|l| l.as_ref().map(|l| l.path.clone()))?;
+        store.doc().save_state.with(|_| ());
         let text = store.current_text();
         let fm = md::parse(&text, &path).frontmatter;
         crate::views_ui::cover_src(&fm.get("cover")?.display())
@@ -1491,7 +1376,7 @@ fn note_bar() -> impl IntoElement {
             .is_some_and(|p| store.favorites.with(|f| f.contains(&p)))
     };
     when(
-        move || store.loaded.with(Option::is_some),
+        move || store.doc().loaded.with(Option::is_some),
         move || {
             view()
                 .flex_row()
@@ -1631,7 +1516,7 @@ fn more_menu() -> impl IntoElement {
         .child(menu_rule())
         .child(
             ui::muted(move || {
-                let c = store.words.get();
+                let c = store.doc().words.get();
                 SharedString::from(tf!(
                     "{a} từ · {b} ký tự · {c} phút đọc",
                     a = c.words,
@@ -1642,7 +1527,7 @@ fn more_menu() -> impl IntoElement {
             .px_2()
             .py_1(),
         )
-        .children(store.inspector.with_untracked(|i| {
+        .children(store.doc().inspector.with_untracked(|i| {
             i.times.as_ref().map(|(_, changed)| {
                 ui::muted(tf!("Sửa lần cuối {changed}", changed = changed))
                     .px_2()
@@ -1746,7 +1631,9 @@ fn find_bar() -> impl IntoElement {
 const TAB_FADE: f32 = 44.0;
 /// Every tab is this wide, whatever its title: `+` moves when a tab comes or
 /// goes, not when another note shows in one or a title is typed.
-const TAB_WIDTH: f32 = 176.0;
+pub(crate) const TAB_WIDTH: f32 = 176.0;
+/// How far a pressed tab moves before it is dragged.
+const DRAG_START: f32 = 6.0;
 /// Kept free after `+` when the tabs fill the bar: to drag the window by, and
 /// between `+` and the buttons Windows and Linux draw at that end.
 const TAB_BAR_END: f32 = 40.0;
@@ -1840,13 +1727,15 @@ pub fn tabs() -> impl IntoElement {
                 .min_w(px(0.0))
                 .child(
                     view()
+                        .element_ref(&store.strip)
                         .flex_row()
                         .on_layout(move |b: &Bounds<Points>| content.set(b.size.width.0))
                         .child(each(
                             move || store.tabs.get(),
                             |p| p.clone(),
                             move |p, _| tab(p.get_untracked(), places),
-                        )),
+                        ))
+                        .child(insertion()),
                 ),
         );
     let bar = ui::top_bar(
@@ -1859,7 +1748,15 @@ pub fn tabs() -> impl IntoElement {
             .role(AccessibilityRole::Toolbar)
             .label(tr("Các note đang mở"))
             .child(when(
-                move || !store.sidebar_open.get() && horizontal_size_class() != SizeClass::Compact,
+                // In the pane at the window's corner.
+                move || {
+                    !store.sidebar_open.get()
+                        && horizontal_size_class() != SizeClass::Compact
+                        && store
+                            .layout
+                            .with(|l| l.place(store.id))
+                            .is_none_or(|r| r.x <= 0.0 && r.y <= 0.0)
+                },
                 move || {
                     ui::icon_btn(ui::Icon::Sidebar, tr("Hiện thanh bên"), move || {
                         store.sidebar_open.set(true)
@@ -1910,8 +1807,38 @@ pub fn tabs() -> impl IntoElement {
         .child(bar)
 }
 
-/// The tab of the note `path`: pressed, it opens; dragged, it moves. Every
-/// state has the same box: only colors change.
+/// Where a tab dragged from another pane would go among these.
+fn insertion() -> impl IntoElement {
+    let store = store();
+    let at = computed(move || {
+        store.drag.with(|d| match d.as_ref() {
+            Some(d) if d.from != store.id => match d.drop {
+                Some(DropAt::Tab(id, at)) if id == store.id => Some(at),
+                _ => None,
+            },
+            _ => None,
+        })
+    });
+    when(
+        move || at.with(Option::is_some),
+        move || {
+            view()
+                .test_id("drop-tab")
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .top(px(6.0))
+                .bottom(px(6.0))
+                .left(move || px((at.get().unwrap_or(0) as f32 * TAB_WIDTH - 1.0).max(0.0)))
+                .w(px(2.0))
+                .rounded_full()
+                .bg(move || theme().ring)
+        },
+    )
+}
+
+/// The tab of the note `path`: pressed, it opens; dragged, it moves: among
+/// these, to another pane or window, or out into a window of its own
+/// (`panes`). Every state has the same box: only colors change.
 fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoElement {
     let store = store();
     // The row's own state is gone when it is cleaned up, and a last layout
@@ -1922,6 +1849,7 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
     let active = move || {
         store.main.with(|m| *m == Main::Note)
             && store
+                .doc()
                 .loaded
                 .with(|l| l.as_ref().is_some_and(|l| p.with(|p| *p == l.path)))
     };
@@ -1931,6 +1859,15 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
     let title = move || SharedString::from(store.title_of(&path()).unwrap_or_else(path));
     let x = animated_value(0.0);
     let dragged = signal(false);
+    // Over its own strip.
+    let home = computed(move || {
+        store
+            .drag
+            .with(|d| match d.as_ref().and_then(|d| d.drop.as_ref()) {
+                Some(DropAt::Tab(id, _)) => *id == store.id,
+                other => other.is_none(),
+            })
+    });
     // The strip's places are gone before its tabs when the whole strip goes
     // (another language): there is nothing left to keep then.
     let place = move |f: &dyn Fn(&mut BTreeMap<String, (f32, f32)>)| {
@@ -1987,25 +1924,42 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                 s
             }
         })
-        .pan_values(Some(&x), None)
         .bind_translate_x(&x)
-        .pan_enabled(is_desktop)
-        .on_pan_start(move |_: &PanEvent| dragged.set(true))
-        .on_pan_end(move |e: &PanEvent| {
+        // Away from its strip, what follows the pointer is drawn over the
+        // panes: here it only shows where it came from.
+        .opacity(move || {
+            if dragged.get() && !home.get() {
+                0.4_f32
+            } else {
+                1.0
+            }
+        })
+        .claim_touches(TouchClaim::on_move().capture().ask(|r: &ClaimRequest| {
+            let by = r.event.gesture.delta;
+            if is_desktop() && by.x.0.hypot(by.y.0) > DRAG_START {
+                r.claim();
+            }
+        }))
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| {
+            dragged.set(true);
+            store.drag_tab(path());
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            store.drag_to(e.page);
+            let here = home.get_untracked() && store.drag.with_untracked(Option::is_some);
+            x.set(if here { e.gesture.delta.x.0 } else { 0.0 });
+        })
+        .on_responder_release(move |e: &ResponderEvent| {
             dragged.set(false);
             x.set(0.0);
-            if e.cancelled {
-                return;
-            }
-            let me = path();
-            let to = places.with_untracked(|m| {
-                let (at, w) = m.get(&me).copied().unwrap_or_default();
-                let middle = at + w / 2.0 + e.translation.x.0;
-                m.iter()
-                    .filter(|(p, (x, w))| **p != me && x + w / 2.0 < middle)
-                    .count()
-            });
-            store.move_tab(&me, to);
+            store.drag_to(e.page);
+            store.drop_tab();
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            dragged.set(false);
+            x.set(0.0);
+            store.cancel_drag();
         })
         // As in a browser; a pinned tab stays and says why.
         .on_mouse_up(move |e: &MouseEvent| {
@@ -2048,7 +2002,8 @@ fn tab(path: String, places: Signal<BTreeMap<String, (f32, f32)>>) -> impl IntoE
                         .min_w(px(0.0))
                         .text_sm()
                         .text_color(move || {
-                            if active() {
+                            // Of the pane in use only.
+                            if active() && store.active.get() == store.id {
                                 theme().foreground
                             } else {
                                 theme().muted_foreground
@@ -2094,7 +2049,7 @@ mod tab_tests {
 
 fn banners() -> impl IntoElement {
     let store = store();
-    let conflict = move || matches!(store.save_state.get(), SaveState::Conflict(_));
+    let conflict = move || matches!(store.doc().save_state.get(), SaveState::Conflict(_));
     view()
         .child(when(
             move || store.read_only.get(),
@@ -2164,21 +2119,21 @@ fn banners() -> impl IntoElement {
 /// on the free side.
 fn status_line() -> impl IntoElement {
     let store = store();
-    let state = move || match store.save_state.get() {
+    let state = move || match store.doc().save_state.get() {
         SaveState::Saved => tr("Đã lưu").into(),
         SaveState::Dirty => tr("Chưa lưu…").into(),
         SaveState::Saving => tr("Đang lưu…").into(),
         SaveState::Conflict(_) => tr("Xung đột: chưa ghi").into(),
         SaveState::Error(e) => SharedString::from(tf!("Lỗi lưu: {e}", e = e)),
     };
-    let color = move || match store.save_state.get() {
+    let color = move || match store.doc().save_state.get() {
         SaveState::Saved => ui::success(),
         SaveState::Dirty | SaveState::Saving => ui::pending(),
         SaveState::Conflict(_) | SaveState::Error(_) => theme().destructive,
     };
-    let failed = move || matches!(store.save_state.get(), SaveState::Error(_));
+    let failed = move || matches!(store.doc().save_state.get(), SaveState::Error(_));
     when(
-        move || store.loaded.with(Option::is_some),
+        move || store.doc().loaded.with(Option::is_some),
         move || {
             view()
                 .flex_row()
@@ -2195,7 +2150,7 @@ fn status_line() -> impl IntoElement {
                 }))
                 .child(
                     ui::muted(move || {
-                        SharedString::from(tf!("{a} từ", a = store.words.get().words))
+                        SharedString::from(tf!("{a} từ", a = store.doc().words.get().words))
                     })
                     .test_id("word-count")
                     // Room for six digits.
@@ -2230,7 +2185,7 @@ pub(crate) fn prop_label(key: &str) -> &str {
 fn note_id() -> impl IntoElement {
     let store = store();
     let id = move || {
-        store.inspector.with(|i| {
+        store.doc().inspector.with(|i| {
             i.props
                 .iter()
                 .find(|(k, _)| k == NOTE_ID)
@@ -2295,7 +2250,7 @@ fn edit_prop(store: Store, edit: FileEdit) {
 /// and keeps the other bytes (`md::set_field` / `md::remove_field`).
 fn properties() -> impl IntoElement {
     let store = store();
-    let i = store.inspector;
+    let i = store.doc().inspector;
     let locked = move || store.read_only.get() || i.with(|i| i.yaml_error.is_some());
     let new_key = signal(String::new());
     let new_value = signal(String::new());
@@ -2493,7 +2448,7 @@ fn prop_row(
     let choices = {
         let key = key.clone();
         move || {
-            store.inspector.with(|i| {
+            store.doc().inspector.with(|i| {
                 i.choices
                     .iter()
                     .find(|(k, _)| *k == key)
@@ -2647,7 +2602,7 @@ fn prop_row(
 /// Outline, properties, backlinks and the links out of the open note.
 pub fn inspector() -> View {
     let store = store();
-    let i = store.inspector;
+    let i = store.doc().inspector;
     // Above the scroll, not in it: the system's window buttons may be over
     // this corner, and nothing may scroll under them.
     let head = ui::top_bar(
@@ -2892,8 +2847,12 @@ fn local_graph() -> impl IntoElement {
     const H: f32 = 220.0;
     effect(move || {
         let d = depth.get();
-        store.save_state.with(|_| ());
-        let Some(path) = store.loaded.with(|l| l.as_ref().map(|l| l.path.clone())) else {
+        store.doc().save_state.with(|_| ());
+        let Some(path) = store
+            .doc()
+            .loaded
+            .with(|l| l.as_ref().map(|l| l.path.clone()))
+        else {
             return;
         };
         spawn(async move {

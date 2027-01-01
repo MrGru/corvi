@@ -11,7 +11,7 @@ soft lavender-on-night in dark mode.
 
 | Family | Layout | Input |
 |---|---|---|
-| Desktop (macOS reference, Windows, Linux) | Sidebar 240 pt · tab bar over the note · details 272 pt (closed until asked for, ≥ 980 pt wide). The tab bar and the heads of the sidebar, the side pane and the details are the title bar (`ui::top_bar`, 40 pt) | Pointer, full keyboard, menu bar with the same commands |
+| Desktop (macOS reference, Windows, Linux) | Sidebar 240 pt · tab bar over each pane (at least 240 × 160 pt), split to the right or down · details 272 pt (closed until asked for, ≥ 980 pt wide). The tab bar and the heads of the sidebar, every pane and the details are the title bar (`ui::top_bar`, 40 pt) | Pointer, full keyboard, menu bar with the same commands |
 | Mobile (iOS, Android), compact width < 600 pt | One page at a time: list → note, “‹ Danh sách” back, palette button | Touch, 44 pt rows; double tap follows a `[[link]]` |
 
 ## Tokens
@@ -99,7 +99,10 @@ controls directly; palettes and menus get their classes from one place
 | Tab bar | a note only looked at (one press in the sidebar, a link) has its title in italics and gives its tab to the next note; double press, typing, dragging or pinning keeps it | title italic ↔ upright, same box | instant |
 | Tab bar | a tab comes or goes | every tab is `TAB_WIDTH` (176 pt), so `+`, right after the last, moves only then, never with a title; `TAB_BAR_END` (40 pt) stays free after it | instant |
 | Tab bar | the strip gets wider or loses a tab while scrolled to its end | it scrolls back with its end: no gap before `+` | instant |
-| Tab bar | tab dragged | `pan_values` + `bind_translate_x` follow the pointer 1:1, lifted fill + `shadow_md`; on drop the tabs re-order | direct manipulation |
+| Tab bar | tab dragged among its own | `bind_translate_x` follows the pointer 1:1, lifted fill + `shadow_md`; on drop the tabs re-order | direct manipulation |
+| Tab bar, panes | tab dragged away from its own: a pill with its title follows the pointer in whichever window it is over; the tab it came from fades to 40 % | position bound to the pointer | direct manipulation |
+| Panes | dragged tab over the edge / middle of a pane → the half or the whole it would take; over a row of tabs → a 2 pt line where it goes; outside every window → “Thả để mở trong cửa sổ riêng” | `ring` frame and wash, `bind_motion` entering (`popup_enter`), then it jumps with the pointer | `FAST`, ease-out; fade with reduced motion |
+| Panes | dragged tab let go, or Escape | pill and marks removed; the tab is where it was dropped, or back | instant |
 | Tab bar | tab hover / selected: full-height, square, a hairline between tabs; the open one takes the page's background and covers the bar's bottom line. Only colors change, never the box | `transition_colors` | `INSTANT` |
 | Tab bar | another note opens, its tab moves, the strip narrows | strip scrolls just enough to show the tab; one in sight does not move | instant |
 | Tab bar | tabs hide past an edge (no scrollbar) | that edge fades over `TAB_FADE` (44 pt), `mask_linear` | instant |
@@ -151,7 +154,10 @@ controls directly; palettes and menus get their classes from one place
 | Note pane | ⠿ block grip follows the caret's block; drag moves the block | grip repositioned per transaction; the editor's own drag preview follows the pointer | direct manipulation |
 | Note pane | block moved with ⌥⇧↑/↓ | blocks swap in one step (one undo) | instant |
 | Sidebar, backlinks | pointer rests on a note → preview card | `nsh_base::tooltip`: opens after 600 ms, closes on leaving, a press or a right click (which opens the row's menu at once) | platform; keyboard users get the same text by opening the note |
-| Main area | second pane opens / swaps / closes; side ↔ below | pane inserted beside or under; ⇄ swaps notes | instant |
+| Panes | pane opens / closes, all evened out | neighbors slide to their new places, `animate_layout` on the panes' view | `FAST`, ease-in-out; jumps with reduced motion |
+| Panes | line between two panes hovered / dragged | 2 pt `ring` line fades in (`transition_opacity`); the panes follow the pointer 1:1 | `INSTANT` / direct manipulation |
+| Panes | another pane is in use | open tab's title `foreground` in it, `muted_foreground` in the others | instant |
+| Panes | the note is typed in another pane or window | the words change in place, caret and scroll stay | instant |
 | Note pane | `cover:` band | `image` `fade_duration(150)` as the picture arrives | 150 ms fade |
 | Desktop | vault / note in a new window | native window open | platform |
 | Note pane | `[[` typed → note menu by the caret; ↑↓ move the choice; Enter/Tab links | as the `/` menu (`popup_enter`, row `transition_colors`) | `FAST` / `INSTANT` |
@@ -170,4 +176,5 @@ nothing here: none of these rows animate except colour.
 Every icon button has a spoken name (`accessibility_label`), toggles report `selected`,
 section titles are headers, the notice bar and save state are polite live regions,
 and every action is reachable from the menu bar / command palette with a shortcut.
-Drag-and-drop is never the only way: Kanban and calendar moves are menu items.
+Drag-and-drop is never the only way: Kanban and calendar moves are menu items, and
+splitting, moving a tab to the next pane or to a window of its own are commands.

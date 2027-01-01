@@ -112,7 +112,7 @@ pub fn tasks() -> impl IntoElement {
         let _ = filter.get();
         // Also once indexing lists the notes, and after any edit.
         store.notes.with(|_| ());
-        store.save_state.with(|_| ());
+        store.doc().save_state.with(|_| ());
         reload();
     });
     let choice = move |label: &'static str, f: TaskFilter| {
@@ -367,7 +367,7 @@ pub fn properties() -> impl IntoElement {
     // Again once indexing lists the notes, and after every save.
     effect(move || {
         store.notes.with(|_| ());
-        store.save_state.with(|_| ());
+        store.doc().save_state.with(|_| ());
         reload();
     });
     let editing = signal(None::<String>);

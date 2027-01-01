@@ -31,6 +31,7 @@ The app's interface is in Vietnamese and English.
 - Images and videos in the note: paste, drop or type `/`; `![[file.png|300]]` sets the width
 - `[[Links]]`, backlinks, tags, tasks and properties
 - Full-text search that ignores Vietnamese diacritics
+- Split panes side by side or stacked, and notes in windows of their own: drag tabs between them; the layout comes back when you reopen Corvi
 - Saved views of your notes: table, list, Kanban, calendar and gallery; type `/` to put a board, a calendar or a database in a note
 - Atomic writes, version history, trash, drafts and verified backups
 - Updates itself: a button appears when a new version is out
@@ -85,7 +86,9 @@ Shortcuts can be changed in the app.
 | `⌘⇧H` | `Ctrl+Shift+H` | Home page |
 | `⌘⇧E` | `Ctrl+Shift+E` | Reading ↔ editing |
 | `⌘⇧M` | `Ctrl+Shift+M` | Visual editor ↔ Markdown source |
-| `⌘\` | `Ctrl+\` | Keep this note in a side pane |
+| `⌘\` / `⌘⇧\` | `Ctrl+\` / `Ctrl+Shift+\` | Split the pane to the right / down |
+| `⌘⌥\` | `Ctrl+Alt+\` | Go to the next pane |
+| Drag a tab | Drag a tab | Along the bar: reorder. To an edge of a pane: split it. To its middle or its tabs: move there. Out of the window: a window of its own (`Esc` puts it back) |
 | `⌘W` / `⌘⇧T` | `Ctrl+W` / `Ctrl+Shift+T` | Close tab / reopen the last closed tab |
 | Middle-click a tab | Middle-click a tab | Close that tab |
 | `⌘V` | `Ctrl+V` | Paste; an image or a file goes into `attachments/` (`⌘⇧V` / `Ctrl+Shift+V` in the Markdown source) |
@@ -101,7 +104,7 @@ Shortcuts can be changed in the app.
 | `app/` | The NSH app. See [app/README.md](app/README.md) and [app/DESIGN.md](app/DESIGN.md) |
 | `bench/` | `corvi-bench`: fixed test vaults and measurements; results are in `bench-results/` |
 
-You need Rust and [NSH 0.9.0](https://nsh.dev/docs/installation). Building on Linux also needs
+You need Rust and [NSH 0.12.0](https://nsh.dev/docs/installation). Building on Linux also needs
 `clang libgtk-4-dev`; on Windows, the Visual Studio C++ Build Tools.
 
 Run the tests:

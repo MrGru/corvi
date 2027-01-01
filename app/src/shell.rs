@@ -8,7 +8,9 @@ use nsh_base::theme;
 use nsh_core::{platform::SizeClass, prelude::*};
 
 use crate::{
-    commands, editor_pane, overlays, pages,
+    commands, editor_pane,
+    layout::Side,
+    overlays, pages, panes,
     store::{Main, Overlay, store},
     ui::{self, Size, Variant},
     updates::Stage,
@@ -18,7 +20,9 @@ pub fn shell() -> impl IntoElement {
     let store = store();
     commands::install_menu(store);
     commands::bind_keys(store);
-    commands::register(store);
+    if store.is_root() {
+        commands::register(store);
+    }
     // The menu bar follows the window in front (each vault window has its store).
     commands::set_active(store);
     nsh_core::element::desktop::current_window().on_focus_change(move |focused| {
@@ -30,7 +34,8 @@ pub fn shell() -> impl IntoElement {
     // ponytail: polling, not a file watcher; add `notify` if 10 s feels slow.
     let busy = stored(false);
     set_interval(Duration::from_secs(10), move || {
-        if busy.get() {
+        // One window looks for all of its vault.
+        if busy.get() || !store.leads() {
             return;
         }
         busy.replace(true);
@@ -38,20 +43,6 @@ pub fn shell() -> impl IntoElement {
             store.reconcile().await;
             busy.replace(false);
         });
-    });
-    // The tabs, the panes and the carets for next time.
-    effect(move || {
-        store.tabs.with(|_| ());
-        store.temp.with(|_| ());
-        store.loaded.with(|_| ());
-        store.main.with(|_| ());
-        store.side.with(|_| ());
-        store.side_below.get();
-        store.sidebar_open.get();
-        store.inspector_open.get();
-        store.source.get();
-        store.collapsed.with(|_| ());
-        store.session_changed();
     });
     let narrow = move || horizontal_size_class() == SizeClass::Compact;
     view()
@@ -63,10 +54,7 @@ pub fn shell() -> impl IntoElement {
 fn wide_layout() -> impl IntoElement {
     let store = store();
     let show_inspector = move || {
-        store.inspector_open.get()
-            && window().width.0 >= 980.0
-            && store.main.with(|m| *m == Main::Note)
-            && store.loaded.with(Option::is_some)
+        store.inspector_open.get() && window().width.0 >= 980.0 && panes::on_note(store.at())
     };
     view()
         .flex_1()
@@ -80,47 +68,26 @@ fn wide_layout() -> impl IntoElement {
                     .border_color(move || theme().border)
             },
         ))
-        .child(
+        .child(panes::panes())
+        .child(when(show_inspector, move || {
             view()
-                .flex_1()
-                .min_w(px(0.0))
-                .style_with(move |s| {
-                    if store.side_below.get() {
-                        s
-                    } else {
-                        s.flex_row()
-                    }
-                })
-                .child(view().flex_1().min_w(px(0.0)).child(main_area()))
-                .child(when(
-                    move || {
-                        store.side.with(Option::is_some) && store.main.with(|m| *m == Main::Note)
-                    },
-                    move || {
-                        editor_pane::side_pane()
-                            .border_color(move || theme().border)
-                            .style_with(move |s| {
-                                if store.side_below.get() {
-                                    s.border_t_1()
-                                } else {
-                                    s.border_l_1()
-                                }
-                            })
-                    },
-                )),
-        )
-        .child(when(show_inspector, || {
-            editor_pane::inspector()
                 .w(px(272.0))
                 .border_l_1()
                 .border_color(move || theme().border)
+                // Of the pane in use, whichever it is.
+                .child(dynamic(move || {
+                    let pane = store.at();
+                    pane.doc();
+                    provide_context(pane);
+                    editor_pane::inspector().flex_1().into_element()
+                }))
         }))
 }
 
 fn narrow_layout() -> impl IntoElement {
     let store = store();
     // The list, or one page over it with a way back.
-    let on_page = move || store.main.with(|m| *m != Main::Note) || store.show_editor.get();
+    let on_page = move || store.at().main.with(|m| *m != Main::Note) || store.show_editor.get();
     view().flex_1().p_safe_area().child(
         when(on_page, move || {
             view()
@@ -136,7 +103,7 @@ fn narrow_layout() -> impl IntoElement {
                             Size::Md,
                             move || {
                                 store.show_editor.set(false);
-                                store.main.set(Main::Note);
+                                untracked(|| store.at()).main.set(Main::Note);
                             },
                         ))
                         .child(view().flex_1())
@@ -144,13 +111,17 @@ fn narrow_layout() -> impl IntoElement {
                             store.overlay.set(Overlay::Palette)
                         })),
                 ))
-                .child(main_area())
+                // One pane at a time: the one in use.
+                .child(dynamic(move || {
+                    provide_context(store.at());
+                    main_area().into_element()
+                }))
         })
         .otherwise(|| sidebar().flex_1()),
     )
 }
 
-fn main_area() -> impl IntoElement {
+pub fn main_area() -> impl IntoElement {
     let store = store();
     view()
         .flex_1()
@@ -255,8 +226,10 @@ pub fn sidebar() -> View {
     // One highlighted destination: a page while it shows, a note only while
     // the note pane does.
     let on_note = move |path: &str| {
+        let store = store.at();
         store.main.with(|m| *m == Main::Note)
             && store
+                .doc()
                 .loaded
                 .with(|l| l.as_ref().is_some_and(|l| l.path == path))
     };
@@ -586,14 +559,14 @@ fn tree_row(
                         tr("Mở ở pane bên"),
                         None,
                         || false,
-                        move || store.side.set(Some(key())),
+                        move || untracked(|| store.at()).split_with(Side::Right, Some(key())),
                     ))
                     .child(icon_item(
                         ui::Icon::External,
                         tr("Mở trong cửa sổ mới"),
                         None,
                         || false,
-                        move || crate::open_note_window(store, key()),
+                        move || store.open_in_window(key()),
                     ))
             },
         ))
@@ -695,8 +668,10 @@ fn favorites() -> impl IntoElement {
                 glyph,
                 title,
                 move || {
+                    let store = store.at();
                     store.main.with(|m| *m == Main::Note)
                         && store
+                            .doc()
                             .loaded
                             .with(|l| l.as_ref().is_some_and(|l| p.with(|p| *p == l.path)))
                 },

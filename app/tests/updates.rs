@@ -112,7 +112,7 @@ fn coming_back_to_the_app_looks_again() {
 
     let other = vault("other");
     let leave_and_return = |app: &mut Headless| {
-        app.on_pick_paths(vec![other.clone()]).unwrap();
+        app.on_open_dialog(vec![other.clone()]).unwrap();
         app.press_key("Meta+P").unwrap();
         app.type_text("text:Gõ tên lệnh…", "cua so moi").unwrap();
         app.press("text:/Mở kho.*cửa sổ/").unwrap();

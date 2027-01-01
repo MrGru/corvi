@@ -4,10 +4,10 @@
 use crate::lang::tr;
 use nsh_core::{
     element::desktop::{MenuItem, set_application_menu},
-    file_dialog::OpenDialog,
     prelude::*,
 };
 
+use crate::layout::Side;
 use crate::store::{Main, Overlay, Store};
 
 thread_local! {
@@ -39,8 +39,8 @@ pub fn open_stores(main: Store) -> Vec<Store> {
 /// Before the app goes: every window's last words are saved.
 pub async fn leave_all(main: Store) {
     for s in open_stores(main) {
-        s.leave().await;
-        s.save_session();
+        s.leave_every().await;
+        s.end_session();
     }
 }
 
@@ -200,16 +200,38 @@ pub const ALL: &[Cmd] = &[
     ),
     cmd(
         "split",
-        "Chia đôi: giữ note này ở pane bên",
+        "Chia đôi sang phải",
         "Hiển thị",
         Some("mod+\\"),
         true,
     ),
-    cmd("close-side", "Đóng pane bên", "Hiển thị", None, false),
+    cmd(
+        "split-below",
+        "Chia đôi xuống dưới",
+        "Hiển thị",
+        Some("mod+shift+\\"),
+        true,
+    ),
+    cmd(
+        "next-pane",
+        "Sang pane kế tiếp",
+        "Hiển thị",
+        Some("mod+alt+\\"),
+        false,
+    ),
+    cmd(
+        "tab-next-pane",
+        "Chuyển tab sang pane kế tiếp",
+        "Hiển thị",
+        None,
+        true,
+    ),
+    cmd("even-panes", "Chia đều các pane", "Hiển thị", None, false),
+    cmd("close-side", "Đóng pane này", "Hiển thị", None, false),
     cmd("keys", "Phím tắt…", "Hiển thị", None, false),
     cmd(
         "note-window",
-        "Mở note trong cửa sổ mới",
+        "Chuyển tab sang cửa sổ mới",
         "Hiển thị",
         None,
         true,
@@ -307,6 +329,8 @@ pub const ALL: &[Cmd] = &[
 ];
 
 pub fn run(store: Store, id: &str) {
+    // On the pane in use, whoever asks.
+    let store = untracked(|| store.at());
     store.overlay.set(Overlay::None);
     match id {
         "new-note" => store.new_note(String::new()),
@@ -400,7 +424,7 @@ pub fn run(store: Store, id: &str) {
         }
         "template" => store.overlay.set(Overlay::Template),
         "attach" | "insert-media" => {
-            let mut dialog = OpenDialog::files().multiple(true);
+            let mut dialog = file_dialog();
             dialog = if id == "attach" {
                 dialog.title(tr("Chọn tệp để đính kèm"))
             } else {
@@ -414,14 +438,15 @@ pub fn run(store: Store, id: &str) {
                 )
             };
             store.spawn(async move {
-                match pick_paths(dialog).await {
-                    Ok(Some(files)) => store.attach(
+                match dialog.open_files().await {
+                    // None: cancelled.
+                    Ok(files) if files.is_empty() => {}
+                    Ok(files) => store.attach(
                         files
                             .into_iter()
                             .map(crate::store::Incoming::File)
                             .collect(),
                     ),
-                    Ok(None) => {}
                     Err(e) => store.say(tf!("Không mở được hộp chọn tệp: {e}", e = e), true),
                 }
             });
@@ -460,12 +485,10 @@ pub fn run(store: Store, id: &str) {
         }
         "import" => {
             store.spawn(async move {
-                let dialog = OpenDialog::files()
-                    .multiple(true)
-                    .title(tr("Chọn tệp để nhập vào kho"));
-                match pick_paths(dialog).await {
-                    Ok(Some(paths)) => store.import_files(paths),
-                    Ok(None) => {}
+                let dialog = file_dialog().title(tr("Chọn tệp để nhập vào kho"));
+                match dialog.open_files().await {
+                    Ok(paths) if paths.is_empty() => {}
+                    Ok(paths) => store.import_files(paths),
                     Err(e) => store.say(tf!("Không mở được hộp chọn tệp: {e}", e = e), true),
                 }
             });
@@ -475,12 +498,16 @@ pub fn run(store: Store, id: &str) {
             tr("Chọn thư mục bản xuất Notion (đã giải nén)"),
             |store, dir| store.import_notion(dir),
         ),
-        "split" => store.side.set(store.open_path()),
-        "close-side" => store.side.set(None),
+        "split" => store.split_with(Side::Right, store.open_path()),
+        "split-below" => store.split_with(Side::Bottom, store.open_path()),
+        "close-side" => store.close_pane_now(),
+        "even-panes" => store.even_panes(),
+        "next-pane" => store.next_pane(),
+        "tab-next-pane" => store.tab_to_next_pane(),
         "keys" => store.overlay.set(Overlay::Keys),
         "note-window" => {
             if let Some(p) = store.open_path() {
-                crate::open_note_window(store, p);
+                store.tab_to_window(p, None);
             }
         }
         "toggle-sidebar" => store.sidebar_open.update(|o| *o = !*o),
@@ -534,6 +561,7 @@ pub fn run(store: Store, id: &str) {
 /// Runs the note command `id` on the note at `path`, open or not. What only
 /// works on the note in view opens it first.
 pub fn run_on(store: Store, path: String, id: &'static str) {
+    let store = untracked(|| store.at());
     match id {
         "pin-tab" => store.toggle_pin(path),
         "duplicate" => store.duplicate(path),
@@ -556,12 +584,8 @@ pub fn spawn_pick(
     then: impl FnOnce(Store, std::path::PathBuf) + 'static,
 ) {
     store.spawn(async move {
-        match pick_paths(OpenDialog::folders().title(title)).await {
-            Ok(Some(paths)) => {
-                if let Some(dir) = paths.into_iter().next() {
-                    then(store, dir);
-                }
-            }
+        match file_dialog().title(title).open_folder().await {
+            Ok(Some(dir)) => then(store, dir),
             Ok(None) => {}
             Err(e) => store.say(tf!("Không mở được hộp chọn thư mục: {e}", e = e), true),
         }

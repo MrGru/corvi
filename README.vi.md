@@ -31,6 +31,7 @@ Giao diện của app có tiếng Việt và tiếng Anh.
 - Ảnh và video ngay trong note: dán, kéo thả hoặc gõ `/`; `![[tệp.png|300]]` đặt chiều rộng
 - `[[Liên kết]]`, backlink, tag, việc cần làm và thuộc tính
 - Tìm toàn văn, gõ không dấu vẫn ra
+- Chia pane ngang hoặc dọc, mở note trong cửa sổ riêng: kéo tab qua lại giữa chúng; mở lại Corvi thì bố cục trở về như cũ
 - Lưu các cách xem note: bảng, danh sách, Kanban, lịch và thư viện; gõ `/` để đặt Kanban, lịch hay bảng dữ liệu ngay trong note
 - Ghi tệp nguyên tử, lịch sử phiên bản, thùng rác, bản nháp và sao lưu có kiểm tra
 - Tự cập nhật: có bản mới là hiện nút
@@ -84,7 +85,9 @@ Có thể đổi phím tắt trong app.
 | `⌘⇧H` | `Ctrl+Shift+H` | Trang chủ |
 | `⌘⇧E` | `Ctrl+Shift+E` | Chế độ đọc ↔ sửa |
 | `⌘⇧M` | `Ctrl+Shift+M` | Soạn trực quan ↔ Markdown nguồn |
-| `⌘\` | `Ctrl+\` | Giữ note này ở pane bên |
+| `⌘\` / `⌘⇧\` | `Ctrl+\` / `Ctrl+Shift+\` | Chia pane sang phải / xuống dưới |
+| `⌘⌥\` | `Ctrl+Alt+\` | Sang pane kế tiếp |
+| Kéo một tab | Kéo một tab | Dọc thanh tab: đổi chỗ. Vào mép pane: chia đôi. Vào giữa pane hoặc hàng tab: chuyển sang đó. Ra ngoài cửa sổ: thành cửa sổ riêng (`Esc` để trả về chỗ cũ) |
 | `⌘W` / `⌘⇧T` | `Ctrl+W` / `Ctrl+Shift+T` | Đóng tab / mở lại tab vừa đóng |
 | Bấm chuột giữa vào tab | Bấm chuột giữa vào tab | Đóng tab đó |
 | `⌘V` | `Ctrl+V` | Dán; ảnh hoặc tệp được chép vào `attachments/` (`⌘⇧V` / `Ctrl+Shift+V` trong Markdown nguồn) |
@@ -100,7 +103,7 @@ Có thể đổi phím tắt trong app.
 | `app/` | Ứng dụng NSH. Xem [app/README.md](app/README.md) và [app/DESIGN.md](app/DESIGN.md) |
 | `bench/` | `corvi-bench`: kho thử cố định và các phép đo; kết quả ở `bench-results/` |
 
-Cần có Rust và [NSH 0.9.0](https://nsh.dev/docs/installation). Build trên Linux cần thêm `clang libgtk-4-dev`; trên
+Cần có Rust và [NSH 0.12.0](https://nsh.dev/docs/installation). Build trên Linux cần thêm `clang libgtk-4-dev`; trên
 Windows cần Visual Studio C++ Build Tools.
 
 Chạy test:
